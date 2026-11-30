@@ -1,0 +1,144 @@
+#!/usr/bin/env python
+"""Checks for train/fusion_mask.py (no GPU, no model: pure mask algebra).
+
+    python train/test_fusion_mask.py
+
+  1. layout_from_config reproduces models/motus.py for both benchmarks (RoboTwin 360/21, LIBERO 360/37).
+  2. early (fusion_layers=15) removes exactly the two cross-expert blocks of every expert on layers >= 15
+     and nothing on layers < 15, with the LIBERO row boundaries.
+  3. The wrong L_a (RoboTwin's 21 on a LIBERO sequence) produces a DIFFERENT mask, i.e. the test can see
+     the bug it guards against.
+  4. random: 45/90 blocks per expert, <= 2 per (layer, expert) row, deterministic, seed-dependent; the seed-42
+     mask is the one the paper's random arms used, the seed-7 mask is a second pinned reference (pinned by hash).
+  5. No query row is entirely -inf and softmax has no NaN, in either mode, on all 30 layers.
+  6. The hook records the observed sequence length on the module it ran on.
+  7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from fusion_mask import (  # noqa: E402
+    K_MODES, NUM_LAYERS, Q_EXPERTS, SELF_REGION,
+    build_early_cell_mask, build_random_cell_mask, make_modifier, layout_from_config,
+)
+
+ROBOTWIN_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 2, "video_height": 384, "video_width": 320}
+LIBERO_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 4, "video_height": 384, "video_width": 320}
+L_U = 210          # a plausible Qwen3-VL token count; the exact value does not matter
+FUSION_LAYERS, SEED = 15, 42
+# sha256 over the sorted "layer:q:k" list of removed blocks. 42 = the paper's random arms; 7 = a second reference.
+REFERENCE_HASHES = {
+    42: "dc444ea37538d4df80272378641e8384751a87edf6a0e24d55b1c4d7a3f8616f",
+    7: "2445ff4d82c74121da851a600ab3eb5b28dcfb9e52032f2a29f5956c131beb0f",
+}
+
+
+class FakeAttn:
+    def __init__(self, layer_idx: int):
+        self._layer_idx = layer_idx
+
+
+def apply(modifier, layer_idx: int, L_total: int) -> torch.Tensor:
+    mod = FakeAttn(layer_idx)
+    scores = torch.zeros(1, 2, L_total, L_total)      # 0 everywhere -> -inf marks the mask
+    out = modifier(scores, mod)
+    assert getattr(mod, "_observed_L_total", None) == L_total, "hook did not record L_total"
+    return out[0, 0]
+
+
+def mask_hash(cell_mask) -> str:
+    removed = sorted(f"{L}:{q}:{k}" for (L, q, k), v in cell_mask.items() if v)
+    return hashlib.sha256("\n".join(removed).encode()).hexdigest()
+
+
+def check(name: str, ok: bool) -> bool:
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+    return ok
+
+
+def main() -> None:
+    ok = True
+    print("1. layout_from_config")
+    ok &= check(f"RoboTwin -> {layout_from_config(ROBOTWIN_COMMON)} == (360, 21)",
+                layout_from_config(ROBOTWIN_COMMON) == (360, 21))
+    ok &= check(f"LIBERO   -> {layout_from_config(LIBERO_COMMON)} == (360, 37)",
+                layout_from_config(LIBERO_COMMON) == (360, 37))
+
+    L_v, L_a = layout_from_config(LIBERO_COMMON)
+    L_total = L_v + L_a + L_U
+    rows = {"Qv": (0, L_v), "Qa": (L_v, L_v + L_a), "Qu": (L_v + L_a, L_total)}
+    cols = {"V": (0, L_v), "A": (L_v, L_v + L_a), "U": (L_v + L_a, L_total)}
+
+    print(f"2. early fusion_layers={FUSION_LAYERS} on L_total={L_total} (= {L_v} + {L_a} + {L_U})")
+    early = make_modifier(build_early_cell_mask(FUSION_LAYERS), L_v=L_v, L_a=L_a)
+    front, back = apply(early, FUSION_LAYERS - 1, L_total), apply(early, FUSION_LAYERS, L_total)
+    ok &= check("layer 14 untouched (no -inf anywhere)", torch.isfinite(front).all().item())
+    good = True
+    for q, (r0, r1) in rows.items():
+        for k, (c0, c1) in cols.items():
+            blk = back[r0:r1, c0:c1]
+            want_removed = k != SELF_REGION[q]
+            got_removed = torch.isinf(blk).all().item()
+            got_kept = torch.isfinite(blk).all().item()
+            if got_removed != want_removed or got_kept == want_removed:
+                good = False
+                print(f"       layer {FUSION_LAYERS} {q}->{k}: removed={got_removed} want={want_removed}")
+    ok &= check("layer 15: every cross-expert block -inf, every within-expert block kept", good)
+    ok &= check("action rows are [360, 397) -- last action token 396 is masked, und token 397 is not",
+                bool(torch.isinf(back[396, 0]).item() and torch.isfinite(back[397, 397]).item()
+                     and torch.isinf(back[396, 397]).item()))
+
+    print("3. wrong L_a must be detectable (RoboTwin 21 on a LIBERO sequence)")
+    wrong = apply(make_modifier(build_early_cell_mask(FUSION_LAYERS), L_v=L_v, L_a=21), FUSION_LAYERS, L_total)
+    ok &= check("mask with L_a=21 differs from mask with L_a=37",
+                not torch.equal(torch.isinf(wrong), torch.isinf(back)))
+    ok &= check("with L_a=21, action tokens 381..396 are misclassified as und rows",
+                bool(torch.isfinite(wrong[396, 397]).item()))
+
+    print(f"4. random seed={SEED}")
+    m1, m2, m3 = build_random_cell_mask(SEED), build_random_cell_mask(SEED), build_random_cell_mask(SEED + 1)
+    per_expert = {q: sum(1 for L in range(NUM_LAYERS) for k in K_MODES if m1[(L, q, k)]) for q in Q_EXPERTS}
+    ok &= check(f"per-expert removed {per_expert} == 45/90 each", all(v == 45 for v in per_expert.values()))
+    ok &= check("<= 2 removed per (layer, expert) row",
+                all(sum(m1[(L, q, k)] for k in K_MODES) <= 2 for L in range(NUM_LAYERS) for q in Q_EXPERTS))
+    ok &= check("same seed -> identical mask", m1 == m2)
+    ok &= check("different seed -> different mask", m1 != m3)
+    for seed, ref in REFERENCE_HASHES.items():
+        ok &= check(f"seed {seed} reproduces the {'paper' if seed == 42 else 'reference'} mask (hash {ref[:12]}...)",
+                    mask_hash(build_random_cell_mask(seed)) == ref)
+
+    print("5. NaN safety (every query row keeps >= 1 finite key)")
+    rnd = make_modifier(m1, L_v=L_v, L_a=L_a)
+    both_ok = True
+    for name, mod in (("early", early), ("random", rnd)):
+        for L in range(NUM_LAYERS):
+            out = apply(mod, L, L_total)
+            if not torch.isfinite(out).any(dim=-1).all().item():
+                both_ok = False
+                print(f"       {name} layer {L}: a row is entirely -inf")
+            if not torch.isfinite(torch.softmax(out.float(), dim=-1)).all().item():
+                both_ok = False
+                print(f"       {name} layer {L}: softmax produced NaN")
+    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, both modes", both_ok)
+
+    print("6. evaluation copy is byte-identical")
+    train_copy = HERE / "fusion_mask.py"
+    eval_copy = HERE.parent / "inference" / "robotwin" / "Motus" / "fusion_mask.py"
+    ok &= check(f"{eval_copy.relative_to(HERE.parent)} == train/fusion_mask.py",
+                eval_copy.is_file() and eval_copy.read_bytes() == train_copy.read_bytes())
+
+    print("\nfusion_mask", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

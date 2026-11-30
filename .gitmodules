@@ -1,0 +1,9 @@
+[submodule "models/openpi/third_party/aloha"]
+	path = models/openpi/third_party/aloha
+	url = https://github.com/Physical-Intelligence/aloha.git
+[submodule "models/openpi/third_party/libero"]
+	path = models/openpi/third_party/libero
+	url = https://github.com/Lifelong-Robot-Learning/LIBERO.git
+[submodule "models/InternVLA-A1/third_party/RoboTwin"]
+	path = models/InternVLA-A1/third_party/RoboTwin
+	url = https://github.com/RoboTwin-Platform/RoboTwin.git

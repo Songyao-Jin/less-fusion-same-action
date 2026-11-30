@@ -1,0 +1,12 @@
+# Basic experiment configuration (keep unchanged)
+policy_name: null
+task_name: null
+task_config: null
+ckpt_setting: null
+seed: null
+instruction_type: unseen
+
+# websocket openpi server (started separately with scripts/serve_policy.py from this fork)
+host: 127.0.0.1
+port: 8000
+pi0_step: 15   # executed actions per inference out of the 50 predicted (paper protocol); RoboTwin's policy/pi05 uses 50

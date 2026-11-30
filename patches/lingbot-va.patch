@@ -1,0 +1,3410 @@
+diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
+--- a/.gitignore	2026-04-28 23:34:14
++++ b/.gitignore	2026-11-30 01:01:49
+@@ -1 +1,6 @@
+-*.pyc
+\ No newline at end of file
++*.pyc
++__pycache__/
++logs/
++outputs/
++visualization/
++train_out/
+Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
+diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
+--- a/README.md	2026-04-28 23:34:14
++++ b/README.md	2026-11-30 13:40:14
+@@ -1,581 +1,142 @@
+-<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
++# LingBot-VA with sparsified expert connectivity
+ 
+-<p align="center">
+-  <a href="https://arxiv.org/abs/2601.21998"><img src="https://img.shields.io/static/v1?label=Paper&message=PDF&color=red&logo=arxiv"></a>
+-  <a href="https://technology.robbyant.com/lingbot-va"><img src="https://img.shields.io/badge/Project-Website-blue"></a>
+-  <a href="https://huggingface.co/collections/robbyant/lingbot-va"><img src="https://img.shields.io/static/v1?label=%F0%9F%A4%97%20Model&message=HuggingFace&color=orange"></a>
+-  <a href="https://modelscope.cn/collections/Robbyant/LingBot-VA"><img src="https://img.shields.io/static/v1?label=%F0%9F%A4%96%20Model&message=ModelScope&color=purple"></a>
+-  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-Apache--2.0-green"></a>
+-</p>
++This directory holds the LingBot-VA code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
++Mixture-of-Transformer based Robot Policy Models*. It is [LingBot-VA](https://github.com/Robbyant/lingbot-va) at
++commit `58c2ae5` plus the changes listed below; everything else is upstream code (the upstream paper PDF and teaser
++video are not included). Installation, the released checkpoints (`lingbot-va-base`, `lingbot-va-posttrain-robotwin`,
++`lingbot-va-posttrain-libero-long`), the released datasets and the dataset layout follow the upstream README at that
++commit, kept here as `README_upstream.md`. The exact delta against upstream is `../../patches/lingbot-va.patch`.
+ 
+-<p align="center">
+-  <img src="assets/teaser_v3.png" width="100%">
+-</p>
++## What was added
+ 
++| Where | What |
++|---|---|
++| `wan_va/modules/model.py` | The two fusion patterns in both attention paths: FlexAttention block masks for training (`layer_cutoff` restricts layers ≥ N to their own block; `pruning_mode='random'` builds one mask per layer from the keep table) and additive SDPA masks in the KV-cache inference path. `layer_cutoff`, `pruning_mode` and `random_seed` are model config fields, so they are written to `transformer/config.json` with every checkpoint and restored by `from_pretrained` at evaluation. |
++| `wan_va/train.py` | Passes the three fields to the model and logs the pattern read back from the loaded model (`[fusion] ...`). Checkpoints additionally save `training_state.pt` (optimizer, learning-rate schedule, step) so an interrupted run resumes (`LINGBOT_RESUME_FROM`); it is kept for the two newest checkpoints only. The action branch's unused text embedder is frozen. |
++| `wan_va/wan_va_server.py` | Logs the restored pattern (`[fusion] ...`); `save_debug_pt` switch for the per-chunk debug dumps (off in the evaluation configs) |
++| `wan_va/configs/less_fusion.py` (registered in `configs/__init__.py`) | The paper's configs, driven by environment variables: `robotwin_fusion_train`, `libero_fusion_train`, `robotwin_fusion_eval`, `libero_fusion_eval` |
++| `wan_va/dataset/lerobot_latent_dataset.py` | Missing `get_safe_version` import |
++| `wan_va/dataset/libero_hdf5_to_lerobot.py`, `check_libero_lerobot.py` | Converter from the raw LIBERO HDF5 demonstrations to the LeRobot + latent layout (the paper's Spatial / Object / Goal datasets) and its checker |
++| `evaluation/robotwin/eval_polict_client_openpi.py` | RoboTwin checkout taken from `ROBOTWIN_ROOT` |
++| `scripts/less_fusion/` | Training launchers for the paper's arms and the two parallel evaluation pools |
++| `tests/` | CPU checks (mask wiring, random keep table, config persistence) and two GPU regression tests |
+ 
++## Fusion patterns: paper ↔ code
+ 
+-https://github.com/user-attachments/assets/cec7b7a6-953b-4fa4-8f1a-47efc1fce547
++LingBot-VA runs its two experts, **video** and **action**, through one shared 30-layer Wan2.2 backbone and tells
++them apart by an attention mask (expert = chunk parity of the token's frame id). Each layer therefore has four
++(query expert, key expert) blocks: two within-expert and two cross-expert. The mask is applied at forward time and
++is not baked into the weights.
+ 
++| Paper | `LINGBOT_FUSION` | Parameters | Effect |
++|---|---|---|---|
++| Dense | `dense` (default) | – | native attention |
++| Early-half fusion (N = 15) | `early` | `LINGBOT_FUSION_LAYERS=15` | layers 15–29: a token attends only the tokens of its own expert in its own chunk (no cross-expert attention, no earlier chunks); layers 0–14 are untouched and still carry the history |
++| Early-layer fusion, N layers | `early` | `LINGBOT_FUSION_LAYERS=N` | layers N–29 likewise |
++| Random (ρ = 0.5) | `random` | `LINGBOT_RANDOM_SEED` (default 42) | in every layer each query expert keeps exactly one of the two key experts, drawn from the seed (60 of the 120 (layer, query expert, key expert) pairs); a query whose kept expert has no keys yet (first chunk) falls back to its own block |
+ 
++In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`
++plus `random_seed` for the random pattern. They are stored in `transformer/config.json`, so **evaluation needs no
++flags**: the server restores the pattern a checkpoint was trained with and logs it as `[fusion] layer_cutoff=...
++pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. A different seed is a
++different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
++loads with `attn_mode='torch'`); the flash-attention path cannot apply it and warns.
+ 
++## Training
+ 
+-## Table of Contents
++Both launchers wrap the upstream trainer (`python -m torch.distributed.run ... -m wan_va.train`) with the paper's
++configs. The trainer and the server pass `attn_mode` explicitly (`flex` / `torch`), so the manual `config.json` edit
++described in the upstream README is not needed here. Set `LINGBOT_WANDB=1` (and the `WANDB_*` variables of the
++upstream README) to log to Weights & Biases.
+ 
+-- [News](#-news)
+-- [Model Download](#-model-download)
+-- [Quick Start](#️-quick-start)
+-  - [Installation](#installation)
+-  - [attn_mode Configuration](#️-important-attn_mode-configuration)
+-  - [Deploying LingBot-VA for Inference](#deploying-lingbot-va-for-inference)
+-    - [Evaluation on RoboTwin-2.0](#evaluation-on-robotwin-20)
+-    - [Evaluation on LIBERO](#evaluation-on-libero)
+-    - [Run Image to Video-Action Generation](#run-image-to-video-action-generation)
+-  - [Post-Training LingBot-VA](#post-training-lingbot-va)
+-    - [Data Preparation](#data-preparation)
+-    - [Custom Dataset Preparation](#custom-dataset-preparation)
+-    - [Training](#training)
+-- [Performance](#-performance)
+-  - [Simulation Evaluation](#simulation-evaluation)
+-  - [Real-world Deployment](#real-world-deployment)
+-- [License](#-license)
+-- [Citation](#citation)
+-- [Acknowledgments](#-acknowledgments)
++**RoboTwin 2.0** (paper Table 2). Dense is the released `lingbot-va-posttrain-robotwin` checkpoint evaluated as is.
++The sparse arms start from its weights and run 50k optimizer updates under their mask on
++`robotwin-clean-and-aug-lerobot` (effective batch 64 = 8 GPUs × batch 1 × 8 accumulation steps; AdamW, lr 1e-5,
++betas (0.9, 0.95), weight decay 0.1, 10 warm-up steps):
+ 
+----
+-
+-## 💫 Meet **LingBot-VA**!  We've built an AR diffusion framework for simultaneous world modeling and action! 🤖✨
+-
+-**LingBot-VA** has focused on:
+-- **Autoregressive Video-Action World Modeling**: Architecturally unifies visual dynamics prediction and action inference within a single interleaved sequence while maintaining their conceptual distinction.
+-- **High-efficiency Execution**: A dual-stream mixture-of-transformers(MoT) architecture with Asynchronous Execution and KV Cache.
+-- **Long-Horizon Performance and Generalization**: High improvements in sample efficiency, long-horizon success rates, and generalization to novel scenes.
+-
+-# 🚀 News
+-- **[2026-04-24]** Weights for post-train on **LIBERO-LONG** released! (**IMPORTANT**: Ensure that `va_libero_cfg.action_snr_shift`, `va_libero_cfg.used_action_channel_ids` and `va_libero_cfg.norm_stat` in [`wan_va/configs/va_libero_cfg.py`](wan_va/configs/va_libero_cfg.py) are synchronized with the latest version of the repository.)
+-- **[2026-04-08]** Post-training and inference code for the **LIBERO** dataset is now available!
+-- **[2026-02-17]** Post-training code and dataset released! Support fine-tuning LingBot-VA on custom robotic manipulation datasets.
+-- **[2026-01-29]** Weights and code for shared backbone released! Please stay tuned for our separated version!
+-
+-
+-
+-
+----
+-
+-
+-
+-# 📦 Model Download
+-- **Pretrained Checkpoints for Post-Training**
+-
+-| Model Name | Huggingface Repository | ModelScope Repository  | Description |
+-| :--- | :--- | :--- | :--- |
+-| lingbot-va-base &nbsp; | [🤗 robbyant/lingbot-va-base &nbsp;](https://huggingface.co/robbyant/lingbot-va-base) | [🤖 Robbyant/lingbot-va-base &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-base)  | LingBot-VA w/ shared backbone|
+-| lingbot-va-posttrain-robotwin &nbsp; | [🤗 robbyant/lingbot-va-posttrain-robotwin &nbsp;](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) | [🤖 Robbyant/lingbot-va-posttrain-robotwin &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-posttrain-robotwin)  | LingBot-VA-Posttrain-Robotwin w/ shared backbone|
+-| lingbot-va-posttrain-libero-long &nbsp; | [🤗 robbyant/lingbot-va-posttrain-libero-long &nbsp;](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long) | [🤖 Robbyant/lingbot-va-posttrain-libero-long &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-posttrain-libero-long)  | LingBot-VA-Posttrain-LIBERO-LONG w/ shared backbone|
+-
+-- **Post-Training Dataset**
+-
+-| Dataset Name | Huggingface Repository | ModelScope Repository | Description |
+-| :--- | :--- | :--- | :--- |
+-| robotwin-clean-and-aug-lerobot &nbsp; | [🤗 robbyant/robotwin-clean-and-aug-lerobot](https://huggingface.co/datasets/robbyant/robotwin-clean-and-aug-lerobot) | [🤖 Robbyant/robotwin-clean-and-aug-lerobot](https://modelscope.cn/datasets/Robbyant/robotwin-clean-and-aug-lerobot) | Cleaned & augmented RoboTwin dataset in LeRobot format for post-training |
+-| libero-long-lerobot &nbsp; | [🤗 robbyant/libero-long-lerobot](https://huggingface.co/datasets/robbyant/libero-long-lerobot) | [🤖 Robbyant/libero-long-lerobot](https://modelscope.cn/datasets/Robbyant/libero-long-lerobot) | LIBERO-Long dataset in LeRobot format for post-training |
+----
+-
+-# 🛠️ Quick Start
+-
+-## Installation
+-**Requirements**
+- • Python == 3.10.16
+- • Pytorch == 2.9.0
+- • CUDA 12.6
+-
+ ```bash
+-pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu126
+-pip install websockets einops diffusers==0.36.0 transformers==4.55.2 accelerate msgpack opencv-python matplotlib ftfy easydict
+-pip install flash-attn --no-build-isolation
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh early  runs/robotwin_early15
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh random runs/robotwin_random
+ ```
+ 
++**LIBERO** (paper Table 3), one run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GPUs ×
++batch 1 × 15 accumulation steps, same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long: Dense is
++the released `lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on
++`libero-long-lerobot`. Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's
++data, and the sparse arms start from that run's 4k checkpoint:
+ 
+-## ⚠️ Important: `attn_mode` Configuration
+-
+-> **You MUST change the `attn_mode` setting depending on whether you are training or running inference.**
+-> Since LingBot-VA is loaded via `from_pretrained`, this parameter is read from the model folder's **`transformer/config.json`**.
+-> You need to **manually edit** this file before launching.
+->
+-> | Mode | `attn_mode` value | Notes |
+-> |---|---|---|
+-> | **Training** | `"flex"` | Required for training. **Will not work** for inference. |
+-> | **Inference / Evaluation** | `"torch"` or `"flashattn"` | Required for inference. `"flex"` will cause errors at eval time. |
+->
+-> **How to change:** Open `<your-model-path>/transformer/config.json`, find the `"attn_mode"` field, and set it to the appropriate value.
+-
+----
+-
+-## Deploying LingBot-VA for Inference
+-LingBot-VA supports both standalone execution and Server-Client architecture which separates the model environment from simulation. By isolating dependencies, the design avoids package clashes and supports distributed inference on GPUs, clusters, and other devices.
+-
+-<!-- ### Standalone  Inference
+-```python
+-python inference.py
+-```
+-This processes the example data from `examples/0/` and saves visualizations to `result/`. -->
+-
+-### Evaluation on RoboTwin-2.0
+-
+-**Preparing the Environment**
+-
+-You can follow the official instructions from the original RoboTwin-2.0 repository:  
+-[https://robotwin-platform.github.io/doc/usage/robotwin-install.html](https://robotwin-platform.github.io/doc/usage/robotwin-install.html)
+-
+-
+-In summary:
+-
+-1. Install Vulkan dependencies:
+-   ```bash
+-   sudo apt install libvulkan1 mesa-vulkan-drivers vulkan-tools
+-   ```
+-
+-2. Clone the RoboTwin repository:
+-   ```bash
+-   git clone https://github.com/RoboTwin-Platform/RoboTwin.git && cd RoboTwin && git checkout 2eeec322
+-   ```
+-
+-3. Modify `script/requirements.txt` with the following content:
+-   ```txt
+-   transforms3d==0.4.2
+-   sapien==3.0.0b1
+-   scipy==1.10.1
+-   mplib==0.2.1
+-   gymnasium==0.29.1
+-   trimesh==4.4.3
+-   open3d==0.18.0
+-   imageio==2.34.2
+-   pydantic
+-   zarr
+-   openai
+-   huggingface_hub==0.36.2
+-   h5py
+-   # For Description Generation
+-   azure==4.0.0
+-   azure-ai-inference
+-   pyglet<2
+-   wandb
+-   moviepy
+-   imageio
+-   termcolor
+-   av
+-   matplotlib
+-   ffmpeg
+-   ```
+-
+-4. Modify line 8 of `script/_install.sh`:
+-   ```bash
+-   pip install "git+https://github.com/facebookresearch/pytorch3d.git@stable" --no-build-isolation
+-   ```
+-
+-5. Install dependencies:
+-   ```bash
+-   bash script/_install.sh
+-   ```
+-
+-6. Download assets:
+-   ```bash
+-   bash script/_download_assets.sh
+-   ```
+-
+- **Deploying the Inference Server**
+ ```bash
+-# single GPU
+-bash evaluation/robotwin/launch_server.sh
+-
+-# multi-GPU
+-bash evaluation/robotwin/launch_server_multigpus.sh
++# Spatial, Object, Goal: dense reference, then the sparse arms from its 4k checkpoint
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=/ckpt/lingbot-va-base \
++  bash scripts/less_fusion/train_libero.sh dense  runs/libero_spatial_dense
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
++  bash scripts/less_fusion/train_libero.sh early  runs/libero_spatial_early15
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
++  bash scripts/less_fusion/train_libero.sh random runs/libero_spatial_random
++# LIBERO-Long: the sparse arms from the released checkpoint
++LINGBOT_DATASET=/data/libero-long-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-libero-long \
++  bash scripts/less_fusion/train_libero.sh early  runs/libero_long_early15
+ ```
+ 
+- **Executing the Inference Client**
+-```bash
+-# single GPU
+-task_name="adjust_bottle";
+-save_root="results/";
+-bash evaluation/robotwin/launch_client.sh ${save_root} ${task_name}
++The Spatial / Object / Goal data were converted from the raw LIBERO demonstrations (HF dataset
++`yifengzhu-hf/LIBERO-datasets`) with `wan_va/dataset/libero_hdf5_to_lerobot.py` into the layout of
++`libero-long-lerobot`: 60 fps 128 × 128 videos (libx264), Wan2.2 VAE latents normalized with the VAE's
++`latents_mean` / `latents_std`, UMT5 embeddings of the task language, the released `empty_emb.pt`. The recipe
++reproduces the released LIBERO-Long dataset from the raw LIBERO-10 files (actions, states and text exactly, latents to
++bf16 precision), which is what `wan_va/dataset/check_libero_lerobot.py --official` verifies; for the other suites it
++checks geometry, NaNs and the latent statistics against the released dataset. All suites use the LIBERO `norm_stat`
++of `va_libero_cfg.py` (carried by the config, not by the dataset).
+ 
+-# multi-GPU
+-save_root="results/"
+-task_group_id=0;
+-bash evaluation/robotwin/launch_client_multigpus.sh ${save_root} ${task_group_id}
+-```
+-
+-Related experiments results will be save in `/path/to/your/RoboTwin/${save_root}`. Please note that an `eval_result` folder is also generated. This is a native output from RoboTwin and is identical to the contents in the results folder; it can be safely ignored.
+-It is important to note that the inference server and client must be deployed on the same machine. For launching multi-GPU client, we padded the original 50 tasks to 56 via duplication and partitioned them into 7 groups to align with the 8-GPU configuration of our inference node. You can specify the `task_group_id` (0-6) to select a particular group for inference. For detailed grouping configurations, please refer to `evaluation/robotwin/launch_client_multigpus.sh`.
+-
+-> **GPU Memory Requirements**: Approximately **24GB VRAM** for single-GPU RoboTwin evaluation with offload mode enabled (VAE and text_encoder offloaded to CPU).
+-
+-
+-### Evaluation on LIBERO
+-Follow the official instructions to install LIBERO, then launch the server and client:
+-
+-
+ ```bash
+-# server
+-bash evaluation/libero/launch_server.sh
+-
+-# client
+-bash evaluation/libero/launch_client.sh
++CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial --download \
++    --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot
++python wan_va/dataset/check_libero_lerobot.py --dataset /data/libero_spatial-lerobot --reference /data/libero-long-lerobot
+ ```
+ 
+-### Run Image to Video-Action Generation
++Checkpoints are written to `<save_root>/checkpoints/checkpoint_step_N/transformer/` (diffusers format, with the
++fusion fields in its `config.json`). The two newest also hold `training_state.pt`; to continue an interrupted run,
++set `LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N` with the same `save_root` (weights, optimizer,
++learning-rate schedule and step are restored; the data order is reshuffled). `LINGBOT_FUSION_LAYERS` (early) and
++`LINGBOT_RANDOM_SEED` (random) select other patterns; `LINGBOT_STEPS`, `LINGBOT_GRAD_ACCUM` and
++`LINGBOT_SAVE_INTERVAL` override the recipe.
+ 
+-We also provide a script for image to video-action generation:
++## Evaluation
+ 
+-```bash
+-NGPU=1 CONFIG_NAME='robotwin_i2av' bash script/run_launch_va_server_sync.sh
+-```
++The evaluation server loads a checkpoint directory with `transformer/`, `vae/`, `text_encoder/` and `tokenizer/`; for
++a trained checkpoint, link the three frozen parts from the released checkpoint:
+ 
+-> **GPU Memory Requirements**: Approximately **18GB VRAM** for single-GPU i2av inference with offload mode enabled (VAE and text_encoder offloaded to CPU).
+-
+-
+-## Post-Training LingBot-VA
+-
+-We support post-training (fine-tuning) LingBot-VA on custom robotic manipulation datasets. The training pipeline uses FSDP for distributed training and integrates with [LeRobot](https://github.com/huggingface/lerobot) dataset format.
+-
+-### Additional Dependencies
+-
+-On top of the base installation, post-training requires:
+-
+ ```bash
+-pip install lerobot==0.3.3 scipy wandb --no-deps
++mkdir eval_ckpt && ln -s $PWD/runs/libero_spatial_early15/checkpoints/checkpoint_step_4000/transformer eval_ckpt/transformer
++for d in vae text_encoder tokenizer; do ln -s /ckpt/lingbot-va-posttrain-libero-long/$d eval_ckpt/$d; done
+ ```
+ 
+-### Data Preparation
++The two pool scripts run the paper's protocol with one resident policy server per GPU and a pool of simulator
++clients that refills a GPU as soon as its task finishes (upstream's `evaluation/` server and clients underneath). Both
++are resumable, write `RUN_INFO.txt` (checkpoint and fusion fields) next to the results and aggregate at the end.
+ 
+-Download the post-training dataset from HuggingFace:
+-
+ ```bash
+-huggingface-cli download --repo-type dataset robbyant/robotwin-clean-and-aug-lerobot --local-dir /path/to/your/dataset
++# RoboTwin 2.0: 50 tasks x 100 episodes, clean and randomized settings (results under the RoboTwin checkout)
++LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin                          bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
++LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin TASK_CONFIG=demo_randomized bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
++# LIBERO: 10 tasks x 50 episodes per suite (libero_spatial | libero_object | libero_goal | libero_10 = LIBERO-Long)
++LINGBOT_EVAL_CKPT=eval_ckpt LIBERO_ROOT=/path/to/LIBERO bash scripts/less_fusion/eval_pool_libero.sh 50 libero_spatial
+ ```
+ 
+-### Custom Dataset Preparation
++The RoboTwin and LIBERO environments are the upstream ones (`README_upstream.md`: RoboTwin 2.0 at `2eeec322` with the
++listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports and output tags are environment
++variables (see the script headers); two LIBERO instances can share a host with disjoint GPUs and ports.
+ 
+-If you want to fine-tune LingBot-VA on your own robotic manipulation data, follow these steps:
++## Tests
+ 
+-#### Example Dataset
+-
+-We provide a converted example dataset based on data from [Issue #29](https://github.com/Robbyant/lingbot-va/issues/29). This dataset has been converted into the expected format and is fully supported for training. You can download it to understand the required data structure:
+-
+-- **Download**: [Example Dataset](https://drive.google.com/file/d/1D52nK4ZOJmWBXKv1nWrLb9YBwq8nKa_b/view?usp=sharing)
+-
+-This example can serve as a reference for converting your own robotic manipulation data into the proper format.
+-
+-#### Data Pipeline Overview
+-
+-When preparing your custom dataset, the data goes through the following processing pipeline:
+-
+-1. **Raw Data** → Convert to LeRobot format (with metadata and video files)
+-2. **Add Action Segmentation** → Add `action_config` to `episodes.jsonl`
+-3. **Extract Latents** → Process videos through VAE according to video specifications
+-4. **Dataset Loading** → Load processed data with proper action dimensions for training
+-
+-The final data should conform to these specifications:
+-
+-**Action Format:**
+-- Output dimension: **30 dimensions**, structured as follows:
+-  - Left arm EEF (end-effector): 7 dimensions
+-  - Right arm EEF (end-effector): 7 dimensions
+-  - Left arm joints: 7 dimensions
+-  - Right arm joints: 7 dimensions
+-  - Left arm gripper: 1 dimension
+-  - Right arm gripper: 1 dimension
+-- In your dataset class loader, map your robot's action dimensions to this standard 30-dimensional format. Missing dimensions are padded with **0**.
+-
+-**Video Format:**
+-- During VAE latent extraction, resize videos to **~256 × 256 pixels** and downsample to **5-15 fps** as a reference (adjust based on your task requirements).
+-
+-#### Implementation Steps
+-
+-**Step 1: Convert your data to LeRobot format**
+-
+-Follow the official [LeRobot dataset documentation](https://github.com/huggingface/lerobot/tree/v0.3.3) to convert your raw data (e.g., HDF5, video files, etc.) into the standard LeRobot dataset format. Ensure that each episode contains the required observation videos, actions, and metadata.
+-
+-**Step 2: Add `action_config` field to `episodes.jsonl`**
+-
+-After converting to LeRobot format, you need to modify the `meta/episodes.jsonl` file to add an `action_config` field to each line. This field describes the temporal segmentation and natural language description of the robot's actions within each episode.
+-
+-Each line in `episodes.jsonl` should follow this format:
+-
+-```json
+-{
+-  "episode_index": 0,
+-  "tasks": ["task description"],
+-  "length": 450,
+-  "action_config": [
+-    {
+-      "start_frame": 0,
+-      "end_frame": 450,
+-      "action_text": "Natural language description of the robot action in this segment.",
+-    }
+-  ]
+-}
+-```
+-
+-- `start_frame` / `end_frame`: The frame range (0-indexed) of the action segment within the episode.
+-- `action_text`: A natural language description of what the robot does in this segment.
+-
+-For episodes with a single continuous action, `start_frame` should be `0` and `end_frame` should equal the episode `length`. You can also define multiple segments per episode if your data contains sequential sub-tasks.
+-
+-**Step 3: Extract video latents with Wan2.2 VAE**
+-
+-LingBot-VA operates on video latent representations rather than raw pixels. You need to extract the latent features using the Wan2.2 VAE encoder and place them under the converted LeRobot dataset directory. Please refer to the [Wan-Video documentation](https://github.com/Wan-Video) for instructions on how to run the VAE encoder.
+-
+-The extracted latent files should be placed under `latents/` in your dataset directory, mirroring the structure of `videos/`:
+-
+-```
+-your_dataset/
+-├── videos/
+-│   └── chunk-000/
+-│       └── observation.images.cam_high/
+-│           ├── episode_000000.mp4
+-│           └── ...
+-├── latents/
+-│   └── chunk-000/
+-│       └── observation.images.cam_high/
+-│           ├── episode_000000_0_450.pth    # named as episode_{index}_{start_frame}_{end_frame}.pth
+-│           └── ...
+-└── meta/
+-    └── episodes.jsonl
+-```
+-
+-Each `.pth` file is a dictionary containing the following fields:
+-
+-| Key | Type | Description |
+-| :--- | :--- | :--- |
+-| `latent` | `Tensor [N, C]` (bfloat16) | Flattened VAE latent features (e.g., shape `[latent_num_frames * latent_height * latent_width, C]`) |
+-| `latent_num_frames` | `int` | Number of temporal frames in the latent space |
+-| `latent_height` | `int` | Spatial height in the latent space |
+-| `latent_width` | `int` | Spatial width in the latent space |
+-| `video_num_frames` | `int` | Number of frames in the (sampled) source video |
+-| `video_height` | `int` | Original video height in pixels |
+-| `video_width` | `int` | Original video width in pixels |
+-| `text_emb` | `Tensor [L, D]` (bfloat16) | Text embedding of the action description (encoded by Wan2.2 text encoder) |
+-| `text` | `str` | The raw action description text |
+-| `frame_ids` | `list[int]` | Sampled frame indices from the original episode (at target fps) |
+-| `start_frame` | `int` | Start frame index matching `action_config` in `episodes.jsonl` |
+-| `end_frame` | `int` | End frame index matching `action_config` in `episodes.jsonl` |
+-| `fps` | `int` | Target sampling fps used for latent extraction |
+-| `ori_fps` | `int` | Original fps of the episode data |
+-
+-The latent file naming convention `episode_{index}_{start_frame}_{end_frame}.pth` corresponds to the `action_config` segments defined in `episodes.jsonl`. For example, an episode with `"start_frame": 0, "end_frame": 450` produces a latent file named `episode_000000_0_450.pth`.
+-
+-### Training
+-
+ ```bash
+-# RoboTwin
+-NGPU=8 CONFIG_NAME='robotwin_train' bash script/run_va_posttrain.sh
+-
+-# LIBERO
+-NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
++python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table, config persistence
++python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
++python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
+ ```
+ 
+-For better training performance, use a larger global batch size (e.g., 32, 64). If you have limited GPU resources, you can increase `gradient_accumulation_steps` to achieve a larger effective batch size.
++## License
+ 
+-
+----
+-
+-# 📊 Performance
+-
+-We evaluate our model on both simulation benchmarks and real-world scenarios, and achieve state-of-the-art performance.
+-
+-## Simulation Evaluation
+-
+-- **RoboTwin 2.0**
+-
+-We are the first to propel RoboTwin 2.0 metrics performance past the 90+ threshold！
+-<table style="border-collapse: collapse; width: auto; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; font-size: 13px; line-height: 1.2;">
+-<!-- 指标说明 -->
+-  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
+-  <thead>
+-    <tr style="border-top: 2px solid black; border-bottom: 1px solid black;">
+-      <th align="left" style="padding: 6px 12px; white-space: nowrap;">Method (Average 50 Tasks)</th>
+-      <th align="center" style="padding: 6px 12px;">Easy SR (%)</th>
+-      <th align="center" style="padding: 6px 12px;">Hard SR (%)</th>
+-    </tr>
+-  </thead>
+-  <tbody>
+-    <tr>
+-      <td style="padding: 4px 12px; white-space: nowrap;">X-VLA</td>
+-      <td align="center">72.9</td>
+-      <td align="center">72.8</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 12px; white-space: nowrap;">&pi;<sub>0</sub></td>
+-      <td align="center">65.9</td>
+-      <td align="center">58.4</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 12px; white-space: nowrap;">&pi;<sub>0.5</sub></td>
+-      <td align="center">82.7</td>
+-      <td align="center">76.8</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 12px; white-space: nowrap;">Motus</td>
+-      <td align="center"><u>88.7</u></td>
+-      <td align="center"><u>87.0</u></td>
+-    </tr>
+-    <tr style="border-top: 1px solid black; border-bottom: 2px solid black;">
+-      <td style="padding: 6px 12px; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
+-      <td align="center"><b>92.9</b> <small>(+4.2)</small></td>
+-      <td align="center"><b>91.6</b> <small>(+4.6)</small></td>
+-    </tr>
+-  </tbody>
+-</table>
+-
+-
+-- **LIBERO**
+-
+-<table style="border-collapse: collapse; width: auto; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; font-size: 13px; line-height: 1.2;">
+-<!-- 指标说明 -->
+-  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
+-  <thead>
+-    <tr style="border-top: 2px solid black; border-bottom: 1px solid black;">
+-      <th align="left" style="padding: 6px 10px; border-right: 1px solid black; white-space: nowrap;">Methods</th>
+-      <th align="center" style="padding: 6px 8px;">Spatial</th>
+-      <th align="center" style="padding: 6px 8px;">Object</th>
+-      <th align="center" style="padding: 6px 8px;">Goal</th>
+-      <th align="center" style="padding: 6px 8px;">Long</th>
+-      <th align="center" style="padding: 6px 8px;">Avg</th>
+-    </tr>
+-  </thead>
+-  <tbody>
+-    <tr>
+-      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">&pi;<sub>0</sub></td>
+-      <td align="center">96.8</td><td align="center">98.8</td><td align="center">95.8</td><td align="center">85.2</td><td align="center">94.1</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">&pi;<sub>0.5</sub></td>
+-      <td align="center">98.8</td><td align="center">98.2</td><td align="center">98.0</td><td align="center">92.4</td><td align="center">96.9</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">OpenVLA</td>
+-      <td align="center">84.7</td><td align="center">88.4</td><td align="center">79.2</td><td align="center">53.7</td><td align="center">76.5</td>
+-    </tr>
+-    <tr>
+-      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">X-VLA</td>
+-      <td align="center">98.2</td><td align="center">98.6</td><td align="center">97.8</td><td align="center">97.6</td><td align="center">98.1</td>
+-    </tr>
+-    <tr style="border-top: 1.5px solid black; border-bottom: 2px solid black;">
+-      <td style="padding: 5px 10px; border-right: 1px solid black; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
+-      <td align="center"><b>98.5 &plusmn; 0.3</b></td>
+-      <td align="center"><b>99.6 &plusmn; 0.3</b></td>
+-      <td align="center"><b>97.2 &plusmn; 0.2</b></td>
+-      <td align="center"><b>98.5 &plusmn; 0.5</b></td>
+-      <td align="center"><b>98.5</b></td>
+-    </tr>
+-  </tbody>
+-</table>
+-
+-
+-
+-&nbsp;
+-
+-## Real-world Deployment
+-
+-Six manipulation tasks across three categories: longhorizon tasks (Make Breakfast, Pick Screws), precision tasks (Insert Tube, Unpack Delivery), and deformable & articulated object
+-manipulation (Fold Clothes, Fold Pants). Our method achieves state-of-the-art performance on both metrics (Progress Rate and Success Rate) with <b>only 50 trials</b> per task, substantially outperforming strong baseline &pi;<sub>0.5</sub>.
+-
+-<div style="text-align: left; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; line-height: 1.6;">
+-
+-  <!-- 第一部分：PS 说明 -->
+-  <div style="margin-bottom: 5px;"><strong>Progress Score (PS):</strong> The average score across all trials divided by the maximum possible score, expressed as a percentage:</div>
+-
+-  PS = Average_Progress / Max_Steps &times; 100%
+-
+-  <!-- 第二部分：SR 说明 -->
+-  <div style="margin-bottom: 5px;"><strong>Success Rate (SR):</strong> The number of successful trials divided by the total number of trials, expressed as a percentage:</div>
+-
+-  SR = Successful_Trials / N &times; 100%
+-
+-</div>
+-
+-
+-
+-<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;">
+-  <!-- 指标说明 -->
+-  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
+-  
+-  <table style="border-collapse: collapse; width: auto; font-size: 13px; line-height: 1.2;">
+-    <thead>
+-      <tr style="border-top: 2px solid black;">
+-        <th rowspan="2" align="left" style="padding: 4px 10px; border-bottom: 1px solid black; white-space: nowrap;"><b>Task</b></th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Make Breakfast</th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Pick Screws</th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Insert Tube</th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Unpack Delivery</th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Fold Clothes</th>
+-        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Fold Pants</th>
+-      </tr>
+-      <tr style="border-bottom: 1px solid black;">
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-        <th style="padding: 4px 8px;">PS</th>
+-        <th style="padding: 4px 8px;">SR</th>
+-      </tr>
+-    </thead>
+-    <tbody>
+-      <tr>
+-        <td style="padding: 6px 10px; white-space: nowrap;">&pi;<sub>0.5</sub></td>
+-        <td align="center">73.0</td><td align="center">70.0</td>
+-        <td align="center">74.0</td><td align="center">50.0</td>
+-        <td align="center">79.2</td><td align="center">30.0</td>
+-        <td align="center">73.0</td><td align="center">25.0</td>
+-        <td align="center"><b>62.9</b></td><td align="center">30.0</td>
+-        <td align="center">30.0</td><td align="center">30.0</td>
+-      </tr>
+-      <tr style="border-bottom: 2px solid black;">
+-        <td style="padding: 6px 10px; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
+-        <td align="center"><b>97.0</b></td><td align="center"><b>75.0</b></td>
+-        <td align="center"><b>82.5</b></td><td align="center"><b>70.0</b></td>
+-        <td align="center"><b>85.8</b></td><td align="center"><b>40.0</b></td>
+-        <td align="center"><b>84.5</b></td><td align="center"><b>65.0</b></td>
+-        <td align="center">48.8</td><td align="center"><b>35.0</b></td>
+-        <td align="center"><b>76.7</b></td><td align="center"><b>70.0</b></td>
+-      </tr>
+-    </tbody>
+-  </table>
+-</div>
+-
+-
+-# 🪪 License
+-
+-This project is released under the Apache License 2.0. See [LICENSE](LICENSE.txt) file for details.
+-
+-# 📚Citation
+-
+-```bibtex
+-@article{lingbot-va2026,
+-  title={Causal World Modeling for Robot Control},
+-  author={Li, Lin and Zhang, Qihang and Luo, Yiming and Yang, Shuai and Wang, Ruilin and Han, Fei and Yu, Mingrui and Gao, Zelin and Xue, Nan and Zhu, Xing and Shen, Yujun and Xu, Yinghao},
+-  journal={arXiv preprint arXiv:2601.21998},
+-  year={2026}
+-}
+-```
+-
+-# 🧩 Acknowledgments
+-
+-This work builds upon several excellent open-source projects:
+-
+-- [Wan-Video](https://github.com/Wan-Video) - Vision transformer backbone
+-- [MoT](https://github.com/facebookresearch/Mixture-of-Transformers) - Mixture-of-Transformers architecture
+-- The broader open-source computer vision and robotics communities
+-
+----
+-
+-For questions, discussions, or collaborations:
+-
+-- **Issues**: Open an [issue](https://github.com/robbyant/lingbot-va/issues) on GitHub
+-- **Email**: Contact Dr. [Qihang Zhang](https://zqh0253.github.io/) (liuhuan.zqh@antgroup.com) or Dr. [Lin Li](https://lilin-hitcrt.github.io/) (fengchang.ll@antgroup.com) 
++Upstream LingBot-VA is released under the Apache License 2.0 (`LICENSE.txt`); the changes in this directory are
++released under the same license.
+diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
+--- a/README_upstream.md	1969-12-31 16:00:00
++++ b/README_upstream.md	2026-11-30 01:07:03
+@@ -0,0 +1,581 @@
++<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
++
++<p align="center">
++  <a href="https://arxiv.org/abs/2601.21998"><img src="https://img.shields.io/static/v1?label=Paper&message=PDF&color=red&logo=arxiv"></a>
++  <a href="https://technology.robbyant.com/lingbot-va"><img src="https://img.shields.io/badge/Project-Website-blue"></a>
++  <a href="https://huggingface.co/collections/robbyant/lingbot-va"><img src="https://img.shields.io/static/v1?label=%F0%9F%A4%97%20Model&message=HuggingFace&color=orange"></a>
++  <a href="https://modelscope.cn/collections/Robbyant/LingBot-VA"><img src="https://img.shields.io/static/v1?label=%F0%9F%A4%96%20Model&message=ModelScope&color=purple"></a>
++  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-Apache--2.0-green"></a>
++</p>
++
++<p align="center">
++  <img src="assets/teaser_v3.png" width="100%">
++</p>
++
++
++
++https://github.com/user-attachments/assets/cec7b7a6-953b-4fa4-8f1a-47efc1fce547
++
++
++
++
++## Table of Contents
++
++- [News](#-news)
++- [Model Download](#-model-download)
++- [Quick Start](#️-quick-start)
++  - [Installation](#installation)
++  - [attn_mode Configuration](#️-important-attn_mode-configuration)
++  - [Deploying LingBot-VA for Inference](#deploying-lingbot-va-for-inference)
++    - [Evaluation on RoboTwin-2.0](#evaluation-on-robotwin-20)
++    - [Evaluation on LIBERO](#evaluation-on-libero)
++    - [Run Image to Video-Action Generation](#run-image-to-video-action-generation)
++  - [Post-Training LingBot-VA](#post-training-lingbot-va)
++    - [Data Preparation](#data-preparation)
++    - [Custom Dataset Preparation](#custom-dataset-preparation)
++    - [Training](#training)
++- [Performance](#-performance)
++  - [Simulation Evaluation](#simulation-evaluation)
++  - [Real-world Deployment](#real-world-deployment)
++- [License](#-license)
++- [Citation](#citation)
++- [Acknowledgments](#-acknowledgments)
++
++---
++
++## 💫 Meet **LingBot-VA**!  We've built an AR diffusion framework for simultaneous world modeling and action! 🤖✨
++
++**LingBot-VA** has focused on:
++- **Autoregressive Video-Action World Modeling**: Architecturally unifies visual dynamics prediction and action inference within a single interleaved sequence while maintaining their conceptual distinction.
++- **High-efficiency Execution**: A dual-stream mixture-of-transformers(MoT) architecture with Asynchronous Execution and KV Cache.
++- **Long-Horizon Performance and Generalization**: High improvements in sample efficiency, long-horizon success rates, and generalization to novel scenes.
++
++# 🚀 News
++- **[2026-04-24]** Weights for post-train on **LIBERO-LONG** released! (**IMPORTANT**: Ensure that `va_libero_cfg.action_snr_shift`, `va_libero_cfg.used_action_channel_ids` and `va_libero_cfg.norm_stat` in [`wan_va/configs/va_libero_cfg.py`](wan_va/configs/va_libero_cfg.py) are synchronized with the latest version of the repository.)
++- **[2026-04-08]** Post-training and inference code for the **LIBERO** dataset is now available!
++- **[2026-02-17]** Post-training code and dataset released! Support fine-tuning LingBot-VA on custom robotic manipulation datasets.
++- **[2026-01-29]** Weights and code for shared backbone released! Please stay tuned for our separated version!
++
++
++
++
++---
++
++
++
++# 📦 Model Download
++- **Pretrained Checkpoints for Post-Training**
++
++| Model Name | Huggingface Repository | ModelScope Repository  | Description |
++| :--- | :--- | :--- | :--- |
++| lingbot-va-base &nbsp; | [🤗 robbyant/lingbot-va-base &nbsp;](https://huggingface.co/robbyant/lingbot-va-base) | [🤖 Robbyant/lingbot-va-base &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-base)  | LingBot-VA w/ shared backbone|
++| lingbot-va-posttrain-robotwin &nbsp; | [🤗 robbyant/lingbot-va-posttrain-robotwin &nbsp;](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) | [🤖 Robbyant/lingbot-va-posttrain-robotwin &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-posttrain-robotwin)  | LingBot-VA-Posttrain-Robotwin w/ shared backbone|
++| lingbot-va-posttrain-libero-long &nbsp; | [🤗 robbyant/lingbot-va-posttrain-libero-long &nbsp;](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long) | [🤖 Robbyant/lingbot-va-posttrain-libero-long &nbsp;](https://modelscope.cn/models/Robbyant/lingbot-va-posttrain-libero-long)  | LingBot-VA-Posttrain-LIBERO-LONG w/ shared backbone|
++
++- **Post-Training Dataset**
++
++| Dataset Name | Huggingface Repository | ModelScope Repository | Description |
++| :--- | :--- | :--- | :--- |
++| robotwin-clean-and-aug-lerobot &nbsp; | [🤗 robbyant/robotwin-clean-and-aug-lerobot](https://huggingface.co/datasets/robbyant/robotwin-clean-and-aug-lerobot) | [🤖 Robbyant/robotwin-clean-and-aug-lerobot](https://modelscope.cn/datasets/Robbyant/robotwin-clean-and-aug-lerobot) | Cleaned & augmented RoboTwin dataset in LeRobot format for post-training |
++| libero-long-lerobot &nbsp; | [🤗 robbyant/libero-long-lerobot](https://huggingface.co/datasets/robbyant/libero-long-lerobot) | [🤖 Robbyant/libero-long-lerobot](https://modelscope.cn/datasets/Robbyant/libero-long-lerobot) | LIBERO-Long dataset in LeRobot format for post-training |
++---
++
++# 🛠️ Quick Start
++
++## Installation
++**Requirements**
++ • Python == 3.10.16
++ • Pytorch == 2.9.0
++ • CUDA 12.6
++
++```bash
++pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu126
++pip install websockets einops diffusers==0.36.0 transformers==4.55.2 accelerate msgpack opencv-python matplotlib ftfy easydict
++pip install flash-attn --no-build-isolation
++```
++
++
++## ⚠️ Important: `attn_mode` Configuration
++
++> **You MUST change the `attn_mode` setting depending on whether you are training or running inference.**
++> Since LingBot-VA is loaded via `from_pretrained`, this parameter is read from the model folder's **`transformer/config.json`**.
++> You need to **manually edit** this file before launching.
++>
++> | Mode | `attn_mode` value | Notes |
++> |---|---|---|
++> | **Training** | `"flex"` | Required for training. **Will not work** for inference. |
++> | **Inference / Evaluation** | `"torch"` or `"flashattn"` | Required for inference. `"flex"` will cause errors at eval time. |
++>
++> **How to change:** Open `<your-model-path>/transformer/config.json`, find the `"attn_mode"` field, and set it to the appropriate value.
++
++---
++
++## Deploying LingBot-VA for Inference
++LingBot-VA supports both standalone execution and Server-Client architecture which separates the model environment from simulation. By isolating dependencies, the design avoids package clashes and supports distributed inference on GPUs, clusters, and other devices.
++
++<!-- ### Standalone  Inference
++```python
++python inference.py
++```
++This processes the example data from `examples/0/` and saves visualizations to `result/`. -->
++
++### Evaluation on RoboTwin-2.0
++
++**Preparing the Environment**
++
++You can follow the official instructions from the original RoboTwin-2.0 repository:  
++[https://robotwin-platform.github.io/doc/usage/robotwin-install.html](https://robotwin-platform.github.io/doc/usage/robotwin-install.html)
++
++
++In summary:
++
++1. Install Vulkan dependencies:
++   ```bash
++   sudo apt install libvulkan1 mesa-vulkan-drivers vulkan-tools
++   ```
++
++2. Clone the RoboTwin repository:
++   ```bash
++   git clone https://github.com/RoboTwin-Platform/RoboTwin.git && cd RoboTwin && git checkout 2eeec322
++   ```
++
++3. Modify `script/requirements.txt` with the following content:
++   ```txt
++   transforms3d==0.4.2
++   sapien==3.0.0b1
++   scipy==1.10.1
++   mplib==0.2.1
++   gymnasium==0.29.1
++   trimesh==4.4.3
++   open3d==0.18.0
++   imageio==2.34.2
++   pydantic
++   zarr
++   openai
++   huggingface_hub==0.36.2
++   h5py
++   # For Description Generation
++   azure==4.0.0
++   azure-ai-inference
++   pyglet<2
++   wandb
++   moviepy
++   imageio
++   termcolor
++   av
++   matplotlib
++   ffmpeg
++   ```
++
++4. Modify line 8 of `script/_install.sh`:
++   ```bash
++   pip install "git+https://github.com/facebookresearch/pytorch3d.git@stable" --no-build-isolation
++   ```
++
++5. Install dependencies:
++   ```bash
++   bash script/_install.sh
++   ```
++
++6. Download assets:
++   ```bash
++   bash script/_download_assets.sh
++   ```
++
++ **Deploying the Inference Server**
++```bash
++# single GPU
++bash evaluation/robotwin/launch_server.sh
++
++# multi-GPU
++bash evaluation/robotwin/launch_server_multigpus.sh
++```
++
++ **Executing the Inference Client**
++```bash
++# single GPU
++task_name="adjust_bottle";
++save_root="results/";
++bash evaluation/robotwin/launch_client.sh ${save_root} ${task_name}
++
++# multi-GPU
++save_root="results/"
++task_group_id=0;
++bash evaluation/robotwin/launch_client_multigpus.sh ${save_root} ${task_group_id}
++```
++
++Related experiments results will be save in `/path/to/your/RoboTwin/${save_root}`. Please note that an `eval_result` folder is also generated. This is a native output from RoboTwin and is identical to the contents in the results folder; it can be safely ignored.
++It is important to note that the inference server and client must be deployed on the same machine. For launching multi-GPU client, we padded the original 50 tasks to 56 via duplication and partitioned them into 7 groups to align with the 8-GPU configuration of our inference node. You can specify the `task_group_id` (0-6) to select a particular group for inference. For detailed grouping configurations, please refer to `evaluation/robotwin/launch_client_multigpus.sh`.
++
++> **GPU Memory Requirements**: Approximately **24GB VRAM** for single-GPU RoboTwin evaluation with offload mode enabled (VAE and text_encoder offloaded to CPU).
++
++
++### Evaluation on LIBERO
++Follow the official instructions to install LIBERO, then launch the server and client:
++
++
++```bash
++# server
++bash evaluation/libero/launch_server.sh
++
++# client
++bash evaluation/libero/launch_client.sh
++```
++
++### Run Image to Video-Action Generation
++
++We also provide a script for image to video-action generation:
++
++```bash
++NGPU=1 CONFIG_NAME='robotwin_i2av' bash script/run_launch_va_server_sync.sh
++```
++
++> **GPU Memory Requirements**: Approximately **18GB VRAM** for single-GPU i2av inference with offload mode enabled (VAE and text_encoder offloaded to CPU).
++
++
++## Post-Training LingBot-VA
++
++We support post-training (fine-tuning) LingBot-VA on custom robotic manipulation datasets. The training pipeline uses FSDP for distributed training and integrates with [LeRobot](https://github.com/huggingface/lerobot) dataset format.
++
++### Additional Dependencies
++
++On top of the base installation, post-training requires:
++
++```bash
++pip install lerobot==0.3.3 scipy wandb --no-deps
++```
++
++### Data Preparation
++
++Download the post-training dataset from HuggingFace:
++
++```bash
++huggingface-cli download --repo-type dataset robbyant/robotwin-clean-and-aug-lerobot --local-dir /path/to/your/dataset
++```
++
++### Custom Dataset Preparation
++
++If you want to fine-tune LingBot-VA on your own robotic manipulation data, follow these steps:
++
++#### Example Dataset
++
++We provide a converted example dataset based on data from [Issue #29](https://github.com/Robbyant/lingbot-va/issues/29). This dataset has been converted into the expected format and is fully supported for training. You can download it to understand the required data structure:
++
++- **Download**: [Example Dataset](https://drive.google.com/file/d/1D52nK4ZOJmWBXKv1nWrLb9YBwq8nKa_b/view?usp=sharing)
++
++This example can serve as a reference for converting your own robotic manipulation data into the proper format.
++
++#### Data Pipeline Overview
++
++When preparing your custom dataset, the data goes through the following processing pipeline:
++
++1. **Raw Data** → Convert to LeRobot format (with metadata and video files)
++2. **Add Action Segmentation** → Add `action_config` to `episodes.jsonl`
++3. **Extract Latents** → Process videos through VAE according to video specifications
++4. **Dataset Loading** → Load processed data with proper action dimensions for training
++
++The final data should conform to these specifications:
++
++**Action Format:**
++- Output dimension: **30 dimensions**, structured as follows:
++  - Left arm EEF (end-effector): 7 dimensions
++  - Right arm EEF (end-effector): 7 dimensions
++  - Left arm joints: 7 dimensions
++  - Right arm joints: 7 dimensions
++  - Left arm gripper: 1 dimension
++  - Right arm gripper: 1 dimension
++- In your dataset class loader, map your robot's action dimensions to this standard 30-dimensional format. Missing dimensions are padded with **0**.
++
++**Video Format:**
++- During VAE latent extraction, resize videos to **~256 × 256 pixels** and downsample to **5-15 fps** as a reference (adjust based on your task requirements).
++
++#### Implementation Steps
++
++**Step 1: Convert your data to LeRobot format**
++
++Follow the official [LeRobot dataset documentation](https://github.com/huggingface/lerobot/tree/v0.3.3) to convert your raw data (e.g., HDF5, video files, etc.) into the standard LeRobot dataset format. Ensure that each episode contains the required observation videos, actions, and metadata.
++
++**Step 2: Add `action_config` field to `episodes.jsonl`**
++
++After converting to LeRobot format, you need to modify the `meta/episodes.jsonl` file to add an `action_config` field to each line. This field describes the temporal segmentation and natural language description of the robot's actions within each episode.
++
++Each line in `episodes.jsonl` should follow this format:
++
++```json
++{
++  "episode_index": 0,
++  "tasks": ["task description"],
++  "length": 450,
++  "action_config": [
++    {
++      "start_frame": 0,
++      "end_frame": 450,
++      "action_text": "Natural language description of the robot action in this segment.",
++    }
++  ]
++}
++```
++
++- `start_frame` / `end_frame`: The frame range (0-indexed) of the action segment within the episode.
++- `action_text`: A natural language description of what the robot does in this segment.
++
++For episodes with a single continuous action, `start_frame` should be `0` and `end_frame` should equal the episode `length`. You can also define multiple segments per episode if your data contains sequential sub-tasks.
++
++**Step 3: Extract video latents with Wan2.2 VAE**
++
++LingBot-VA operates on video latent representations rather than raw pixels. You need to extract the latent features using the Wan2.2 VAE encoder and place them under the converted LeRobot dataset directory. Please refer to the [Wan-Video documentation](https://github.com/Wan-Video) for instructions on how to run the VAE encoder.
++
++The extracted latent files should be placed under `latents/` in your dataset directory, mirroring the structure of `videos/`:
++
++```
++your_dataset/
++├── videos/
++│   └── chunk-000/
++│       └── observation.images.cam_high/
++│           ├── episode_000000.mp4
++│           └── ...
++├── latents/
++│   └── chunk-000/
++│       └── observation.images.cam_high/
++│           ├── episode_000000_0_450.pth    # named as episode_{index}_{start_frame}_{end_frame}.pth
++│           └── ...
++└── meta/
++    └── episodes.jsonl
++```
++
++Each `.pth` file is a dictionary containing the following fields:
++
++| Key | Type | Description |
++| :--- | :--- | :--- |
++| `latent` | `Tensor [N, C]` (bfloat16) | Flattened VAE latent features (e.g., shape `[latent_num_frames * latent_height * latent_width, C]`) |
++| `latent_num_frames` | `int` | Number of temporal frames in the latent space |
++| `latent_height` | `int` | Spatial height in the latent space |
++| `latent_width` | `int` | Spatial width in the latent space |
++| `video_num_frames` | `int` | Number of frames in the (sampled) source video |
++| `video_height` | `int` | Original video height in pixels |
++| `video_width` | `int` | Original video width in pixels |
++| `text_emb` | `Tensor [L, D]` (bfloat16) | Text embedding of the action description (encoded by Wan2.2 text encoder) |
++| `text` | `str` | The raw action description text |
++| `frame_ids` | `list[int]` | Sampled frame indices from the original episode (at target fps) |
++| `start_frame` | `int` | Start frame index matching `action_config` in `episodes.jsonl` |
++| `end_frame` | `int` | End frame index matching `action_config` in `episodes.jsonl` |
++| `fps` | `int` | Target sampling fps used for latent extraction |
++| `ori_fps` | `int` | Original fps of the episode data |
++
++The latent file naming convention `episode_{index}_{start_frame}_{end_frame}.pth` corresponds to the `action_config` segments defined in `episodes.jsonl`. For example, an episode with `"start_frame": 0, "end_frame": 450` produces a latent file named `episode_000000_0_450.pth`.
++
++### Training
++
++```bash
++# RoboTwin
++NGPU=8 CONFIG_NAME='robotwin_train' bash script/run_va_posttrain.sh
++
++# LIBERO
++NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
++```
++
++For better training performance, use a larger global batch size (e.g., 32, 64). If you have limited GPU resources, you can increase `gradient_accumulation_steps` to achieve a larger effective batch size.
++
++
++---
++
++# 📊 Performance
++
++We evaluate our model on both simulation benchmarks and real-world scenarios, and achieve state-of-the-art performance.
++
++## Simulation Evaluation
++
++- **RoboTwin 2.0**
++
++We are the first to propel RoboTwin 2.0 metrics performance past the 90+ threshold！
++<table style="border-collapse: collapse; width: auto; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; font-size: 13px; line-height: 1.2;">
++<!-- 指标说明 -->
++  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
++  <thead>
++    <tr style="border-top: 2px solid black; border-bottom: 1px solid black;">
++      <th align="left" style="padding: 6px 12px; white-space: nowrap;">Method (Average 50 Tasks)</th>
++      <th align="center" style="padding: 6px 12px;">Easy SR (%)</th>
++      <th align="center" style="padding: 6px 12px;">Hard SR (%)</th>
++    </tr>
++  </thead>
++  <tbody>
++    <tr>
++      <td style="padding: 4px 12px; white-space: nowrap;">X-VLA</td>
++      <td align="center">72.9</td>
++      <td align="center">72.8</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 12px; white-space: nowrap;">&pi;<sub>0</sub></td>
++      <td align="center">65.9</td>
++      <td align="center">58.4</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 12px; white-space: nowrap;">&pi;<sub>0.5</sub></td>
++      <td align="center">82.7</td>
++      <td align="center">76.8</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 12px; white-space: nowrap;">Motus</td>
++      <td align="center"><u>88.7</u></td>
++      <td align="center"><u>87.0</u></td>
++    </tr>
++    <tr style="border-top: 1px solid black; border-bottom: 2px solid black;">
++      <td style="padding: 6px 12px; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
++      <td align="center"><b>92.9</b> <small>(+4.2)</small></td>
++      <td align="center"><b>91.6</b> <small>(+4.6)</small></td>
++    </tr>
++  </tbody>
++</table>
++
++
++- **LIBERO**
++
++<table style="border-collapse: collapse; width: auto; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; font-size: 13px; line-height: 1.2;">
++<!-- 指标说明 -->
++  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
++  <thead>
++    <tr style="border-top: 2px solid black; border-bottom: 1px solid black;">
++      <th align="left" style="padding: 6px 10px; border-right: 1px solid black; white-space: nowrap;">Methods</th>
++      <th align="center" style="padding: 6px 8px;">Spatial</th>
++      <th align="center" style="padding: 6px 8px;">Object</th>
++      <th align="center" style="padding: 6px 8px;">Goal</th>
++      <th align="center" style="padding: 6px 8px;">Long</th>
++      <th align="center" style="padding: 6px 8px;">Avg</th>
++    </tr>
++  </thead>
++  <tbody>
++    <tr>
++      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">&pi;<sub>0</sub></td>
++      <td align="center">96.8</td><td align="center">98.8</td><td align="center">95.8</td><td align="center">85.2</td><td align="center">94.1</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">&pi;<sub>0.5</sub></td>
++      <td align="center">98.8</td><td align="center">98.2</td><td align="center">98.0</td><td align="center">92.4</td><td align="center">96.9</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">OpenVLA</td>
++      <td align="center">84.7</td><td align="center">88.4</td><td align="center">79.2</td><td align="center">53.7</td><td align="center">76.5</td>
++    </tr>
++    <tr>
++      <td style="padding: 4px 10px; border-right: 1px solid black; white-space: nowrap;">X-VLA</td>
++      <td align="center">98.2</td><td align="center">98.6</td><td align="center">97.8</td><td align="center">97.6</td><td align="center">98.1</td>
++    </tr>
++    <tr style="border-top: 1.5px solid black; border-bottom: 2px solid black;">
++      <td style="padding: 5px 10px; border-right: 1px solid black; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
++      <td align="center"><b>98.5 &plusmn; 0.3</b></td>
++      <td align="center"><b>99.6 &plusmn; 0.3</b></td>
++      <td align="center"><b>97.2 &plusmn; 0.2</b></td>
++      <td align="center"><b>98.5 &plusmn; 0.5</b></td>
++      <td align="center"><b>98.5</b></td>
++    </tr>
++  </tbody>
++</table>
++
++
++
++&nbsp;
++
++## Real-world Deployment
++
++Six manipulation tasks across three categories: longhorizon tasks (Make Breakfast, Pick Screws), precision tasks (Insert Tube, Unpack Delivery), and deformable & articulated object
++manipulation (Fold Clothes, Fold Pants). Our method achieves state-of-the-art performance on both metrics (Progress Rate and Success Rate) with <b>only 50 trials</b> per task, substantially outperforming strong baseline &pi;<sub>0.5</sub>.
++
++<div style="text-align: left; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; line-height: 1.6;">
++
++  <!-- 第一部分：PS 说明 -->
++  <div style="margin-bottom: 5px;"><strong>Progress Score (PS):</strong> The average score across all trials divided by the maximum possible score, expressed as a percentage:</div>
++
++  PS = Average_Progress / Max_Steps &times; 100%
++
++  <!-- 第二部分：SR 说明 -->
++  <div style="margin-bottom: 5px;"><strong>Success Rate (SR):</strong> The number of successful trials divided by the total number of trials, expressed as a percentage:</div>
++
++  SR = Successful_Trials / N &times; 100%
++
++</div>
++
++
++
++<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;">
++  <!-- 指标说明 -->
++  <p style="font-size: 12px; color: #666; margin-bottom: 5px;">* All metrics are reported in percentage (%). Higher values are <b>bolded</b>.</p>
++  
++  <table style="border-collapse: collapse; width: auto; font-size: 13px; line-height: 1.2;">
++    <thead>
++      <tr style="border-top: 2px solid black;">
++        <th rowspan="2" align="left" style="padding: 4px 10px; border-bottom: 1px solid black; white-space: nowrap;"><b>Task</b></th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Make Breakfast</th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Pick Screws</th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Insert Tube</th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Unpack Delivery</th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Fold Clothes</th>
++        <th colspan="2" style="padding: 4px 10px; border-bottom: 1px solid black;">Fold Pants</th>
++      </tr>
++      <tr style="border-bottom: 1px solid black;">
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++        <th style="padding: 4px 8px;">PS</th>
++        <th style="padding: 4px 8px;">SR</th>
++      </tr>
++    </thead>
++    <tbody>
++      <tr>
++        <td style="padding: 6px 10px; white-space: nowrap;">&pi;<sub>0.5</sub></td>
++        <td align="center">73.0</td><td align="center">70.0</td>
++        <td align="center">74.0</td><td align="center">50.0</td>
++        <td align="center">79.2</td><td align="center">30.0</td>
++        <td align="center">73.0</td><td align="center">25.0</td>
++        <td align="center"><b>62.9</b></td><td align="center">30.0</td>
++        <td align="center">30.0</td><td align="center">30.0</td>
++      </tr>
++      <tr style="border-bottom: 2px solid black;">
++        <td style="padding: 6px 10px; white-space: nowrap;"><b>LingBot-VA (Ours)</b></td>
++        <td align="center"><b>97.0</b></td><td align="center"><b>75.0</b></td>
++        <td align="center"><b>82.5</b></td><td align="center"><b>70.0</b></td>
++        <td align="center"><b>85.8</b></td><td align="center"><b>40.0</b></td>
++        <td align="center"><b>84.5</b></td><td align="center"><b>65.0</b></td>
++        <td align="center">48.8</td><td align="center"><b>35.0</b></td>
++        <td align="center"><b>76.7</b></td><td align="center"><b>70.0</b></td>
++      </tr>
++    </tbody>
++  </table>
++</div>
++
++
++# 🪪 License
++
++This project is released under the Apache License 2.0. See [LICENSE](LICENSE.txt) file for details.
++
++# 📚Citation
++
++```bibtex
++@article{lingbot-va2026,
++  title={Causal World Modeling for Robot Control},
++  author={Li, Lin and Zhang, Qihang and Luo, Yiming and Yang, Shuai and Wang, Ruilin and Han, Fei and Yu, Mingrui and Gao, Zelin and Xue, Nan and Zhu, Xing and Shen, Yujun and Xu, Yinghao},
++  journal={arXiv preprint arXiv:2601.21998},
++  year={2026}
++}
++```
++
++# 🧩 Acknowledgments
++
++This work builds upon several excellent open-source projects:
++
++- [Wan-Video](https://github.com/Wan-Video) - Vision transformer backbone
++- [MoT](https://github.com/facebookresearch/Mixture-of-Transformers) - Mixture-of-Transformers architecture
++- The broader open-source computer vision and robotics communities
++
++---
++
++For questions, discussions, or collaborations:
++
++- **Issues**: Open an [issue](https://github.com/robbyant/lingbot-va/issues) on GitHub
++- **Email**: Contact Dr. [Qihang Zhang](https://zqh0253.github.io/) (liuhuan.zqh@antgroup.com) or Dr. [Lin Li](https://lilin-hitcrt.github.io/) (fengchang.ll@antgroup.com) 
+Binary files a/assets/teaser.mp4 and b/assets/teaser.mp4 differ
+diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/robotwin/eval_polict_client_openpi.py b/evaluation/robotwin/eval_polict_client_openpi.py
+--- a/evaluation/robotwin/eval_polict_client_openpi.py	2026-04-28 23:34:14
++++ b/evaluation/robotwin/eval_polict_client_openpi.py	2026-11-30 01:01:49
+@@ -6,7 +6,8 @@
+ import cv2
+ from pathlib import Path
+ 
+-robowin_root = Path("/path/to/your/robowin")
++import os
++robowin_root = Path(os.environ.get("ROBOTWIN_ROOT", "/path/to/your/robowin"))   # RoboTwin 2.0 checkout
+ if str(robowin_root) not in sys.path:
+     sys.path.insert(0, str(robowin_root))
+ 
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval_pool_libero.sh b/scripts/less_fusion/eval_pool_libero.sh
+--- a/scripts/less_fusion/eval_pool_libero.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/eval_pool_libero.sh	2026-11-30 01:01:49
+@@ -0,0 +1,160 @@
++#!/bin/bash
++# LingBot-VA x LIBERO evaluation pool (the paper's LIBERO numbers): one resident policy server per GPU
++# (wan_va/wan_va_server.py, config libero_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of LIBERO clients
++# (evaluation/libero/client.py, one task each over websocket) that refills a GPU's slot as soon as its client exits.
++# Each slot pins MuJoCo's EGL renderer to its own GPU (MUJOCO_EGL_DEVICE_ID; otherwise every renderer lands on GPU 0).
++# Resumable: RESUME_DIR=<out dir> skips tasks that already hold test_num rollout videos.
++#
++# usage: LINGBOT_EVAL_CKPT=<checkpoint dir> LIBERO_ROOT=<LIBERO checkout> \
++#        bash scripts/less_fusion/eval_pool_libero.sh [test_num=50] [benchmark=libero_10]
++#        benchmark: libero_spatial | libero_object | libero_goal | libero_10 (= LIBERO-Long)
++# env:   GPUS (default 0,1,2,3,4,5,6,7), PY (python of the environment running server and client; default python),
++#        OUT_TAG (label of the output dir, default <benchmark>), TASK_LIST ("3 7": only these task indices, e.g. to
++#        split a benchmark across hosts), START_PORT (29556), MASTER_PORT (29661), RESUME_DIR
++# Two instances can share a host when they get disjoint GPUS, START_PORT/MASTER_PORT ranges and OUT_TAGs.
++# The checkpoint dir needs transformer/ + vae/ + text_encoder/ + tokenizer/ (the last three can be symlinks to the released
++# checkpoint). The fusion pattern is restored from transformer/config.json (layer_cutoff / pruning_mode / random_seed).
++# Results: outputs/libero_<OUT_TAG>_<timestamp>/ with <benchmark>_<task>.json per task (succ_num / total_num / succ_rate),
++# the rollout videos, and SUMMARY.txt (per-task and mean success rate).
++set -o pipefail
++: "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
++: "${LIBERO_ROOT:?set LIBERO_ROOT=<LIBERO checkout (added to PYTHONPATH)>}"
++export LINGBOT_EVAL_CKPT
++REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
++PY=${PY:-python}
++TEST_NUM=${1:-50}; BENCHMARK=${2:-libero_10}
++IFS=', ' read -r -a GPUS <<< "${GPUS:-0,1,2,3,4,5,6,7}"
++NUM_SERVERS=${#GPUS[@]}; POOL_SIZE=$NUM_SERVERS
++CONFIG_NAME=libero_fusion_eval
++OUT_TAG=${OUT_TAG:-$BENCHMARK}
++START_PORT=${START_PORT:-29556}; MASTER_PORT=${MASTER_PORT:-29661}
++NUM_TASKS=10   # every LIBERO suite has 10 tasks
++export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH="$REPO:$LIBERO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
++[ -f "$LINGBOT_EVAL_CKPT/transformer/config.json" ] || { echo "no transformer/config.json under $LINGBOT_EVAL_CKPT"; exit 1; }
++[ -d "$LIBERO_ROOT/libero" ] || { echo "no libero/ package under LIBERO_ROOT=$LIBERO_ROOT"; exit 1; }
++
++if [ -n "${RESUME_DIR:-}" ]; then
++    OUT_DIR=$(cd "$RESUME_DIR" 2>/dev/null && pwd); [ -d "$OUT_DIR" ] || { echo "RESUME_DIR not found: $RESUME_DIR"; exit 1; }; MODE=RESUME
++else
++    OUT_DIR="$REPO/outputs/libero_${OUT_TAG}_$(date +%Y%m%d_%H%M%S)"; MODE=FRESH
++fi
++mkdir -p "$OUT_DIR"
++LOGDIR="logs/libero/${OUT_TAG}"; POOLDIR="$LOGDIR/pool"; mkdir -p "$POOLDIR"
++
++task_mp4_count() {   # rollouts recorded for task index $1: outputs/<run>/<benchmark>/<idx>_<prompt>/<ep>_<done>.mp4
++    local d cnt=0
++    for d in "$OUT_DIR/$BENCHMARK/$1_"*/; do [ -d "$d" ] || continue; cnt=$(find "$d" -maxdepth 1 -type f -name '*.mp4' 2>/dev/null | wc -l | tr -d ' '); break; done
++    echo "$cnt"
++}
++PENDING=()
++for ((t=0; t<NUM_TASKS; t++)); do [ "$(task_mp4_count "$t")" -ge "$TEST_NUM" ] || PENDING+=("$t"); done
++if [ -n "${TASK_LIST:-}" ]; then
++    SUB=(); for t in $TASK_LIST; do for q in "${PENDING[@]}"; do [ "$q" = "$t" ] && SUB+=("$t"); done; done; PENDING=("${SUB[@]}")
++fi
++QUEUE=("${PENDING[@]}")
++FUSION_INFO=$("$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('layer_cutoff=%s pruning_mode=%s random_seed=%s' % (c.get('layer_cutoff'), c.get('pruning_mode','none'), c.get('random_seed')))" "$LINGBOT_EVAL_CKPT/transformer/config.json")
++{
++    echo "=== RUN_INFO (LIBERO evaluation pool) ==="
++    echo "time_start : $(date '+%Y-%m-%d %H:%M:%S')"
++    echo "mode       : $MODE"
++    echo "checkpoint : $LINGBOT_EVAL_CKPT"
++    echo "fusion     : $FUSION_INFO   (from transformer/config.json, restored by the server)"
++    echo "benchmark  : $BENCHMARK   test_num: $TEST_NUM   pending tasks: ${PENDING[*]:-none}"
++    echo "out_dir    : $OUT_DIR"
++} | tee -a "$OUT_DIR/RUN_INFO.txt"
++
++# --- refuse to start on top of a previous instance (shared hosts: never kill processes by pattern) ---
++for i in $(seq 0 $((NUM_SERVERS-1))); do
++    if pgrep -f "wan_va_server.py.*--port $((START_PORT + i))\b" >/dev/null 2>&1; then
++        echo "a policy server already listens on port $((START_PORT + i)); stop it (or set START_PORT) first"; exit 1
++    fi
++done
++
++# --- 1. one resident server per GPU, each in its own process group so torchrun and its worker die together ---
++SERVER_PGIDS=()
++stop_servers() { for pg in "${SERVER_PGIDS[@]}"; do kill -TERM -- "-$pg" 2>/dev/null; done; sleep 3; for pg in "${SERVER_PGIDS[@]}"; do kill -KILL -- "-$pg" 2>/dev/null; done; }
++echo "[1] launching $NUM_SERVERS servers (config=$CONFIG_NAME, gpus=${GPUS[*]}, logs in $LOGDIR)..."
++rm -f "$LOGDIR"/server_*.log
++for ((i=0; i<NUM_SERVERS; i++)); do
++    GPU=${GPUS[$i]}
++    CUDA_VISIBLE_DEVICES=$GPU MUJOCO_EGL_DEVICE_ID=$GPU setsid "$PY" -m torch.distributed.run --nproc_per_node 1 --master_port $((MASTER_PORT + i)) \
++        wan_va/wan_va_server.py --config-name "$CONFIG_NAME" --save_root ./visualization/ --port $((START_PORT + i)) \
++        > "$LOGDIR/server_${i}.log" 2>&1 &
++    SERVER_PGIDS+=($!)
++    sleep 3
++done
++server_alive() { kill -0 "${SERVER_PGIDS[$1]}" 2>/dev/null; }   # argument: slot index
++
++# --- 2. wait until every server listens (up to 15 min) ---
++echo "[2] waiting for the servers to load..."
++for t in $(seq 1 180); do
++    READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++    [ "$READY" -ge "$NUM_SERVERS" ] && break
++    sleep 5
++done
++READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see $LOGDIR/server_*.log"; stop_servers; exit 1; fi
++echo "    all $NUM_SERVERS servers listening"
++
++# --- 3. pool: slot s = GPU GPUS[s] = port START_PORT+s; a finished client frees its slot ---
++declare -A PID_TASK PID_SLOT; ACTIVE_PIDS=(); FAILED_TASKS=(); FREE_SLOTS=()
++for ((s=0; s<POOL_SIZE; s++)); do FREE_SLOTS+=("$s"); done
++launch_worker() {    # $1 task index, $2 slot
++    local TIDX=$1 SLOT=$2 GPU=${GPUS[$2]} PORT=$((START_PORT + $2))
++    CUDA_VISIBLE_DEVICES=$GPU MUJOCO_EGL_DEVICE_ID=$GPU PYTHONWARNINGS=ignore::UserWarning \
++        setsid "$PY" evaluation/libero/client.py --libero-benchmark "$BENCHMARK" --port "$PORT" --test-num "$TEST_NUM" \
++        --task-range "$TIDX" $((TIDX+1)) --out-dir "$OUT_DIR" >> "$POOLDIR/task_${TIDX}.log" 2>&1 &
++    local pid=$!
++    PID_TASK[$pid]=$TIDX; PID_SLOT[$pid]=$SLOT; ACTIVE_PIDS+=("$pid")
++    echo "[pool] start task $TIDX  pid=$pid gpu=$GPU port=$PORT slot=$SLOT  active=${#ACTIVE_PIDS[@]}/$POOL_SIZE queued=${#QUEUE[@]}"
++}
++launch_next() {      # pop the queue onto the first free slot whose server is alive
++    [ ${#QUEUE[@]} -eq 0 ] || [ ${#FREE_SLOTS[@]} -eq 0 ] && return 1
++    local TIDX=${QUEUE[0]} SLOT=${FREE_SLOTS[0]}; QUEUE=("${QUEUE[@]:1}"); FREE_SLOTS=("${FREE_SLOTS[@]:1}")
++    if ! server_alive "$SLOT"; then echo "[pool] server of slot $SLOT is dead; slot parked, task $TIDX requeued" >&2; QUEUE+=("$TIDX"); return 1; fi
++    launch_worker "$TIDX" "$SLOT"
++}
++cleanup_and_exit() {
++    echo; echo "[pool] interrupted: stopping clients and servers"
++    for p in ${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}; do kill -TERM -- "-$p" 2>/dev/null; done; sleep 3
++    for p in ${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}; do kill -KILL -- "-$p" 2>/dev/null; done
++    stop_servers; exit 130
++}
++trap cleanup_and_exit INT TERM
++echo "[3] filling the pool (${#QUEUE[@]} tasks)..."
++while [ ${#ACTIVE_PIDS[@]} -lt "$POOL_SIZE" ] && [ ${#QUEUE[@]} -gt 0 ]; do launch_next || break; sleep 2; done
++while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do
++    DONE_PID=""; if wait -n -p DONE_PID "${ACTIVE_PIDS[@]}"; then RC=0; else RC=$?; fi   # bash >= 5.1
++    [ -z "$DONE_PID" ] && { echo "[pool] wait returned no pid (rc=$RC)"; break; }
++    D_TASK=${PID_TASK[$DONE_PID]:-?}; D_SLOT=${PID_SLOT[$DONE_PID]:-?}
++    NMP4=$(task_mp4_count "$D_TASK")
++    if [ "$RC" -eq 0 ] && [ "$NMP4" -ge "$TEST_NUM" ]; then echo "[pool] done task $D_TASK  rollouts=$NMP4/$TEST_NUM"
++    else echo "[pool] INCOMPLETE task $D_TASK  rc=$RC rollouts=$NMP4/$TEST_NUM ($POOLDIR/task_${D_TASK}.log)"; FAILED_TASKS+=("$D_TASK"); fi
++    NEW=(); for p in "${ACTIVE_PIDS[@]}"; do [ "$p" != "$DONE_PID" ] && NEW+=("$p"); done; ACTIVE_PIDS=(${NEW[@]+"${NEW[@]}"})
++    unset "PID_TASK[$DONE_PID]" "PID_SLOT[$DONE_PID]"
++    if server_alive "$D_SLOT"; then FREE_SLOTS+=("$D_SLOT"); else echo "[pool] server of slot $D_SLOT died; slot parked"; fi
++    launch_next && sleep 2
++done
++trap - INT TERM
++echo "[pool] queue drained; incomplete tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}"
++
++# --- 4. aggregate the per-task json files ---
++echo "[4] aggregating $BENCHMARK results from $OUT_DIR"
++"$PY" - "$OUT_DIR" "$BENCHMARK" "$NUM_TASKS" <<'PYEOF' | tee "$OUT_DIR/SUMMARY.txt"
++import json, os, sys
++out_dir, bench, ntasks = sys.argv[1], sys.argv[2], int(sys.argv[3])
++rows = []
++for t in range(ntasks):
++    p = os.path.join(out_dir, f"{bench}_{t}.json")
++    d = json.load(open(p)) if os.path.exists(p) else {}
++    rows.append((t, d.get("succ_rate"), d.get("succ_num"), d.get("total_num")))
++print(f"=== {bench} per task ===")
++for t, r, s, tot in rows:
++    print(f"  task {t}: NO RESULT" if r is None else f"  task {t}: {r*100:6.2f}%  ({int(s)}/{int(tot)})")
++valid = [r for _, r, _, _ in rows if r is not None]
++if valid:
++    print(f">>> mean over {len(valid)}/{ntasks} tasks = {sum(valid)/len(valid)*100:.2f}%")
++PYEOF
++for ((t=0; t<NUM_TASKS; t++)); do n=$(task_mp4_count "$t"); [ "$n" -lt "$TEST_NUM" ] && echo "    INCOMPLETE task $t: $n/$TEST_NUM (rerun with RESUME_DIR=$OUT_DIR)"; done
++echo "[5] stopping servers"; stop_servers
++echo "DONE: $OUT_DIR/SUMMARY.txt"
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval_pool_robotwin.sh b/scripts/less_fusion/eval_pool_robotwin.sh
+--- a/scripts/less_fusion/eval_pool_robotwin.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/eval_pool_robotwin.sh	2026-11-30 01:01:49
+@@ -0,0 +1,163 @@
++#!/bin/bash
++# LingBot-VA x RoboTwin 2.0 evaluation pool (the paper's RoboTwin numbers): one resident policy server per GPU
++# (wan_va/wan_va_server.py, config robotwin_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of RoboTwin
++# clients (evaluation/robotwin/eval_polict_client_openpi.py, one task each) that refills a GPU's slot as soon as its
++# client exits, so the 50 tasks finish in roughly 50/8 rounds instead of waiting for the slowest task of each group.
++# Resumable: pass the result dir as the third argument and tasks that already hold test_num rollout videos are skipped.
++#
++# usage: LINGBOT_EVAL_CKPT=<checkpoint dir> ROBOTWIN_ROOT=<RoboTwin 2.0 checkout> \
++#        bash scripts/less_fusion/eval_pool_robotwin.sh [test_num=100] [seed=0] [resume_dir]
++# env:   GPUS (default 0,1,2,3,4,5,6,7), TASK_CONFIG (demo_clean | demo_randomized, default demo_clean),
++#        RESULT_PREFIX (default results_<TASK_CONFIG>), PY (python of the environment running server and client; default
++#        python), START_PORT (29556), MASTER_PORT (29661), CLIENT_TIMEOUT (seconds per task, default 14400)
++# The checkpoint dir needs transformer/ + vae/ + text_encoder/ + tokenizer/ (the last three can be symlinks to the released
++# checkpoint). The fusion pattern is restored from transformer/config.json (layer_cutoff / pruning_mode / random_seed).
++# Results land under the RoboTwin checkout (the client chdirs there): <ROBOTWIN_ROOT>/<RESULT_PREFIX>_<timestamp>/ with
++# RUN_INFO.txt (checkpoint + fusion fields) and SUMMARY.txt (evaluation/robotwin/calc_stat.py over all tasks).
++set -o pipefail
++: "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
++: "${ROBOTWIN_ROOT:?set ROBOTWIN_ROOT=<RoboTwin 2.0 checkout>}"
++export LINGBOT_EVAL_CKPT ROBOTWIN_ROOT
++REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
++PY=${PY:-python}
++TEST_NUM=${1:-100}; SEED=${2:-0}; RESUME_DIR=${3:-}
++IFS=', ' read -r -a GPUS <<< "${GPUS:-0,1,2,3,4,5,6,7}"
++NUM_SERVERS=${#GPUS[@]}; POOL_SIZE=$NUM_SERVERS
++TASK_CONFIG=${TASK_CONFIG:-demo_clean}
++RESULT_PREFIX=${RESULT_PREFIX:-results_${TASK_CONFIG}}
++START_PORT=${START_PORT:-29556}; MASTER_PORT=${MASTER_PORT:-29661}
++CONFIG_NAME=robotwin_fusion_eval
++[ -f "$LINGBOT_EVAL_CKPT/transformer/config.json" ] || { echo "no transformer/config.json under $LINGBOT_EVAL_CKPT"; exit 1; }
++[ -d "$ROBOTWIN_ROOT/policy" ] || { echo "no policy/ under ROBOTWIN_ROOT=$ROBOTWIN_ROOT"; exit 1; }
++
++# --save_root is resolved inside the RoboTwin checkout (the client chdirs there), so the result dir lives under ROBOTWIN_ROOT.
++if [ -z "$RESUME_DIR" ]; then
++    SAVE_ROOT=./${RESULT_PREFIX}_$(date +%Y%m%d_%H%M%S); RESULT_DIR="$ROBOTWIN_ROOT/${SAVE_ROOT#./}"; RUN_MODE=FRESH
++else
++    SAVE_ROOT="./$(basename "$RESUME_DIR")"; RESULT_DIR="$ROBOTWIN_ROOT/$(basename "$RESUME_DIR")"; RUN_MODE=RESUME
++    [ -d "$RESULT_DIR" ] || { echo "resume dir not found: $RESULT_DIR (given: $RESUME_DIR)"; exit 1; }
++    echo "RESUME: tasks that already hold $TEST_NUM rollouts are skipped (use the same seed as the original run: $SEED)"
++fi
++mkdir -p "$RESULT_DIR" logs visualization
++FUSION_INFO=$("$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('layer_cutoff=%s pruning_mode=%s random_seed=%s' % (c.get('layer_cutoff'), c.get('pruning_mode','none'), c.get('random_seed')))" "$LINGBOT_EVAL_CKPT/transformer/config.json")
++{
++    echo "=== RUN_INFO (RoboTwin 2.0 evaluation pool) ==="
++    echo "time_start   : $(date '+%Y-%m-%d %H:%M:%S')"
++    echo "mode         : $RUN_MODE"
++    echo "checkpoint   : $LINGBOT_EVAL_CKPT"
++    echo "fusion       : $FUSION_INFO   (from transformer/config.json, restored by the server)"
++    echo "task_config  : $TASK_CONFIG"
++    echo "test_num     : $TEST_NUM"
++    echo "rollout_seed : $SEED   (RoboTwin rollout seed, not the mask seed above)"
++    echo "result_dir   : $RESULT_DIR"
++} | tee "$RESULT_DIR/RUN_INFO.txt"
++
++# --- refuse to start on top of a previous instance (shared hosts: never kill processes by pattern) ---
++for i in $(seq 0 $((NUM_SERVERS-1))); do
++    if pgrep -f "wan_va_server.py.*--port $((START_PORT + i))\b" >/dev/null 2>&1; then
++        echo "a policy server already listens on port $((START_PORT + i)); stop it (or set START_PORT) first"; exit 1
++    fi
++done
++
++# --- 1. one resident server per GPU, each in its own process group so torchrun and its worker die together ---
++SERVER_PGIDS=()
++stop_servers() { for pg in "${SERVER_PGIDS[@]}"; do kill -TERM -- "-$pg" 2>/dev/null; done; sleep 3; for pg in "${SERVER_PGIDS[@]}"; do kill -KILL -- "-$pg" 2>/dev/null; done; }
++echo "[1] launching $NUM_SERVERS servers (config=$CONFIG_NAME, gpus=${GPUS[*]})..."
++rm -f logs/server_*.log
++for i in $(seq 0 $((NUM_SERVERS-1))); do
++    CUDA_VISIBLE_DEVICES=${GPUS[$i]} setsid "$PY" -m torch.distributed.run --nproc_per_node 1 --master_port $((MASTER_PORT + i)) \
++        wan_va/wan_va_server.py --config-name $CONFIG_NAME --save_root ./visualization/ --port $((START_PORT + i)) \
++        > "logs/server_${i}.log" 2>&1 &
++    SERVER_PGIDS+=($!)
++    sleep 3
++done
++trap 'echo "interrupted"; stop_servers; exit 130' INT TERM
++
++# --- 2. wait until every server listens (up to 15 min) ---
++echo "[2] waiting for the servers to load..."
++for t in $(seq 1 180); do
++    READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++    [ "$READY" -ge "$NUM_SERVERS" ] && break
++    sleep 5
++done
++READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see logs/server_*.log"; stop_servers; exit 1; fi
++echo "    all $NUM_SERVERS servers listening"
++
++# --- 3. pool: 50 tasks over NUM_SERVERS slots (slot i = GPU i = port START_PORT+i); a finished client frees its slot ---
++export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:${LD_LIBRARY_PATH:-}   # as the upstream client launchers
++TASKS=(
++  stack_bowls_three handover_block hanging_mug scan_object lift_pot put_object_cabinet stack_blocks_three place_shoe
++  adjust_bottle place_mouse_pad dump_bin_bigbin move_pillbottle_pad pick_dual_bottles shake_bottle place_fan turn_switch
++  shake_bottle_horizontally place_container_plate rotate_qrcode place_object_stand put_bottles_dustbin move_stapler_pad place_burger_fries place_bread_basket
++  pick_diverse_bottles open_microwave beat_block_hammer press_stapler click_bell move_playingcard_away open_laptop move_can_pot
++  stack_bowls_two place_a2b_right stamp_seal place_object_basket handover_mic place_bread_skillet stack_blocks_two place_cans_plasticbox
++  click_alarmclock blocks_ranking_size place_phone_stand place_can_basket place_object_scale place_a2b_left grab_roller place_dual_shoes
++  place_empty_cup blocks_ranking_rgb
++)
++echo "[3] pool over ${#TASKS[@]} tasks, $POOL_SIZE slots"
++POOL_TS=$(date +%Y%m%d_%H%M%S); QIDX=0; ACTIVE=0; NEXT_TASK=""
++declare -A PID2PORT PID2TASK PORT_BUSY; FAILED_TASKS=()
++
++task_mp4_count() {   # rollouts already recorded for a task (the client writes one <ep>_<True|False>.mp4 per episode)
++    local n; n=$(find "$RESULT_DIR"/stseed-*/visualization/"$1"/ \( -name "*_True.mp4" -o -name "*_False.mp4" \) 2>/dev/null | wc -l | tr -d ' ')
++    echo "${n:-0}"
++}
++pop_next() {         # sets NEXT_TASK to the next unfinished task (call directly, not in a subshell: it advances QIDX)
++    NEXT_TASK=""
++    while [ "$QIDX" -lt "${#TASKS[@]}" ]; do
++        local cand=${TASKS[$QIDX]} n; QIDX=$((QIDX+1)); n=$(task_mp4_count "$cand")
++        if [ "$n" -ge "$TEST_NUM" ]; then echo "    skip $cand: $n/$TEST_NUM rollouts already there"; continue; fi
++        NEXT_TASK=$cand; return 0
++    done
++    return 1
++}
++launch_on_slot() {
++    local slot=$1 task=$2 port=$((START_PORT + slot)) gpu=${GPUS[$slot]}
++    [ "${PORT_BUSY[$port]:-0}" = 1 ] && { echo "    port $port is busy, refusing to start $task"; return 1; }
++    CUDA_VISIBLE_DEVICES=$gpu PYTHONWARNINGS=ignore::UserWarning XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 \
++        "$PY" -m evaluation.robotwin.eval_polict_client_openpi --config policy/ACT/deploy_policy.yml \
++        --overrides --task_name "$task" --task_config "$TASK_CONFIG" --train_config_name 0 \
++        --model_name 0 --ckpt_setting 0 --seed "$SEED" --policy_name ACT --save_root "$SAVE_ROOT" \
++        --video_guidance_scale 5 --action_guidance_scale 1 --test_num "$TEST_NUM" --port "$port" \
++        > "logs/${task}_${POOL_TS}.log" 2>&1 &
++    local pid=$!
++    PID2PORT[$pid]=$port; PID2TASK[$pid]=$task; PORT_BUSY[$port]=1; ACTIVE=$((ACTIVE+1))
++    echo "    start slot=$slot gpu=$gpu port=$port task=$task pid=$pid ($(date +%H:%M:%S))"
++}
++reap_one() {         # a client exited: free its slot, refill from the queue
++    local dpid=$1 rc=$2 fport=${PID2PORT[$dpid]} ftask=${PID2TASK[$dpid]}
++    local fslot=$((fport - START_PORT))
++    unset "PID2PORT[$dpid]" "PID2TASK[$dpid]"; PORT_BUSY[$fport]=0; ACTIVE=$((ACTIVE-1))
++    if [ "$rc" -eq 0 ]; then echo "    done  task=$ftask port=$fport ($(date +%H:%M:%S)) queued=$(( ${#TASKS[@]} - QIDX )) running=$ACTIVE"
++    else echo "    FAIL  task=$ftask port=$fport rc=$rc (logs/${ftask}_${POOL_TS}.log)"; FAILED_TASKS+=("$ftask"); fi
++    if pop_next; then launch_on_slot "$fslot" "$NEXT_TASK"; fi
++}
++for slot in $(seq 0 $((POOL_SIZE-1))); do pop_next || break; launch_on_slot "$slot" "$NEXT_TASK"; done
++if [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; }; then
++    while [ "$ACTIVE" -gt 0 ]; do           # bash >= 5.1: wait for ANY client
++        DONE_PID=""; wait -n -p DONE_PID "${!PID2PORT[@]}"; rc=$?
++        if [ -z "$DONE_PID" ] || [ -z "${PID2PORT[$DONE_PID]:-}" ]; then
++            for p in "${!PID2PORT[@]}"; do kill -0 "$p" 2>/dev/null || { DONE_PID=$p; wait "$p" 2>/dev/null; rc=$?; break; }; done
++        fi
++        [ -n "${DONE_PID:-}" ] && [ -n "${PID2PORT[$DONE_PID]:-}" ] && reap_one "$DONE_PID" "$rc"
++    done
++else
++    while [ "$ACTIVE" -gt 0 ]; do           # older bash: poll
++        for p in "${!PID2PORT[@]}"; do kill -0 "$p" 2>/dev/null || { wait "$p" 2>/dev/null; reap_one "$p" "$?"; }; done
++        sleep 5
++    done
++fi
++echo "    pool finished; failed tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}"
++
++# --- 4. aggregate + completeness check ---
++echo "[4] success rates (evaluation/robotwin/calc_stat.py over $RESULT_DIR)"
++"$PY" evaluation/robotwin/calc_stat.py "$RESULT_DIR"/stseed-*/visualization 2>&1 | tee "$RESULT_DIR/SUMMARY.txt"
++echo "[5] rollouts per task (expected $TEST_NUM):"
++for d in "$RESULT_DIR"/stseed-*/visualization/*/; do
++    [ -d "$d" ] || continue
++    n=$(find "$d" \( -name "*_True.mp4" -o -name "*_False.mp4" \) 2>/dev/null | wc -l | tr -d ' ')
++    [ "$n" -lt "$TEST_NUM" ] && echo "    INCOMPLETE $(basename "$d"): $n/$TEST_NUM (rerun with resume_dir=$RESULT_DIR)"
++done
++echo "[6] stopping servers"; trap - INT TERM; stop_servers
++echo "DONE: $RESULT_DIR/SUMMARY.txt"
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
+--- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/train_libero.sh	2026-11-30 01:01:49
+@@ -0,0 +1,29 @@
++#!/bin/bash
++# LingBot-VA x LIBERO (paper Table 3): train one arm of the paper with the libero_fusion_train config. Per suite:
++#   Dense          : LIBERO-Long = the released robbyant/lingbot-va-posttrain-libero-long checkpoint, evaluated as is.
++#                    Spatial / Object / Goal = this script with `dense` from robbyant/lingbot-va-base on the suite's data.
++#   early / random : from the dense checkpoint's weights (Long: the released checkpoint; Spatial / Object / Goal: the
++#                    dense run's 4k checkpoint) under the mask.
++#   Recipe (all arms): 5k optimizer updates, effective batch 120 = 8 GPUs x batch 1 x 15 accumulation steps; AdamW
++#   lr 1e-5, betas (0.9, 0.95), weight decay 0.1, 10 warm-up steps; the 4k checkpoint is evaluated.
++# Data: LIBERO-Long = robbyant/libero-long-lerobot; the other suites were converted to the same LeRobot + latents layout
++#       (upstream README, "Custom Dataset Preparation").
++#
++# usage: LINGBOT_DATASET=<dataset root> LINGBOT_INIT=<checkpoint dir> \
++#        bash scripts/less_fusion/train_libero.sh <dense|early|random> <save_root> [gpus=0,1,2,3,4,5,6,7]
++# env:   LINGBOT_FUSION_LAYERS (early, default 15), LINGBOT_RANDOM_SEED (random, default 42)
++#        LINGBOT_STEPS (5000), LINGBOT_GRAD_ACCUM (15), LINGBOT_SAVE_INTERVAL (1000)
++#        LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N  to continue an interrupted run
++#        LINGBOT_WANDB=1 (+ WANDB_API_KEY / WANDB_BASE_URL / WANDB_TEAM_NAME / WANDB_PROJECT), MASTER_PORT, PYTHON
++set -euo pipefail
++FUSION=${1:?dense|early|random}; SAVE_ROOT=${2:?save_root}; GPUS=${3:-0,1,2,3,4,5,6,7}
++: "${LINGBOT_DATASET:?set LINGBOT_DATASET=<LeRobot dataset root with latents/ and empty_emb.pt>}"
++: "${LINGBOT_INIT:?set LINGBOT_INIT=<checkpoint dir whose transformer/ provides the initial weights>}"
++cd "$(dirname "$0")/../.."   # repo root
++export LINGBOT_FUSION=$FUSION CUDA_VISIBLE_DEVICES=$GPUS TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
++NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l | tr -d ' ')
++[ -f "$LINGBOT_INIT/transformer/config.json" ] || { echo "no transformer/config.json under LINGBOT_INIT=$LINGBOT_INIT"; exit 2; }
++[ -f "$LINGBOT_DATASET/empty_emb.pt" ] || { echo "no empty_emb.pt under LINGBOT_DATASET=$LINGBOT_DATASET"; exit 2; }
++echo "[$(date -u)] fusion=$FUSION layers=${LINGBOT_FUSION_LAYERS:-15} seed=${LINGBOT_RANDOM_SEED:-42} steps=${LINGBOT_STEPS:-5000} accum=${LINGBOT_GRAD_ACCUM:-15} gpus=$GPUS init=$LINGBOT_INIT dataset=$LINGBOT_DATASET save_root=$SAVE_ROOT resume=${LINGBOT_RESUME_FROM:-none}"
++exec ${PYTHON:-python} -m torch.distributed.run --nproc_per_node="$NGPU" --master_port "${MASTER_PORT:-29501}" --local-ranks-filter 0 --tee 3 \
++    -m wan_va.train --config-name libero_fusion_train --save-root "$SAVE_ROOT"
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
+--- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 01:01:49
+@@ -0,0 +1,26 @@
++#!/bin/bash
++# LingBot-VA x RoboTwin 2.0 (paper Table 2): train one arm of the paper with the robotwin_fusion_train config.
++#   Dense          : the released robbyant/lingbot-va-posttrain-robotwin checkpoint, evaluated as is (nothing to train).
++#   early / random : 50k optimizer updates from that checkpoint's weights under the mask. Effective batch 64 =
++#                    8 GPUs x batch 1 x 8 accumulation steps; AdamW lr 1e-5, betas (0.9, 0.95), weight decay 0.1,
++#                    10 warm-up steps (the upstream post-training recipe; see wan_va/configs/less_fusion.py).
++# Data: robbyant/robotwin-clean-and-aug-lerobot (upstream README, "Data Preparation").
++#
++# usage: LINGBOT_DATASET=<dataset root> LINGBOT_INIT=<checkpoint dir> \
++#        bash scripts/less_fusion/train_robotwin.sh <dense|early|random> <save_root> [gpus=0,1,2,3,4,5,6,7]
++# env:   LINGBOT_FUSION_LAYERS (early, default 15), LINGBOT_RANDOM_SEED (random, default 42)
++#        LINGBOT_STEPS (50000), LINGBOT_GRAD_ACCUM (8), LINGBOT_SAVE_INTERVAL (2500)
++#        LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N  to continue an interrupted run
++#        LINGBOT_WANDB=1 (+ WANDB_API_KEY / WANDB_BASE_URL / WANDB_TEAM_NAME / WANDB_PROJECT), MASTER_PORT, PYTHON
++set -euo pipefail
++FUSION=${1:?dense|early|random}; SAVE_ROOT=${2:?save_root}; GPUS=${3:-0,1,2,3,4,5,6,7}
++: "${LINGBOT_DATASET:?set LINGBOT_DATASET=<LeRobot dataset root with latents/ and empty_emb.pt>}"
++: "${LINGBOT_INIT:?set LINGBOT_INIT=<checkpoint dir whose transformer/ provides the initial weights>}"
++cd "$(dirname "$0")/../.."   # repo root
++export LINGBOT_FUSION=$FUSION CUDA_VISIBLE_DEVICES=$GPUS TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
++NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l | tr -d ' ')
++[ -f "$LINGBOT_INIT/transformer/config.json" ] || { echo "no transformer/config.json under LINGBOT_INIT=$LINGBOT_INIT"; exit 2; }
++[ -f "$LINGBOT_DATASET/empty_emb.pt" ] || { echo "no empty_emb.pt under LINGBOT_DATASET=$LINGBOT_DATASET"; exit 2; }
++echo "[$(date -u)] fusion=$FUSION layers=${LINGBOT_FUSION_LAYERS:-15} seed=${LINGBOT_RANDOM_SEED:-42} steps=${LINGBOT_STEPS:-50000} accum=${LINGBOT_GRAD_ACCUM:-8} gpus=$GPUS init=$LINGBOT_INIT dataset=$LINGBOT_DATASET save_root=$SAVE_ROOT resume=${LINGBOT_RESUME_FROM:-none}"
++exec ${PYTHON:-python} -m torch.distributed.run --nproc_per_node="$NGPU" --master_port "${MASTER_PORT:-29501}" --local-ranks-filter 0 --tee 3 \
++    -m wan_va.train --config-name robotwin_fusion_train --save-root "$SAVE_ROOT"
+diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.py b/tests/test_fusion_mask.py
+--- a/tests/test_fusion_mask.py	1969-12-31 16:00:00
++++ b/tests/test_fusion_mask.py	2026-11-30 01:42:39
+@@ -0,0 +1,104 @@
++"""CPU checks for the fusion patterns of LingBot-VA (no data, no GPU; needs the training environment for the imports).
++
++    python tests/test_fusion_mask.py
++
++  1. layer_cutoff wiring: with layer_cutoff=None no self-attention op uses the restricted mask (the native path);
++     with layer_cutoff=N exactly the self-attention ops of layers >= N do; cross-attention never does.
++  2. The restricted BlockMask is only built on demand (None until init_mask(build_cut=True)).
++  3. pruning_mode='random': the keep table has one kept key expert per (layer, query expert) and nothing else; it is
++     deterministic, seed-dependent and identical on every rank by construction. The seed-42 table is the mask of the
++     paper's random arms; the seed-7 table is a second pinned reference (not a paper run) that guards the generator.
++  4. The three fields are persisted by the model config (save_config -> config.json), which is how an evaluation
++     server restores the pattern a checkpoint was trained with.
++"""
++import os
++import sys
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.dirname(HERE))
++
++import torch  # noqa: E402
++
++from wan_va.modules.model import FlexAttnFunc, WanTransformer3DModel  # noqa: E402
++
++NUM_LAYERS, CUT = 6, 3
++# kept key expert (0 = video, 1 = action) per layer, for video queries and for action queries, 30 layers.
++# 42 = the paper's random arms (the default); 7 = a second reference table, only to pin the generator.
++PAPER_TABLES = {
++    42: ("001110001111101100000111101110", "100101101011001011001100101010"),
++    7: ("111101101001011110110000011110", "001011110000001010111111101111"),
++}
++
++
++def build(layer_cutoff=None, pruning_mode="none", random_seed=42):
++    return WanTransformer3DModel(
++        patch_size=[1, 2, 2], num_attention_heads=2, attention_head_dim=8, in_channels=48, out_channels=48,
++        action_dim=30, text_dim=16, freq_dim=16, ffn_dim=32, num_layers=NUM_LAYERS, cross_attn_norm=True, eps=1e-6,
++        rope_max_seq_len=64, attn_mode="flex", layer_cutoff=layer_cutoff, pruning_mode=pruning_mode,
++        random_seed=random_seed,
++    )
++
++
++def uses_cut(attn_op):  # the gate of FlexAttnFunc.forward
++    return (not attn_op.is_cross) and attn_op.layer_cutoff is not None and attn_op.layer_idx is not None \
++        and attn_op.layer_idx >= attn_op.layer_cutoff
++
++
++def check(name, ok):
++    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
++    return ok
++
++
++def main():
++    ok = True
++    print("1. layer_cutoff wiring")
++    dense = build(None)
++    ok &= check("layer_cutoff=None: no self-attention op restricted",
++                not any(uses_cut(b.attn1.attn_op) for b in dense.blocks))
++    cut = build(CUT)
++    ok &= check(f"layer_cutoff={CUT}: exactly layers >= {CUT} restricted",
++                [uses_cut(b.attn1.attn_op) for b in cut.blocks] == [i >= CUT for i in range(NUM_LAYERS)])
++    ok &= check("cross-attention never restricted", not any(uses_cut(b.attn2.attn_op) for b in cut.blocks))
++
++    print("2. restricted mask built on demand")
++    ok &= check("FlexAttnFunc.attention_mask_cut is None before init_mask", FlexAttnFunc.attention_mask_cut is None)
++
++    print("3. random keep table")
++    build(None, "random", 42)
++    keep = FlexAttnFunc.random_keep
++    ok &= check(f"pruning_mode published: {FlexAttnFunc.pruning_mode}", FlexAttnFunc.pruning_mode == "random")
++    ok &= check(f"table shape {tuple(keep.shape)} == ({NUM_LAYERS}, 2, 2) bool", tuple(keep.shape) == (NUM_LAYERS, 2, 2) and keep.dtype == torch.bool)
++    ok &= check("exactly one key expert kept per (layer, query expert)", bool((keep.sum(-1) == 1).all()))
++    full = FlexAttnFunc._build_random_keep(30, 42)
++    ok &= check("30 layers: 30/60 of the (query expert, key expert) pairs kept", int(full.sum()) == 60 and full.numel() == 120)
++    ok &= check("deterministic", torch.equal(full, FlexAttnFunc._build_random_keep(30, 42)))
++    ok &= check("seed-dependent", not torch.equal(full, FlexAttnFunc._build_random_keep(30, 43)))
++    for seed, (video_q, action_q) in PAPER_TABLES.items():
++        table = FlexAttnFunc._build_random_keep(30, seed)
++        got_v = "".join(str(int(table[L, 0].nonzero().item())) for L in range(30))
++        got_a = "".join(str(int(table[L, 1].nonzero().item())) for L in range(30))
++        what = "the paper's table" if seed == 42 else "the reference table"
++        ok &= check(f"seed {seed} reproduces {what}", (got_v, got_a) == (video_q, action_q))
++        if (got_v, got_a) != (video_q, action_q):
++            print(f"       video queries  got {got_v}\n       action queries got {got_a}")
++    build(None, "none", 42)
++    ok &= check("pruning_mode='none' clears the table", FlexAttnFunc.pruning_mode == "none" and FlexAttnFunc.random_keep is None)
++
++    print("4. config persistence")
++    with tempfile.TemporaryDirectory() as d:
++        build(CUT, "none", 42).save_config(d)
++        c1 = WanTransformer3DModel.load_config(d)
++        build(None, "random", 7).save_config(d)
++        c2 = WanTransformer3DModel.load_config(d)
++    ok &= check(f"early: config.json has layer_cutoff={c1.get('layer_cutoff')} pruning_mode={c1.get('pruning_mode')}",
++                c1.get("layer_cutoff") == CUT and c1.get("pruning_mode") == "none")
++    ok &= check(f"random: config.json has pruning_mode={c2.get('pruning_mode')} random_seed={c2.get('random_seed')}",
++                c2.get("layer_cutoff") is None and c2.get("pruning_mode") == "random" and c2.get("random_seed") == 7)
++
++    print("\nfusion_mask", "PASS" if ok else "FAIL")
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_layercut_bitexact.py b/tests/test_layercut_bitexact.py
+--- a/tests/test_layercut_bitexact.py	1969-12-31 16:00:00
++++ b/tests/test_layercut_bitexact.py	2026-11-30 01:07:52
+@@ -0,0 +1,107 @@
++"""
++Bit-exact no-op test: run forward_train once and save the output tensor.
++Run it on this code with layer_cutoff=None and on the upstream code, then compare the two saved outputs:
++max_diff must be 0 (the fusion plumbing is a no-op under the native pattern).
++
++Usage:
++  python tests/test_layercut_bitexact.py modified   # this code      -> $OUT_DIR/layercut_out_modified.pt
++  python tests/test_layercut_bitexact.py original   # upstream code  -> $OUT_DIR/layercut_out_original.pt
++  python tests/test_layercut_bitexact.py compare    # compares the two (OUT_DIR defaults to /tmp)
++"""
++import sys, os
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.dirname(HERE))
++import torch
++from wan_va.utils.utils import get_mesh_id
++
++SEED = 1234
++DEV = "cuda"
++TAG = sys.argv[1] if len(sys.argv) > 1 else "modified"
++
++
++def build_model():
++    from wan_va.modules.model import WanTransformer3DModel
++    # Use realistic head_dim=128 so FlexAttention's torch.compile kernels work
++    # (small head_dims break the compiled flex kernel; that is a flex limitation,
++    #  not related to the layercut change).
++    kwargs = dict(
++        patch_size=[1, 2, 2], num_attention_heads=2, attention_head_dim=128,
++        in_channels=48, out_channels=48, action_dim=30, text_dim=64,
++        freq_dim=64, ffn_dim=256, num_layers=2, cross_attn_norm=True,
++        eps=1e-6, rope_max_seq_len=128, attn_mode="flex",
++    )
++    try:
++        m = WanTransformer3DModel(**kwargs, layer_cutoff=None)   # modified code
++    except TypeError:
++        m = WanTransformer3DModel(**kwargs)                      # original code (no layer_cutoff)
++    return m
++
++
++def make_input(B=1, C=48, F=4, H=8, W=8, A_dim=30, chunk_size=2, window_size=16):
++    g = torch.Generator().manual_seed(SEED)
++    def rnd(*s):
++        return torch.randn(*s, generator=g)
++    # latent (video) dict
++    noisy_lat = rnd(B, C, F, H, W)
++    lat = rnd(B, C, F, H, W)
++    lat_grid = get_mesh_id(F, H // 2, W // 2, t=0, action=False)[None].repeat(B, 1, 1)
++    ts = torch.randint(0, 1000, (B, F), generator=g).float()
++    cts = torch.zeros(B, F)
++    text_emb = rnd(B, 512, 64)
++    latent_dict = dict(noisy_latents=noisy_lat, latent=lat, grid_id=lat_grid,
++                       timesteps=ts, cond_timesteps=cts, text_emb=text_emb)
++    # action dict
++    noisy_act = rnd(B, A_dim, F, 1, 1)
++    act = rnd(B, A_dim, F, 1, 1)
++    act_grid = get_mesh_id(F, 1, 1, t=1, action=True)[None].repeat(B, 1, 1)
++    a_ts = torch.randint(0, 1000, (B, F), generator=g).float()
++    a_cts = torch.zeros(B, F)
++    action_dict = dict(noisy_latents=noisy_act, latent=act, grid_id=act_grid,
++                       timesteps=a_ts, cond_timesteps=a_cts, text_emb=text_emb,
++                       actions_mask=torch.ones(B, A_dim, F, 1, 1).bool())
++    return dict(latent_dict=latent_dict, action_dict=action_dict,
++                chunk_size=chunk_size, window_size=window_size)
++
++
++def to_dev(d):
++    # float tensors -> bfloat16 (model is bf16); keep int/bool/timesteps as-is for embedders
++    keep = {"actions_mask"}
++    for k, v in d.items():
++        if torch.is_tensor(v):
++            if v.is_floating_point() and k not in keep:
++                v = v.to(torch.bfloat16)
++            d[k] = v.to(DEV)
++        elif isinstance(v, dict):
++            to_dev(v)
++    return d
++
++
++def run():
++    torch.manual_seed(SEED)
++    model = build_model().to(DEV).to(torch.bfloat16).eval()
++    inp = to_dev(make_input())
++    with torch.no_grad():
++        lat_out, act_out = model(inp, train_mode=True)
++    out = {"lat": lat_out.float().cpu(), "act": act_out.float().cpu()}
++    path = os.path.join(os.environ.get("OUT_DIR", "/tmp"), f"layercut_out_{TAG}.pt")
++    torch.save(out, path)
++    print(f"[{TAG}] saved {path}  lat{tuple(lat_out.shape)} act{tuple(act_out.shape)}")
++    print(f"  lat.sum={lat_out.float().sum().item():.6f}  act.sum={act_out.float().sum().item():.6f}")
++
++
++def compare():
++    out = os.environ.get("OUT_DIR", "/tmp")
++    a = torch.load(os.path.join(out, "layercut_out_modified.pt"))
++    b = torch.load(os.path.join(out, "layercut_out_original.pt"))
++    for k in ("lat", "act"):
++        d = (a[k] - b[k]).abs().max().item()
++        print(f"  {k}: max_diff = {d:.3e}  {'OK (bit-exact)' if d == 0.0 else 'DIFF!'}")
++    md = max((a[k] - b[k]).abs().max().item() for k in ("lat", "act"))
++    print("\nRESULT:", "BIT-EXACT no-op PASSED" if md == 0.0 else f"FAILED max_diff={md:.3e}")
++    sys.exit(0 if md == 0.0 else 1)
++
++
++if TAG == "compare":
++    compare()
++else:
++    run()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_layercut_perlayer.py b/tests/test_layercut_perlayer.py
+--- a/tests/test_layercut_perlayer.py	1969-12-31 16:00:00
++++ b/tests/test_layercut_perlayer.py	2026-11-30 01:07:52
+@@ -0,0 +1,115 @@
++"""
++Per-layer regression test for layercut (single process, no git stash needed).
++
++Runs the SAME input through two models that share identical weights:
++  - model_none : layer_cutoff=None  (original behavior)
++  - model_cut  : layer_cutoff=CUT   (front layers < CUT untouched, back >= CUT cut)
++
++Hooks every transformer block's OUTPUT and compares per layer:
++  #2 front-half (L <  CUT): max_diff must be 0.0  (bit-identical to original)
++  #4 back-half  (L >= CUT): output must DIFFER     (cut actually changed something)
++  #1 no-op is implied: with CUT large enough that no layer is cut, all layers match.
++
++Usage: python tests/test_layercut_perlayer.py (GPU)
++"""
++import sys
++import os
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.dirname(HERE))
++import torch
++from wan_va.utils.utils import get_mesh_id
++from wan_va.modules.model import WanTransformer3DModel
++
++SEED = 1234
++DEV = "cuda"
++NUM_LAYERS = 6
++CUT = 3   # layers 0,1,2 front (untouched) ; 3,4,5 back (cut)
++
++
++def build(layer_cutoff):
++    torch.manual_seed(SEED)   # identical init -> identical weights across both builds
++    kwargs = dict(
++        patch_size=[1, 2, 2], num_attention_heads=2, attention_head_dim=128,
++        in_channels=48, out_channels=48, action_dim=30, text_dim=64,
++        freq_dim=64, ffn_dim=256, num_layers=NUM_LAYERS, cross_attn_norm=True,
++        eps=1e-6, rope_max_seq_len=128, attn_mode="flex",
++    )
++    return WanTransformer3DModel(**kwargs, layer_cutoff=layer_cutoff).to(DEV).to(torch.bfloat16).eval()
++
++
++def make_input(B=1, C=48, F=4, H=8, W=8, A_dim=30, chunk_size=2, window_size=16):
++    g = torch.Generator().manual_seed(SEED)
++    rnd = lambda *s: torch.randn(*s, generator=g)
++    lat = dict(
++        noisy_latents=rnd(B, C, F, H, W), latent=rnd(B, C, F, H, W),
++        grid_id=get_mesh_id(F, H // 2, W // 2, t=0, action=False)[None].repeat(B, 1, 1),
++        timesteps=torch.randint(0, 1000, (B, F), generator=g).float(),
++        cond_timesteps=torch.zeros(B, F), text_emb=rnd(B, 512, 64))
++    act = dict(
++        noisy_latents=rnd(B, A_dim, F, 1, 1), latent=rnd(B, A_dim, F, 1, 1),
++        grid_id=get_mesh_id(F, 1, 1, t=1, action=True)[None].repeat(B, 1, 1),
++        timesteps=torch.randint(0, 1000, (B, F), generator=g).float(),
++        cond_timesteps=torch.zeros(B, F), text_emb=rnd(B, 512, 64),
++        actions_mask=torch.ones(B, A_dim, F, 1, 1).bool())
++    return dict(latent_dict=lat, action_dict=act, chunk_size=chunk_size, window_size=window_size)
++
++
++def to_dev(d, keep={"actions_mask"}):
++    for k, v in d.items():
++        if torch.is_tensor(v):
++            if v.is_floating_point() and k not in keep:
++                v = v.to(torch.bfloat16)
++            d[k] = v.to(DEV)
++        elif isinstance(v, dict):
++            to_dev(v)
++    return d
++
++
++def run_with_hooks(model, inp):
++    outs = {}
++    handles = []
++    for i, blk in enumerate(model.blocks):
++        def hook(mod, args, output, idx=i):
++            t = output[0] if isinstance(output, tuple) else output
++            outs[idx] = t.detach().float().cpu()
++        handles.append(blk.register_forward_hook(hook))
++    with torch.no_grad():
++        model(inp, train_mode=True)
++    for h in handles:
++        h.remove()
++    return outs
++
++
++def main():
++    inp = to_dev(make_input())
++    m_none = build(None)
++    m_cut = build(CUT)
++    # sanity: weights identical (same seed init)
++    for (na, pa), (nb, pb) in zip(m_none.named_parameters(), m_cut.named_parameters()):
++        assert na == nb and torch.equal(pa, pb), f"weight mismatch at {na}"
++    print(f"weights identical across both models  (num_layers={NUM_LAYERS}, CUT={CUT})\n")
++
++    o_none = run_with_hooks(m_none, inp)
++    o_cut = run_with_hooks(m_cut, inp)
++
++    fails = []
++    for i in range(NUM_LAYERS):
++        d = (o_none[i] - o_cut[i]).abs().max().item()
++        if i < CUT:
++            ok = (d == 0.0)
++            tag = "FRONT (must be 0)"
++            if not ok: fails.append(f"front layer {i} diff={d:.3e}")
++        else:
++            ok = (d > 0.0)
++            tag = "BACK  (must differ)"
++            if not ok: fails.append(f"back layer {i} unchanged (cut had no effect)")
++        print(f"  layer {i}  {tag:20s}  max_diff={d:.3e}  {'OK' if ok else 'FAIL'}")
++
++    print()
++    if fails:
++        print("FAIL:", fails); sys.exit(1)
++    print("PER-LAYER REGRESSION PASSED  (front-half bit-identical, back-half changed)")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/__init__.py b/wan_va/configs/__init__.py
+--- a/wan_va/configs/__init__.py	2026-04-28 23:34:14
++++ b/wan_va/configs/__init__.py	2026-11-30 01:01:49
+@@ -10,6 +10,8 @@
+ from .va_libero_cfg import va_libero_cfg
+ from .va_libero_train_cfg import va_libero_train_cfg
+ from .va_libero_i2va import va_libero_i2va_cfg
++from .less_fusion import (robotwin_fusion_train_cfg, libero_fusion_train_cfg,
++                          robotwin_fusion_eval_cfg, libero_fusion_eval_cfg)
+ 
+ VA_CONFIGS = {
+     'robotwin': va_robotwin_cfg,
+@@ -23,4 +25,8 @@
+     'libero': va_libero_cfg,
+     'libero_train': va_libero_train_cfg,
+     'libero_i2av': va_libero_i2va_cfg,
+-}
+\ No newline at end of file
++    'robotwin_fusion_train': robotwin_fusion_train_cfg,
++    'libero_fusion_train': libero_fusion_train_cfg,
++    'robotwin_fusion_eval': robotwin_fusion_eval_cfg,
++    'libero_fusion_eval': libero_fusion_eval_cfg,
++}
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/less_fusion.py b/wan_va/configs/less_fusion.py
+--- a/wan_va/configs/less_fusion.py	1969-12-31 16:00:00
++++ b/wan_va/configs/less_fusion.py	2026-11-30 01:01:49
+@@ -0,0 +1,87 @@
++"""Configs for the paper's LingBot-VA arms ("Less Fusion, Same Action") on RoboTwin 2.0 and LIBERO.
++
++Everything that changes between runs comes from environment variables, so one training config and one evaluation
++config per benchmark serve every (fusion pattern, dataset, initial checkpoint) combination without editing the
++upstream config files. The upstream configs are untouched; these deep-copy them and override a few fields.
++
++Fusion pattern (training only; the model writes layer_cutoff / pruning_mode / random_seed into
++<checkpoint>/transformer/config.json and restores them from there at evaluation, so evaluation needs no variables):
++    LINGBOT_FUSION        dense | early | random                                   (default dense = native attention)
++    LINGBOT_FUSION_LAYERS early: layers [0, N) keep the native attention, layers >= N attend only inside their own
++                          (chunk, expert) block. Default 15 of 30 = early-half fusion.    -> layer_cutoff = N
++    LINGBOT_RANDOM_SEED   random: seed of the per-layer expert mask (default 42; a different seed is a different
++                          mask).                                                 -> pruning_mode = 'random', random_seed
++Training:
++    LINGBOT_DATASET       LeRobot dataset root with latents/ and empty_emb.pt                               (required)
++    LINGBOT_INIT          checkpoint dir whose transformer/ provides the initial weights                    (required)
++    LINGBOT_STEPS, LINGBOT_GRAD_ACCUM, LINGBOT_SAVE_INTERVAL   recipe overrides (defaults: the paper's recipe)
++    LINGBOT_RESUME_FROM   <save_root>/checkpoints/checkpoint_step_N holding training_state.pt: weights, optimizer,
++                          lr schedule and step are restored (see train.py)
++    LINGBOT_WANDB=1       enable wandb (then WANDB_API_KEY / WANDB_BASE_URL / WANDB_TEAM_NAME / WANDB_PROJECT as upstream)
++Evaluation:
++    LINGBOT_EVAL_CKPT     checkpoint dir with transformer/ + vae/ + text_encoder/ + tokenizer/                (required)
++"""
++import copy
++import os
++
++from easydict import EasyDict
++
++from .va_libero_cfg import va_libero_cfg
++from .va_libero_train_cfg import va_libero_train_cfg
++from .va_robotwin_cfg import va_robotwin_cfg
++from .va_robotwin_train_cfg import va_robotwin_train_cfg
++
++FUSION_MODES = ("dense", "early", "random")
++
++
++def fusion_fields():
++    """layer_cutoff / pruning_mode / random_seed (the model's config keys) for the pattern named by the environment."""
++    mode = os.environ.get("LINGBOT_FUSION", "dense").strip().lower()
++    if mode not in FUSION_MODES:
++        raise ValueError(f"LINGBOT_FUSION must be one of {FUSION_MODES}, got {mode!r}")
++    return dict(
++        layer_cutoff=int(os.environ.get("LINGBOT_FUSION_LAYERS", "15")) if mode == "early" else None,
++        pruning_mode="random" if mode == "random" else "none",
++        random_seed=int(os.environ.get("LINGBOT_RANDOM_SEED", "42")),
++    )
++
++
++def _env_int(name, default):
++    value = os.environ.get(name)
++    return default if value in (None, "") else int(value)
++
++
++def _train_cfg(base, name, grad_accum, num_steps, save_interval):
++    cfg = EasyDict(copy.deepcopy(dict(base)))
++    cfg.__name__ = name
++    cfg.dataset_path = os.environ.get("LINGBOT_DATASET", cfg.dataset_path)
++    cfg.empty_emb_path = os.path.join(cfg.dataset_path, "empty_emb.pt")
++    cfg.wan22_pretrained_model_name_or_path = os.environ.get("LINGBOT_INIT", cfg.wan22_pretrained_model_name_or_path)
++    cfg.gradient_accumulation_steps = _env_int("LINGBOT_GRAD_ACCUM", grad_accum)
++    cfg.num_steps = _env_int("LINGBOT_STEPS", num_steps)          # optimizer updates (train.py counts steps per update)
++    cfg.save_interval = _env_int("LINGBOT_SAVE_INTERVAL", save_interval)
++    cfg.enable_wandb = os.environ.get("LINGBOT_WANDB", "0") == "1"
++    cfg.resume_from = os.environ.get("LINGBOT_RESUME_FROM") or None
++    cfg.keep_last_optim_states = 2   # training_state.pt (optimizer state, tens of GB) only for the two newest checkpoints
++    cfg.update(fusion_fields())
++    return cfg
++
++
++def _eval_cfg(base, name):
++    cfg = EasyDict(copy.deepcopy(dict(base)))
++    cfg.__name__ = name
++    ckpt = os.environ.get("LINGBOT_EVAL_CKPT")
++    if ckpt:
++        cfg.wan22_pretrained_model_name_or_path = ckpt
++    cfg.save_debug_pt = False   # no per-chunk latent / action / observation .pt dumps (tens of GB over a full evaluation)
++    return cfg
++
++
++# RoboTwin 2.0: 50k optimizer updates, effective batch 64 = 8 GPUs x batch 1 x 8 accumulation steps.
++robotwin_fusion_train_cfg = _train_cfg(va_robotwin_train_cfg, 'Config: VA robotwin train (less fusion)',
++                                       grad_accum=8, num_steps=50000, save_interval=2500)
++# LIBERO: 5k optimizer updates, effective batch 120 = 8 GPUs x batch 1 x 15 accumulation steps.
++libero_fusion_train_cfg = _train_cfg(va_libero_train_cfg, 'Config: VA libero train (less fusion)',
++                                     grad_accum=15, num_steps=5000, save_interval=1000)
++robotwin_fusion_eval_cfg = _eval_cfg(va_robotwin_cfg, 'Config: VA robotwin eval (less fusion)')
++libero_fusion_eval_cfg = _eval_cfg(va_libero_cfg, 'Config: VA libero eval (less fusion)')
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/check_libero_lerobot.py b/wan_va/dataset/check_libero_lerobot.py
+--- a/wan_va/dataset/check_libero_lerobot.py	1969-12-31 16:00:00
++++ b/wan_va/dataset/check_libero_lerobot.py	2026-11-30 01:55:30
+@@ -0,0 +1,141 @@
++#!/usr/bin/env python
++"""Check a LIBERO dataset produced by libero_hdf5_to_lerobot.py.
++
++Always: per episode and camera the latent file has the expected keys and geometry ((F*h*w, 48), F = (V-1)//4+1,
++V = ((T-1)//4)*4+1), no NaN / Inf, a non-empty text embedding; the parquet has 7-dim actions and 8-dim states without
++NaN and as many rows as episodes.jsonl says; the meta files agree on the episode count. With --reference (the released
++libero-long-lerobot) the latent value distribution is compared, which is the strongest check for the suites that have
++no released counterpart (same VAE, same normalization -> same ballpark: mean about -0.05, std about 0.85).
++With --official (a libero_10 conversion against the released dataset) every episode is diffed field by field:
++latent cosine >= 0.999 (bf16 noise), text rows exact, actions / states exact, tasks.jsonl and episodes.jsonl identical.
++
++usage: python wan_va/dataset/check_libero_lerobot.py --dataset DIR [--reference DIR] [--official DIR] [--episodes N]
++"""
++import argparse
++import glob
++import json
++import os
++import sys
++
++CAMS = ("observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb")
++KEYS = {"latent", "latent_num_frames", "latent_height", "latent_width", "video_num_frames", "video_height", "video_width",
++        "text_emb", "text", "frame_ids", "start_frame", "end_frame", "fps", "ori_fps"}
++
++
++def latent_file(root, cam, ep):
++    g = glob.glob(os.path.join(root, "latents", "chunk-000", cam, f"episode_{ep:06d}_*.pth"))
++    return g[0] if g else None
++
++
++def episodes_of(root):
++    return sorted(int(os.path.basename(p).split("_")[1].split(".")[0])
++                  for p in glob.glob(os.path.join(root, "data", "chunk-000", "episode_*.parquet")))
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--dataset", required=True)
++    ap.add_argument("--reference", default=None, help="released libero-long-lerobot: compare latent statistics")
++    ap.add_argument("--official", default=None, help="released dataset of the SAME suite: field-by-field diff (libero_10)")
++    ap.add_argument("--episodes", type=int, default=None, help="check only the first N episodes")
++    args = ap.parse_args()
++
++    import numpy as np
++    import pandas as pd
++    import torch
++    import torch.nn.functional as F
++
++    D = args.dataset
++    eps = episodes_of(D)
++    if args.episodes:
++        eps = eps[:args.episodes]
++    meta = {json.loads(l)["episode_index"]: json.loads(l) for l in open(os.path.join(D, "meta", "episodes.jsonl"))}
++    problems, values = [], []
++    print(f"=== {D}: {len(eps)} episodes ===")
++    for ep in eps:
++        for cam in CAMS:
++            p = latent_file(D, cam, ep)
++            if p is None:
++                problems.append(f"ep{ep} {cam}: latent file missing")
++                continue
++            d = torch.load(p, weights_only=False)
++            if set(d) != KEYS:
++                problems.append(f"ep{ep} {cam}: keys {sorted(set(d) ^ KEYS)} differ from the expected set")
++            lat = d["latent"].float()
++            T, V, Fn = d["end_frame"] - d["start_frame"], d["video_num_frames"], d["latent_num_frames"]
++            if V != ((T - 1) // 4) * 4 + 1 or Fn != (V - 1) // 4 + 1 or len(d["frame_ids"]) != V:
++                problems.append(f"ep{ep} {cam}: frame geometry T={T} V={V} F={Fn} frame_ids={len(d['frame_ids'])}")
++            if tuple(lat.shape) != (Fn * d["latent_height"] * d["latent_width"], 48) or lat.dtype != torch.float32:
++                problems.append(f"ep{ep} {cam}: latent shape {tuple(lat.shape)}")
++            if not torch.isfinite(lat).all():
++                problems.append(f"ep{ep} {cam}: NaN/Inf in latent")
++            if int((d["text_emb"].float().norm(dim=1) > 1e-4).sum()) == 0:
++                problems.append(f"ep{ep} {cam}: text_emb is all zero")
++            if ep < 50:
++                values.append(lat.flatten()[::37])
++        df = pd.read_parquet(os.path.join(D, "data", "chunk-000", f"episode_{ep:06d}.parquet"))
++        a, s = np.stack(df["action"].to_numpy()), np.stack(df["observation.state"].to_numpy())
++        if a.shape[1] != 7 or s.shape[1] != 8:
++            problems.append(f"ep{ep}: action dim {a.shape[1]} (want 7), state dim {s.shape[1]} (want 8)")
++        if np.isnan(a).any() or np.isnan(s).any():
++            problems.append(f"ep{ep}: NaN in action/state")
++        if ep not in meta or meta[ep]["length"] != len(df):
++            problems.append(f"ep{ep}: parquet rows {len(df)} vs episodes.jsonl length {meta.get(ep, {}).get('length')}")
++    if values:
++        v = torch.cat(values)
++        print(f"latent values (episodes < 50, both cameras): mean={v.mean():.3f} std={v.std():.3f} min={v.min():.2f} max={v.max():.2f}")
++    if args.reference:
++        ref = torch.cat([torch.load(latent_file(args.reference, CAMS[0], e), weights_only=False)["latent"].float().flatten()[::37]
++                         for e in range(3) if latent_file(args.reference, CAMS[0], e)])
++        print(f"reference latent values (3 episodes):              mean={ref.mean():.3f} std={ref.std():.3f} min={ref.min():.2f} max={ref.max():.2f}")
++    info = json.load(open(os.path.join(D, "meta", "info.json")))
++    n_stats = sum(1 for _ in open(os.path.join(D, "meta", "episodes_stats.jsonl")))
++    n_tasks = sum(1 for _ in open(os.path.join(D, "meta", "tasks.jsonl")))
++    print(f"meta: info total_episodes={info['total_episodes']} total_frames={info['total_frames']} fps={info['fps']} | "
++          f"episodes.jsonl={len(meta)} episodes_stats.jsonl={n_stats} tasks.jsonl={n_tasks}")
++    if not (info["total_episodes"] == len(meta) == n_stats == len(episodes_of(D))):
++        problems.append("meta: episode counts disagree")
++    print("sanity:", "PASS" if not problems else f"{len(problems)} problem(s)")
++    for p in problems[:20]:
++        print("  ", p)
++
++    ok = not problems
++    if args.official:
++        O = args.official
++        worst = {"latent_cos": 1.0, "latent_max": 0.0, "text_max": 0.0, "action_max": 0.0, "state_max": 0.0}
++        meta_o = {json.loads(l)["episode_index"]: json.loads(l) for l in open(os.path.join(O, "meta", "episodes.jsonl"))}
++        meta_ok = 0
++        for ep in eps:
++            od = pd.read_parquet(os.path.join(O, "data", "chunk-000", f"episode_{ep:06d}.parquet"))
++            rd = pd.read_parquet(os.path.join(D, "data", "chunk-000", f"episode_{ep:06d}.parquet"))
++            for col, key in (("action", "action_max"), ("observation.state", "state_max")):
++                a, b = np.stack(od[col].to_numpy()).astype(np.float64), np.stack(rd[col].to_numpy()).astype(np.float64)
++                worst[key] = max(worst[key], np.abs(a - b).max() if a.shape == b.shape else np.inf)
++            for cam in CAMS:
++                o, r = torch.load(latent_file(O, cam, ep), weights_only=False), torch.load(latent_file(D, cam, ep), weights_only=False)
++                ol, rl = o["latent"].float(), r["latent"].float()
++                if ol.shape != rl.shape:
++                    worst["latent_cos"] = 0.0
++                    continue
++                worst["latent_cos"] = min(worst["latent_cos"], F.cosine_similarity(ol.flatten(), rl.flatten(), dim=0).item())
++                worst["latent_max"] = max(worst["latent_max"], (ol - rl).abs().max().item())
++                ot, rt = o["text_emb"].float(), r["text_emb"].float()
++                nz = int((ot.norm(dim=1) > 1e-4).sum())
++                worst["text_max"] = max(worst["text_max"], (ot[:nz] - rt[:nz]).abs().max().item())
++            if ep in meta_o and meta_o[ep]["length"] == meta[ep]["length"] and meta_o[ep]["action_config"] == meta[ep]["action_config"]:
++                meta_ok += 1
++        tasks_same = open(os.path.join(O, "meta", "tasks.jsonl")).read() == open(os.path.join(D, "meta", "tasks.jsonl")).read()
++        emb_same = torch.equal(torch.load(os.path.join(O, "empty_emb.pt"), weights_only=False),
++                               torch.load(os.path.join(D, "empty_emb.pt"), weights_only=False))
++        print(f"=== vs released {O} over {len(eps)} episodes ===")
++        print(f"  latent cosine >= {worst['latent_cos']:.6f} (want >= 0.999); per-element max |diff| {worst['latent_max']:.4f} (bf16 noise, informational)")
++        print(f"  text rows max |diff| {worst['text_max']:.2e} (want <= 1e-3); action max |diff| {worst['action_max']:.2e}; state max |diff| {worst['state_max']:.2e} (want <= 1e-4)")
++        print(f"  tasks.jsonl {'identical' if tasks_same else 'DIFFER'}; episodes.jsonl {meta_ok}/{len(eps)} match; empty_emb.pt {'identical' if emb_same else 'DIFFER'}")
++        ok &= worst["latent_cos"] >= 0.999 and worst["text_max"] <= 1e-3 and worst["action_max"] <= 1e-4 \
++            and worst["state_max"] <= 1e-4 and tasks_same and emb_same and meta_ok == len(eps)
++        print("reproduction:", "PASS" if ok else "FAIL")
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/lerobot_latent_dataset.py b/wan_va/dataset/lerobot_latent_dataset.py
+--- a/wan_va/dataset/lerobot_latent_dataset.py	2026-04-28 23:34:14
++++ b/wan_va/dataset/lerobot_latent_dataset.py	2026-11-30 01:01:49
+@@ -1,6 +1,6 @@
+ # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
+ from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+-from lerobot.datasets.utils import get_episode_data_index
++from lerobot.datasets.utils import get_episode_data_index, get_safe_version
+ from lerobot.datasets.compute_stats import aggregate_stats, compute_episode_stats
+ import numpy as np
+ from pathlib import Path
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/libero_hdf5_to_lerobot.py b/wan_va/dataset/libero_hdf5_to_lerobot.py
+--- a/wan_va/dataset/libero_hdf5_to_lerobot.py	1969-12-31 16:00:00
++++ b/wan_va/dataset/libero_hdf5_to_lerobot.py	2026-11-30 01:55:30
+@@ -0,0 +1,334 @@
++#!/usr/bin/env python
++"""Convert raw LIBERO demonstrations (HDF5) into the LeRobot + latent layout that LingBot-VA trains on.
++
++This is the converter behind the paper's LIBERO Spatial / Object / Goal datasets, for which no LeRobot version is
++released. Its recipe was fixed by reproducing the released `libero-long-lerobot` from the raw LIBERO-10 files: over all
++500 episodes the parquet actions / states and the text embeddings match exactly and the latents match to bf16 precision
++(cosine >= 0.9999), so the same recipe is trusted for the other three suites.
++
++Per episode and camera:
++    raw frames (128 x 128, the LIBERO resolution) -> vertical flip ([::-1]; the orientation of the released videos)
++      -> mp4 through the ffmpeg CLI: libx264, crf 23, default preset, yuv420p, 60 fps
++         (the released latents were computed from the DECODED mp4 frames, so the mp4 round trip is part of the recipe)
++      -> decode -> /255*2-1 -> AutoencoderKLWan._encode -> posterior mean -> (mu - latents_mean) / latents_std
++      -> flattened to (F*8*8, 48) bf16, encoding V = ((T-1)//4)*4+1 of the T frames, F = (V-1)//4+1 latent frames
++    text_emb : UMT5 encoder output for the task language, real tokens kept, zero padded to (512, 4096) bf16
++    action   : the 7-dim HDF5 actions, float32, unchanged;  observation.state : concat(ee_states, gripper_states), 8-dim
++Episode order is the LIBERO benchmark order (task 0 first, 50 demos each, demo_0, demo_1, ... numerically); task_index
++is the benchmark index (for libero_10 the labels of the released dataset, so that conversion reproduces it exactly).
++norm_stat is not part of a dataset (the training config carries it); empty_emb.pt and the feature spec of info.json are
++taken from the released libero-long-lerobot (--reference).
++
++usage:
++  CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial [--download] \
++      --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot \
++      --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot [--ffmpeg ffmpeg] [--max-episodes N]
++  --download fetches <suite>/*.hdf5 of the HF dataset yifengzhu-hf/LIBERO-datasets into --hdf5-root first.
++Needs the training environment (torch, diffusers, transformers, the wan_va package) plus h5py, pandas + pyarrow,
++opencv-python and an ffmpeg CLI with libx264. The paper's datasets were made with ffmpeg 7.1.1 (libavcodec 61); other
++ffmpeg versions encode slightly differently and move the latents at the 1e-2 level.
++"""
++import argparse
++import glob
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))   # repo root -> `import wan_va`
++
++CAMS = ("observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb")
++HDF5_OBS = {"observation.images.agentview_rgb": "agentview_rgb", "observation.images.eye_in_hand_rgb": "eye_in_hand_rgb"}
++FPS, CRF, DEMOS_PER_TASK, MAX_TEXT_TOKENS = 60, 23, 50, 512
++HF_REPO = "yifengzhu-hf/LIBERO-datasets"
++
++# Task languages in LIBERO benchmark order: benchmark.get_benchmark_dict()[suite]().get_task(i).language, i = 0..9.
++LANGUAGES = {
++    "libero_spatial": [
++        "pick up the black bowl between the plate and the ramekin and place it on the plate",
++        "pick up the black bowl next to the ramekin and place it on the plate",
++        "pick up the black bowl from table center and place it on the plate",
++        "pick up the black bowl on the cookie box and place it on the plate",
++        "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
++        "pick up the black bowl on the ramekin and place it on the plate",
++        "pick up the black bowl next to the cookie box and place it on the plate",
++        "pick up the black bowl on the stove and place it on the plate",
++        "pick up the black bowl next to the plate and place it on the plate",
++        "pick up the black bowl on the wooden cabinet and place it on the plate",
++    ],
++    "libero_object": [
++        "pick up the alphabet soup and place it in the basket",
++        "pick up the cream cheese and place it in the basket",
++        "pick up the salad dressing and place it in the basket",
++        "pick up the bbq sauce and place it in the basket",
++        "pick up the ketchup and place it in the basket",
++        "pick up the tomato sauce and place it in the basket",
++        "pick up the butter and place it in the basket",
++        "pick up the milk and place it in the basket",
++        "pick up the chocolate pudding and place it in the basket",
++        "pick up the orange juice and place it in the basket",
++    ],
++    "libero_goal": [
++        "open the middle drawer of the cabinet",
++        "put the bowl on the stove",
++        "put the wine bottle on top of the cabinet",
++        "open the top drawer and put the bowl inside",
++        "put the bowl on top of the cabinet",
++        "push the plate to the front of the stove",
++        "put the cream cheese in the bowl",
++        "turn on the stove",
++        "put the bowl on the plate",
++        "put the wine bottle on the rack",
++    ],
++    "libero_10": [   # = LIBERO-Long
++        "put both the alphabet soup and the tomato sauce in the basket",
++        "put both the cream cheese box and the butter in the basket",
++        "turn on the stove and put the moka pot on it",
++        "put the black bowl in the bottom drawer of the cabinet and close it",
++        "put the white mug on the left plate and put the yellow and white mug on the right plate",
++        "pick up the book and place it in the back compartment of the caddy",
++        "put the white mug on the plate and put the chocolate pudding to the right of the plate",
++        "put both the alphabet soup and the cream cheese box in the basket",
++        "put both moka pots on the stove",
++        "put the yellow and white mug in the microwave and close it",
++    ],
++}
++# task_index written for benchmark task i. The released libero-long-lerobot labels its tasks in its own order; using
++# those labels makes a libero_10 conversion reproduce the released dataset, tasks.jsonl included.
++TASK_INDEX = {"libero_10": [1, 9, 7, 6, 8, 5, 2, 4, 0, 3]}
++
++
++def task_index(suite, i):
++    return TASK_INDEX.get(suite, list(range(10)))[i]
++
++
++def match_file(lang, files):
++    """HDF5 file of a task: the language (spaces -> underscores) is a substring of the file name."""
++    key = lang.lower().replace(" ", "_")
++    cand = [f for f in files if key in os.path.basename(f).lower()]
++    if len(cand) == 1:
++        return cand[0]
++    toks = set(lang.lower().split())   # fallback: largest word overlap with the file stem
++    scored = sorted(files, key=lambda f: -len(toks & set(os.path.basename(f).lower().replace("_demo.hdf5", "").split("_"))))
++    print(f"  note: no unique substring match for '{lang}' ({len(cand)} candidates); using word overlap -> {os.path.basename(scored[0])}")
++    return scored[0]
++
++
++def numeric_demo_keys(h5):
++    return sorted(h5["data"].keys(), key=lambda k: int(k.split("_")[1]))
++
++
++def video_num_frames(n):
++    return ((n - 1) // 4) * 4 + 1
++
++
++def ffmpeg_version(ffmpeg):
++    out = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True)
++    if out.returncode:
++        sys.exit(f"cannot run {ffmpeg}: {out.stderr.strip()[-200:]}")
++    line = out.stdout.splitlines()[0]
++    if "version 7.1" not in line:
++        print(f"WARNING: {line!r}; the paper's datasets used ffmpeg 7.1.1 (libx264), another version changes the latents slightly")
++    return line
++
++
++def encode_mp4(ffmpeg, frames_rgb, out_path):
++    import cv2
++    d = tempfile.mkdtemp()
++    try:
++        for i, fr in enumerate(frames_rgb):
++            cv2.imwrite(f"{d}/f{i:05d}.png", cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
++        r = subprocess.run([ffmpeg, "-y", "-framerate", str(FPS), "-i", f"{d}/f%05d.png",
++                            "-c:v", "libx264", "-crf", str(CRF), "-pix_fmt", "yuv420p", out_path], capture_output=True)
++        if r.returncode:
++            raise RuntimeError(f"ffmpeg failed: {r.stderr.decode()[-400:]}")
++    finally:
++        shutil.rmtree(d, ignore_errors=True)
++
++
++def decode_mp4(path):
++    import cv2
++    import numpy as np
++    cap, frames = cv2.VideoCapture(path), []
++    while True:
++        ok, fr = cap.read()
++        if not ok:
++            break
++        frames.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
++    cap.release()
++    return np.stack(frames)
++
++
++class Encoders:
++    """Wan2.2 VAE + UMT5 of the released checkpoint (lingbot-va-base), as the server loads them."""
++
++    def __init__(self, model_dir, device):
++        import torch
++        from wan_va.modules.utils import load_text_encoder, load_tokenizer, load_vae
++        self.torch, self.device, self.dtype = torch, device, torch.bfloat16
++        self.vae = load_vae(os.path.join(model_dir, "vae"), torch_dtype=self.dtype, torch_device=device)
++        self.text_encoder = load_text_encoder(os.path.join(model_dir, "text_encoder"), torch_dtype=self.dtype, torch_device=device)
++        self.tokenizer = load_tokenizer(os.path.join(model_dir, "tokenizer"))
++        self.latents_mean = torch.tensor(self.vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
++        self.latents_std = torch.tensor(self.vae.config.latents_std, device=device).view(1, -1, 1, 1, 1)
++
++    def latent(self, frames_rgb, V):
++        """(F*h*w, C) bf16 normalized latent of the first V frames, plus (F, h, w)."""
++        torch = self.torch
++        x = torch.from_numpy(frames_rgb[:V]).float().permute(3, 0, 1, 2).unsqueeze(0)   # (1, 3, V, H, W)
++        x = (x / 255.0 * 2.0 - 1.0).to(self.device).to(self.dtype)
++        with torch.no_grad():
++            enc = self.vae._encode(x)
++        mu, _ = torch.chunk(enc, 2, dim=1)
++        mu = (mu - self.latents_mean) / self.latents_std
++        _, C, F, h, w = mu.shape
++        return mu[0].permute(1, 2, 3, 0).reshape(F * h * w, C).to(self.dtype).cpu(), F, h, w
++
++    def text(self, prompt):
++        """(512, 4096) bf16: UMT5 output for the real tokens, zero elsewhere."""
++        torch = self.torch
++        ti = self.tokenizer([prompt], padding="max_length", max_length=MAX_TEXT_TOKENS, truncation=True,
++                            add_special_tokens=True, return_attention_mask=True, return_tensors="pt")
++        n = int(ti.attention_mask.gt(0).sum(dim=1)[0])
++        with torch.no_grad():
++            emb = self.text_encoder(ti.input_ids.to(self.device), ti.attention_mask.to(self.device)).last_hidden_state
++        out = torch.zeros(MAX_TEXT_TOKENS, emb.shape[2], dtype=self.dtype, device=emb.device)
++        out[:n] = emb[0][:n].to(self.dtype)
++        return out.cpu()
++
++
++def column_stats(arr):
++    import numpy as np
++    a = np.asarray(arr, dtype=np.float64)
++    a = a[:, None] if a.ndim == 1 else a
++    return {"min": a.min(0).tolist(), "max": a.max(0).tolist(), "mean": a.mean(0).tolist(),
++            "std": a.std(0).tolist(), "count": [int(a.shape[0])]}
++
++
++def image_stats(frames_uint8):
++    import numpy as np
++    a = (np.asarray(frames_uint8, dtype=np.float64) / 255.0).transpose(0, 3, 1, 2)   # (T, 3, H, W)
++    red = (0, 2, 3)
++    return {k: getattr(a, k)(red).reshape(3, 1, 1).tolist() for k in ("min", "max", "mean", "std")} | {"count": [int(a.shape[0])]}
++
++
++def download(suite, hdf5_root):
++    from huggingface_hub import snapshot_download
++    print(f"downloading {HF_REPO}:{suite}/*.hdf5 -> {hdf5_root}")
++    snapshot_download(repo_id=HF_REPO, repo_type="dataset", allow_patterns=f"{suite}/*.hdf5", local_dir=hdf5_root, max_workers=8)
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
++                                 epilog="\n".join(__doc__.split("\n\n")[1:]))
++    ap.add_argument("--suite", required=True, choices=sorted(LANGUAGES))
++    ap.add_argument("--hdf5-root", required=True, help="directory holding <suite>/*.hdf5 (the HF dataset layout)")
++    ap.add_argument("--out", required=True, help="output dataset directory")
++    ap.add_argument("--model", required=True, help="released checkpoint dir with vae/, text_encoder/, tokenizer/ (lingbot-va-base)")
++    ap.add_argument("--reference", required=True, help="released libero-long-lerobot dir: info.json features and empty_emb.pt are reused")
++    ap.add_argument("--ffmpeg", default="ffmpeg")
++    ap.add_argument("--device", default="cuda")
++    ap.add_argument("--download", action="store_true", help="fetch the suite's HDF5 files from HF into --hdf5-root first")
++    ap.add_argument("--max-episodes", type=int, default=None, help="convert only the first N episodes (smoke test)")
++    args = ap.parse_args()
++
++    import h5py
++    import numpy as np
++    import pandas as pd
++    import torch
++
++    suite, langs = args.suite, LANGUAGES[args.suite]
++    if args.download:
++        download(suite, args.hdf5_root)
++    files = sorted(glob.glob(os.path.join(args.hdf5_root, suite, "*.hdf5")))
++    if len(files) != 10:
++        sys.exit(f"{suite}: expected 10 HDF5 files under {os.path.join(args.hdf5_root, suite)}, found {len(files)}")
++    print("ffmpeg:", ffmpeg_version(args.ffmpeg))
++    enc = Encoders(args.model, args.device)
++
++    plan, task_files = [], {}
++    for i, lang in enumerate(langs):
++        f = match_file(lang, files)
++        task_files[i] = f
++        with h5py.File(f, "r") as h5:
++            demos = numeric_demo_keys(h5)[:DEMOS_PER_TASK]
++        for d in demos:
++            plan.append((len(plan), i, d, f))
++    assert len(set(task_files.values())) == 10, "two tasks matched the same HDF5 file"
++    for i in range(10):
++        print(f"  task {i} (task_index {task_index(suite, i)}): {langs[i][:60]:60s} <- {os.path.basename(task_files[i])}")
++    if args.max_episodes:
++        plan = plan[:args.max_episodes]
++    print(f"converting {len(plan)} episodes of {suite} -> {args.out}")
++
++    out = args.out
++    for cam in CAMS:
++        os.makedirs(os.path.join(out, "latents", "chunk-000", cam), exist_ok=True)
++        os.makedirs(os.path.join(out, "videos", "chunk-000", cam), exist_ok=True)
++    os.makedirs(os.path.join(out, "data", "chunk-000"), exist_ok=True)
++    os.makedirs(os.path.join(out, "meta"), exist_ok=True)
++
++    episodes, stats, global_index, total_frames = [], [], 0, 0
++    for gep, i, demo, path in plan:
++        lang = langs[i]
++        with h5py.File(path, "r") as h5:
++            g = h5["data"][demo]
++            action = g["actions"][()].astype(np.float32)                                              # (T, 7)
++            state = np.concatenate([g["obs"]["ee_states"][()], g["obs"]["gripper_states"][()]], -1).astype(np.float32)   # (T, 8)
++            images = {cam: g["obs"][HDF5_OBS[cam]][()] for cam in CAMS}                                # (T, 128, 128, 3) uint8
++        T = action.shape[0]
++        V = video_num_frames(T)
++        text_emb = enc.text(lang)
++        for cam in CAMS:
++            frames = np.ascontiguousarray(images[cam][:, ::-1])          # vertical flip
++            mp4 = os.path.join(out, "videos", "chunk-000", cam, f"episode_{gep:06d}.mp4")
++            encode_mp4(args.ffmpeg, frames, mp4)
++            lat, F, h, w = enc.latent(decode_mp4(mp4), V)
++            torch.save({"latent": lat, "latent_num_frames": F, "latent_height": h, "latent_width": w,
++                        "video_num_frames": V, "video_height": frames.shape[1], "video_width": frames.shape[2],
++                        "text_emb": text_emb, "text": lang, "frame_ids": np.arange(V, dtype=np.int64),
++                        "start_frame": 0, "end_frame": T, "fps": FPS, "ori_fps": FPS},
++                       os.path.join(out, "latents", "chunk-000", cam, f"episode_{gep:06d}_0_{T}.pth"))
++        df = pd.DataFrame({"observation.state": list(state), "action": list(action),
++                           "timestamp": (np.arange(T) / FPS).astype(np.float32),
++                           "frame_index": np.arange(T, dtype=np.int64),
++                           "episode_index": np.full(T, gep, dtype=np.int64),
++                           "index": np.arange(global_index, global_index + T, dtype=np.int64),
++                           "task_index": np.full(T, task_index(suite, i), dtype=np.int64)})
++        df.to_parquet(os.path.join(out, "data", "chunk-000", f"episode_{gep:06d}.parquet"), index=False)
++        global_index += T
++        total_frames += T
++        episodes.append({"episode_index": gep, "tasks": [lang], "length": T,
++                         "action_config": [{"start_frame": 0, "end_frame": T, "action_text": lang, "skill": ""}]})
++        ep_stats = {k: column_stats(df[k].to_numpy()) for k in ("episode_index", "index", "frame_index", "task_index", "timestamp")}
++        ep_stats["action"], ep_stats["observation.state"] = column_stats(action), column_stats(state)
++        for cam in CAMS:
++            ep_stats[cam] = image_stats(np.ascontiguousarray(images[cam][:, ::-1]))
++        stats.append({"episode_index": gep, "stats": ep_stats})
++        if gep % 20 == 0 or gep == len(plan) - 1:
++            print(f"  episode {gep:3d}/{len(plan) - 1}  task {i} {demo}  T={T} V={V} latent={tuple(lat.shape)}")
++
++    info = json.load(open(os.path.join(args.reference, "meta", "info.json")))
++    info.update(total_episodes=len(plan), total_frames=int(total_frames), total_videos=len(plan) * len(CAMS),
++                total_tasks=len({i for _, i, _, _ in plan}), splits={"train": f"0:{len(plan)}"})
++    json.dump(info, open(os.path.join(out, "meta", "info.json"), "w"), indent=4)
++    with open(os.path.join(out, "meta", "tasks.jsonl"), "w") as f:
++        for ti, lang in sorted((task_index(suite, i), lang) for i, lang in enumerate(langs)):
++            f.write(json.dumps({"task_index": ti, "task": lang}) + "\n")
++    with open(os.path.join(out, "meta", "episodes.jsonl"), "w") as f:
++        f.writelines(json.dumps(e) + "\n" for e in episodes)
++    with open(os.path.join(out, "meta", "episodes_stats.jsonl"), "w") as f:
++        f.writelines(json.dumps(s) + "\n" for s in stats)
++    ref_emb = os.path.join(args.reference, "empty_emb.pt")
++    if os.path.exists(ref_emb):
++        shutil.copy(ref_emb, os.path.join(out, "empty_emb.pt"))
++    else:   # the released file is the encoding of the empty prompt (one real token)
++        torch.save(enc.text(""), os.path.join(out, "empty_emb.pt"))
++    print(f"done: {len(plan)} episodes, {total_frames} frames -> {out}")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py b/wan_va/modules/model.py
+--- a/wan_va/modules/model.py	2026-04-28 23:34:14
++++ b/wan_va/modules/model.py	2026-11-30 01:02:47
+@@ -28,15 +28,25 @@
+ 
+ try:
+     from flash_attn_interface import flash_attn_func
+-except:
+-    from flash_attn import flash_attn_func
++except Exception:
++    try:
++        from flash_attn import flash_attn_func
++    except Exception:
++        # flash-attn is OPTIONAL: training uses attn_mode='flex' (torch-native flex attention)
++        # and eval uses 'torch' (custom_sdpa); only attn_mode='flashattn' needs the package.
++        # Without the package the flex / torch paths still work; only attn_mode='flashattn' raises.
++        flash_attn_func = None
+ 
+ __all__ = ['WanTransformer3DModel']
+ 
+ 
+-def custom_sdpa(q, k, v):
++def custom_sdpa(q, k, v, attn_mask=None):
++    # q,k,v come in as [B, L, H, D]; SDPA wants [B, H, L, D]. attn_mask (if given) is an
++    # additive float mask already in the transposed layout [B, H, L_q, L_k] (or broadcastable);
++    # SDPA adds it to the QK^T scores pre-softmax inside the kernel. attn_mask=None takes the
++    # unmasked path -> bit-identical to the original full-attention behavior.
+     out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
+-                                         v.transpose(1, 2))
++                                         v.transpose(1, 2), attn_mask=attn_mask)
+     return out.transpose(1, 2)
+ 
+ class FlexAttnFunc(nn.Module):
+@@ -46,13 +56,29 @@
+     compiled_create_block_mask: ClassVar[Callable] = torch.compile(create_block_mask)
+     attention_mask: ClassVar[BlockMask] = None
+     cross_attention_mask: ClassVar[BlockMask] = None
++    # layercut: back-half mask = original mask AND same-frame_id, for layers >= layer_cutoff
++    attention_mask_cut: ClassVar[BlockMask] = None
++    # random-cutoff control (vs layercut): per-layer self-attn BlockMask, layer_idx -> BlockMask.
++    # Built in init_mask only when pruning_mode=='random'. Each layer's mask = original full mask
++    # AND a (q_expert, kv_expert) keep decision from random_keep[layer]. ALL 30 layers (not just
++    # back-half), unlike layercut. None/empty when pruning_mode != 'random' -> no-op.
++    attention_mask_random: ClassVar[dict] = {}
++    # pruning_mode is shared globally (set once by model __init__): 'none'|'layercut'|'random'.
++    # random_keep is the [num_layers, 2, 2] bool table keep[layer, q_expert, kv_expert]
++    # (expert: 0=video, 1=action); same table used by train (here) and eval (WanAttention).
++    pruning_mode: ClassVar[str] = 'none'
++    random_keep: ClassVar[object] = None
+ 
+     def __init__(
+-        self, 
++        self,
+         is_cross=False,
++        layer_idx=None,
++        layer_cutoff=None,
+     ) -> None:
+         super().__init__()
+         self.is_cross = is_cross
++        self.layer_idx = layer_idx
++        self.layer_cutoff = layer_cutoff
+     
+     def forward(
+         self, 
+@@ -76,7 +102,21 @@
+         q_varlen = q_varlen.to(v_varlen.dtype)
+         k_varlen = k_varlen.to(v_varlen.dtype)
+ 
+-        block_mask = FlexAttnFunc.cross_attention_mask if self.is_cross else FlexAttnFunc.attention_mask
++        # mask selection. random-cutoff (ALL self-attn layers) takes precedence over layercut.
++        # layercut: back-half layers (>= layer_cutoff) use the self-only mask. Both default to the
++        # original full mask when their mode is inactive -> bit-identical to original (no-op).
++        use_random = (not self.is_cross) and (FlexAttnFunc.pruning_mode == 'random') \
++            and (self.layer_idx is not None) and (self.layer_idx in FlexAttnFunc.attention_mask_random)
++        use_cut = (not self.is_cross) and (self.layer_cutoff is not None) \
++            and (self.layer_idx is not None) and (self.layer_idx >= self.layer_cutoff)
++        if self.is_cross:
++            block_mask = FlexAttnFunc.cross_attention_mask
++        elif use_random:
++            block_mask = FlexAttnFunc.attention_mask_random[self.layer_idx]
++        elif use_cut:
++            block_mask = FlexAttnFunc.attention_mask_cut
++        else:
++            block_mask = FlexAttnFunc.attention_mask
+ 
+         x_out = FlexAttnFunc.flex_attn(q_varlen, k_varlen, v_varlen, block_mask=block_mask, kernel_options = {
+                                                     "BLOCK_M": 64,
+@@ -93,13 +133,16 @@
+     @staticmethod
+     @torch.no_grad()
+     def init_mask(
+-        latent_shape, 
+-        action_shape, 
+-        padded_length, 
++        latent_shape,
++        action_shape,
++        padded_length,
+         chunk_size,
+         window_size,
+         patch_size,
+         device,
++        build_cut=False,
++        build_random=False,
++        num_layers=0,
+     ):
+         torch._inductor.config.realize_opcount_threshold = 100
+         B, _, L_F, L_H, L_W = latent_shape
+@@ -133,6 +176,40 @@
+             )
+         FlexAttnFunc.attention_mask = block_mask
+ 
++        # layercut: build the back-half mask = ORIGINAL mask AND same-frame_id (additive layer-dim
++        # constraint, preserves teacher-forcing noise partition). Only compiled when requested
++        # (layer_cutoff is not None); otherwise no overhead.
++        if build_cut:
++            mask_mod_cut = FlexAttnFunc._get_cut_mask_mod(
++                seq_ids.long().to(device), frame_ids.long().to(device),
++                noise_ids.long().to(device), window_size)
++            block_mask_cut = FlexAttnFunc.compiled_create_block_mask(
++                    mask_mod_cut, 1, 1, len(seq_ids), len(seq_ids), device=device, _compile=True
++                )
++            FlexAttnFunc.attention_mask_cut = block_mask_cut
++
++        # random-cutoff: build a per-layer mask for ALL num_layers layers, each = full mask AND that
++        # layer's (q_expert,kv_expert) keep (random_keep[L]) OR-self. ALL layers (unlike layercut's
++        # back-half only). Optimization: random_keep[L] is a 2x2 table -> at most 4 distinct patterns
++        # across 30 layers, so compile once per distinct 4-bit signature and reuse -> <=4 compiles, not 30.
++        if build_random and FlexAttnFunc.random_keep is not None:
++            si = seq_ids.long().to(device)
++            fi = frame_ids.long().to(device)
++            ni = noise_ids.long().to(device)
++            sig_cache = {}
++            FlexAttnFunc.attention_mask_random = {}
++            for L in range(num_layers):
++                keep_qv = FlexAttnFunc.random_keep[L]                 # [2,2] bool
++                # sig keyed only on keep_qv (4-bit): within THIS forward, window/chunk are fixed, so
++                # needs_self is a deterministic function of keep_qv -> same keep_qv pattern => same mask.
++                sig = int(keep_qv.reshape(-1).int().mul(torch.tensor([8, 4, 2, 1])).sum().item())
++                if sig not in sig_cache:
++                    needs_self = FlexAttnFunc._compute_needs_self(si, fi, ni, window_size, keep_qv)
++                    mask_mod_rand = FlexAttnFunc._get_random_mask_mod(si, fi, ni, window_size, keep_qv, needs_self)
++                    sig_cache[sig] = FlexAttnFunc.compiled_create_block_mask(
++                        mask_mod_rand, 1, 1, len(seq_ids), len(seq_ids), device=device, _compile=True)
++                FlexAttnFunc.attention_mask_random[L] = sig_cache[sig]
++
+         text_seq_ids = torch.arange(B)[:, None].expand(-1, 512).flatten()
+         mask_mod_cross = FlexAttnFunc._get_cross_mask_mod(seq_ids.long().to(device), text_seq_ids.long().to(device))
+         block_mask_cross = FlexAttnFunc.compiled_create_block_mask(
+@@ -148,9 +225,110 @@
+         ):
+             return (seq_ids[q_idx] == text_seq_ids[kv_idx]) & (seq_ids[q_idx] >=0 ) & (text_seq_ids[kv_idx] >= 0)
+         return seq_mask
+-    
++
+     @staticmethod
+     @torch.no_grad()
++    def _get_cut_mask_mod(seq_ids, frame_ids, noise_ids, window_size):
++        # layercut self-only mask = ORIGINAL full mask AND same-frame_id (= "only attend my own
++        # block"). This is an ADDITIVE constraint on the layer dimension, NOT a rewrite of the
++        # original mask.
++        #
++        # Reusing _get_mask_mod (not rebuilding partitions) guarantees the cut mask stays a SUBSET
++        # of the original: the noise partition (noise2clean exclude_self `<`, no clean->noisy) is
++        # preserved, so noisy NEVER peeks at same-block clean (teacher-forcing intact). The window
++        # term becomes a no-op here (|frame_id_q - frame_id_kv| == 0 under same-frame_id), so passing
++        # window_size only matches the original signature; it does not change cut semantics.
++        full_mod = FlexAttnFunc._get_mask_mod(seq_ids, frame_ids, noise_ids, window_size)
++
++        def block_self_mask(
++            b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
++        ):
++            return (frame_ids[kv_idx] == frame_ids[q_idx])
++
++        return and_masks(full_mod, block_self_mask)
++
++    @staticmethod
++    @torch.no_grad()
++    def _build_random_keep(num_layers, seed):
++        # random-cutoff control table: keep[layer, q_expert, kv_expert] bool, expert 0=video/1=action.
++        # For each (layer, q_expert) randomly KEEP exactly one of {video-KV, action-KV} and CUT the
++        # other = exactly-one-of-two = prune 50% of the (q_expert x kv_expert) connections.
++        # DDP-safe: derived purely from `seed`
++        # via per-(layer,q) torch.Generator (NO global/per-rank RNG) -> every rank builds the same
++        # table. Same table is consumed by eval (WanAttention.forward), so train==eval by construction.
++        keep = torch.zeros(num_layers, 2, 2, dtype=torch.bool)
++        for L in range(num_layers):
++            for q in range(2):
++                g = torch.Generator().manual_seed(int(seed) * 1000 + L * 2 + q)
++                kv_keep = int(torch.randint(0, 2, (1,), generator=g).item())  # 0=keep video, 1=keep action
++                keep[L, q, kv_keep] = True
++        return keep
++
++    @staticmethod
++    @torch.no_grad()
++    def _get_random_mask_mod(seq_ids, frame_ids, noise_ids, window_size, keep_qv, needs_self):
++        # random-cutoff mask for ONE layer = ORIGINAL full mask AND a per-(q_expert,kv_expert) keep.
++        # expert = frame_id % 2 (even=video=0, odd=action=1; frame_id = chunk*2 + expert, see init_mask).
++        # keep_qv is a [2,2] bool tensor (this layer's slice of random_keep). and_masks(full, ...)
++        # guarantees random is a subset of full (same subset trick as layercut), so teacher-forcing noise partition
++        # is preserved.
++        #
++        # STRICT cut + conditional self-fallback: we do NOT unconditionally keep self. We cut the kv-
++        # expert(s) keep_qv says to cut, INCLUDING the query's own current block. Only a query that this
++        # cut leaves with ZERO allowed KV (NaN) falls back to its own block. That "would be empty" flag
++        # is `needs_self[q_idx]`, precomputed at COMPONENT granularity in init_mask (a query empties iff
++        # its (frame_id,noise_id) component empties -- mask uses frame_id/noise_id/seq_id only, not
++        # spatial h/w). So: keep = expert_keep OR (needs_self AND same_block). Matches eval's
++        # keep.sum()==0 -> fall back to self.
++        full_mod = FlexAttnFunc._get_mask_mod(seq_ids, frame_ids, noise_ids, window_size)
++        keep_qv = keep_qv.to(seq_ids.device)
++        needs_self = needs_self.to(seq_ids.device)
++
++        def expert_keep_strict_or_fallback(
++            b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
++        ):
++            q_expert = frame_ids[q_idx] % 2
++            kv_expert = frame_ids[kv_idx] % 2
++            same_block = (frame_ids[kv_idx] == frame_ids[q_idx])
++            return keep_qv[q_expert, kv_expert] | (needs_self[q_idx] & same_block)
++
++        return and_masks(full_mod, expert_keep_strict_or_fallback)
++
++    @staticmethod
++    @torch.no_grad()
++    def _compute_needs_self(seq_ids, frame_ids, noise_ids, window_size, keep_qv):
++        # Precompute, at COMPONENT granularity, which queries would be cut to ZERO allowed KV by keep_qv
++        # (so they must fall back to self). A "component" = a unique (seq_id, frame_id, noise_id) triple
++        # (all tokens sharing it have identical mask rows -- the mask never looks at spatial h/w). We
++        # build the component x component "full-mask allows?" adjacency, AND the expert-keep, and flag
++        # any q-component with no surviving kv. Returns needs_self[L] bool indexed by token (gathered
++        # from the per-component flag). O(num_components^2), num_components ~ tens, so cheap.
++        device = seq_ids.device
++        keep_qv = keep_qv.to(device)
++        # unique components (pad tokens have seq_id=-1; they get their own component, harmless).
++        comp_key = torch.stack([seq_ids, frame_ids, noise_ids], dim=1)        # [L,3]
++        uniq, inv = torch.unique(comp_key, dim=0, return_inverse=True)        # uniq [C,3], inv [L]
++        c_seq, c_frame, c_noise = uniq[:, 0], uniq[:, 1], uniq[:, 2]          # [C] each
++        C = uniq.shape[0]
++        q_seq = c_seq[:, None];  k_seq = c_seq[None, :]                       # [C,C] broadcast
++        q_frame = c_frame[:, None]; k_frame = c_frame[None, :]
++        q_noise = c_noise[:, None]; k_noise = c_noise[None, :]
++        # replicate full_mod (model.py _get_mask_mod) at component level:
++        seq_ok = (q_seq == k_seq) & (q_seq >= 0) & (k_seq >= 0)
++        clean2clean = (q_noise == 1) & (k_noise == 1) & (k_frame <= q_frame)
++        noise2clean = (q_noise == 0) & (k_noise == 1) & (k_frame < q_frame)
++        noise2noise = (q_noise == 0) & (k_noise == 0) & (k_frame == q_frame)
++        win = (q_frame - k_frame).abs() <= window_size
++        full = (clean2clean | noise2clean | noise2noise) & seq_ok & win       # [C,C] bool
++        # expert-keep over components:
++        q_exp = (c_frame % 2)[:, None]; k_exp = (c_frame % 2)[None, :]        # [C,C]
++        ekeep = keep_qv[q_exp, k_exp]
++        cut = full & ekeep                                                    # surviving after cut
++        empty = ~cut.any(dim=1)                                              # [C] q-component cut to 0
++        return empty[inv]                                                    # [L] gather back to tokens
++
++    @staticmethod
++    @torch.no_grad()
+     def _get_mask_mod(seq_ids, frame_ids, noise_ids, window_size):
+         def seq_mask(
+             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
+@@ -297,18 +475,49 @@
+         dropout=0.0,
+         cross_attention_dim_head=None,
+         attn_mode='torch',
++        layer_idx=None,
++        layer_cutoff=None,
+     ):
+         super().__init__()
++        # layercut (eval): store layer info so WanAttention.forward (the torch/KV-cache eval
++        # path, NOT FlexAttnFunc) can re-apply the back-half cut mask at inference. The cut mask
++        # is forward-time (not baked into weights); without re-applying it eval is the noprune
++        # trap (full attention over pruned weights). See the use_cut branch in forward().
++        self.attn_mode = attn_mode
++        self.layer_idx = layer_idx
++        self.layer_cutoff = layer_cutoff
++        self.is_cross = cross_attention_dim_head is not None
+         if attn_mode == 'torch':
+             self.attn_op = custom_sdpa
+         elif attn_mode == 'flashattn':
++            assert flash_attn_func is not None, \
++                "attn_mode='flashattn' requires the flash-attn package (not installed)"
+             self.attn_op = flash_attn_func
+         elif attn_mode == 'flex':
+-            self.attn_op = FlexAttnFunc(cross_attention_dim_head is not None)
++            self.attn_op = FlexAttnFunc(cross_attention_dim_head is not None,
++                                        layer_idx=layer_idx, layer_cutoff=layer_cutoff)
+         else:
+             raise ValueError(
+                 f"Unsupported attention mode: {attn_mode}, only support torch and flashattn"
+             )
++        # Fool-proof guard: layercut cut mask can only be re-applied on the torch (custom_sdpa)
++        # path. If someone runs a layercut ckpt under flashattn for self-attn, the mask is
++        # silently NOT applied -> noprune trap. flex is fine (train path builds attention_mask_cut).
++        if (layer_cutoff is not None) and (attn_mode == 'flashattn') \
++                and (cross_attention_dim_head is None):
++            import warnings
++            warnings.warn(
++                f"[layercut] layer_cutoff={layer_cutoff} but attn_mode='flashattn' cannot apply "
++                f"the forward-time cut mask -> eval silently degrades to the noprune trap! "
++                f"layercut eval must use attn_mode='torch'.")
++        # Same fool-proof guard for random-cutoff: only the torch path applies the random additive mask.
++        if (FlexAttnFunc.pruning_mode == 'random') and (attn_mode == 'flashattn') \
++                and (cross_attention_dim_head is None):
++            import warnings
++            warnings.warn(
++                "[random-cutoff] pruning_mode='random' but attn_mode='flashattn' cannot apply "
++                "the forward-time random mask -> eval silently degrades to the noprune trap! "
++                "random-cutoff eval must use attn_mode='torch'.")
+ 
+         self.inner_dim = dim_head * heads
+         self.heads = heads
+@@ -361,6 +570,10 @@
+             torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
+             "is_pred":
+             torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
++            # random-cutoff (eval): per-slot expert (0=video, 1=action) so WanAttention.forward can
++            # mask by (q_expert, kv_expert) using the same random_keep table as train. Default 0.
++            "expert":
++            torch.zeros((total_tolen, ), dtype=torch.long, device=device),
+         }
+ 
+     def allocate_slots(self, cache_name, key_size):
+@@ -393,7 +606,7 @@
+         else:
+             return torch.tensor(0, device=ids.device, dtype=ids.dtype)
+ 
+-    def update_cache(self, cache_name, key, value, is_pred):
++    def update_cache(self, cache_name, key, value, is_pred, expert=0):
+         cache = self.attn_caches[cache_name]
+ 
+         key_size = key.shape[1]
+@@ -406,6 +619,7 @@
+         cache['mask'][slots] = True
+         cache['id'][slots] = new_id
+         cache['is_pred'][slots] = is_pred
++        cache['expert'][slots] = expert      # 0=video, 1=action (random-cutoff eval)
+         return slots
+ 
+     def restore_cache(self, cache_name, slots):
+@@ -419,6 +633,7 @@
+         rotary_emb,
+         update_cache=0,
+         cache_name='pos',
++        action_mode=False,
+     ):
+         kv_cache = self.attn_caches[
+             cache_name] if (self.attn_caches is not None) and (cache_name in self.attn_caches) else None
+@@ -440,11 +655,13 @@
+             query = apply_rotary_emb(query, rotary_emb)
+             key = apply_rotary_emb(key, rotary_emb)
+         slots = None
++        attn_mask = None
+         if kv_cache is not None and kv_cache['k'] is not None:
+             slots = self.update_cache(cache_name,
+                                       key,
+                                       value,
+-                                      is_pred=(update_cache == 1))
++                                      is_pred=(update_cache == 1),
++                                      expert=(1 if action_mode else 0))
+             key_pool = self.attn_caches[cache_name]['k']
+             value_pool = self.attn_caches[cache_name]['v']
+             mask = self.attn_caches[cache_name]['mask']
+@@ -452,8 +669,56 @@
+             key = key_pool[:, valid]
+             value = value_pool[:, valid]
+ 
+-        hidden_states = self.attn_op(query, key, value)
++            # layercut (eval): back-half self-attn layers (layer_idx >= layer_cutoff) attend ONLY
++            # the slots this forward just wrote (the current chunk), reproducing train's
++            # "same frame_id" cut (= same chunk + same expert). `slots` is the current chunk's
++            # physical identity; everything older (history obs, history action, the just-generated
++            # video when this is the action forward) has different slots -> masked out. History
++            # still reaches these layers through the front-half (< cutoff) layers. Same predicate
++            # as FlexAttnFunc (use_cut), gated to torch since only custom_sdpa accepts attn_mask.
++            use_cut = (not self.is_cross) and (self.layer_cutoff is not None) \
++                and (self.layer_idx is not None) and (self.layer_idx >= self.layer_cutoff) \
++                and (self.attn_mode == 'torch')
++            # random-cutoff (eval): this layer keeps only the kv-experts that random_keep[L, q_expert]
++            # allows (the SAME table train used). q_expert = action_mode (this forward), per-slot
++            # kv_expert from cache. NaN soft-guard: any query row left all-(-inf) (e.g. first chunk,
++            # the kept kv-expert not yet in cache) falls back to its own block (slots = current chunk),
++            # which is always present. Mirrors train's expert_keep_or_self (self always allowed).
++            use_random = (not self.is_cross) and (FlexAttnFunc.pruning_mode == 'random') \
++                and (FlexAttnFunc.random_keep is not None) and (self.layer_idx is not None) \
++                and (self.attn_mode == 'torch')
++            if use_cut:
++                keep = torch.isin(valid, slots)              # [L_k] bool: which valid slots are this chunk
++                neg_inf = torch.finfo(query.dtype).min
++                attn_mask = torch.where(
++                    keep,
++                    torch.zeros((), dtype=query.dtype, device=query.device),
++                    torch.full((), neg_inf, dtype=query.dtype, device=query.device),
++                )[None, None, None, :]                       # [1,1,1,L_k] broadcasts to [B,H,L_q,L_k]
++            elif use_random:
++                # STRICT cut: this forward = one chunk, all query tokens share (q_expert, noise), so
++                # the keep row is identical across them -> one decision for the whole chunk. Cut the
++                # kv-expert(s) keep_qv says (INCLUDING this chunk's own expert). ONLY if that leaves
++                # zero allowed KV (NaN) fall back to self (current chunk slots). Matches train's
++                # needs_self (component-level "would be empty" -> keep self).
++                q_expert = 1 if action_mode else 0
++                kv_expert = self.attn_caches[cache_name]['expert'][valid]          # [L_k] long
++                keep_qv = FlexAttnFunc.random_keep[self.layer_idx].to(valid.device)  # [2,2] bool
++                keep = keep_qv[q_expert, kv_expert]                                # [L_k] bool
++                if keep.sum() == 0:                          # cut to empty -> fall back to self only
++                    keep = torch.isin(valid, slots)
++                neg_inf = torch.finfo(query.dtype).min
++                attn_mask = torch.where(
++                    keep,
++                    torch.zeros((), dtype=query.dtype, device=query.device),
++                    torch.full((), neg_inf, dtype=query.dtype, device=query.device),
++                )[None, None, None, :]
+ 
++        if attn_mask is not None:
++            hidden_states = self.attn_op(query, key, value, attn_mask=attn_mask)
++        else:
++            hidden_states = self.attn_op(query, key, value)
++
+         if update_cache == 0:
+             if kv_cache is not None and kv_cache['k'] is not None:
+                 self.restore_cache(cache_name, slots)
+@@ -475,11 +740,13 @@
+         cross_attn_norm=False,
+         eps=1e-6,
+         attn_mode: str = "flashattn",
++        layer_idx=None,
++        layer_cutoff=None,
+     ):
+         super().__init__()
+         self.attn_mode = attn_mode
+ 
+-        # 1. Self-attention
++        # 1. Self-attention (layercut applies here: back-half layers use self-only mask)
+         self.norm1 = FP32LayerNorm(dim, eps, elementwise_affine=False)
+         self.attn1 = WanAttention(
+             dim=dim,
+@@ -488,6 +755,8 @@
+             eps=eps,
+             cross_attention_dim_head=None,
+             attn_mode=attn_mode,
++            layer_idx=layer_idx,
++            layer_cutoff=layer_cutoff,
+         )
+ 
+         # 2. Cross-attention
+@@ -520,6 +789,7 @@
+         rotary_emb,
+         update_cache=0,
+         cache_name='pos',
++        action_mode=False,
+     ) -> torch.Tensor:
+         temb_scale_shift_table = self.scale_shift_table[None] + temb.float()
+         shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = \
+@@ -539,7 +809,8 @@
+                                  norm_hidden_states,
+                                  rotary_emb,
+                                  update_cache=update_cache,
+-                                 cache_name=cache_name)
++                                 cache_name=cache_name,
++                                 action_mode=action_mode)
+         hidden_states = (hidden_states.float() +
+                          attn_output * gate_msa).type_as(hidden_states)
+ 
+@@ -610,12 +881,26 @@
+                  eps=1e-06,
+                  rope_max_seq_len=1024,
+                  pos_embed_seq_len=None,
+-                 attn_mode="torch"):
++                 attn_mode="torch",
++                 layer_cutoff=None,
++                 pruning_mode="none",
++                 random_seed=42):
+         r"""
+         TODO
+         """
+         super().__init__()
+         self.patch_size = patch_size
++        # random-cutoff control (vs layercut): build the [num_layers,2,2] keep table once from
++        # random_seed and publish it (+ pruning_mode) to FlexAttnFunc ClassVars so BOTH train
++        # (FlexAttnFunc.forward) and eval (WanAttention.forward) read the SAME table. @register_to_config
++        # persists pruning_mode/random_seed to config.json -> eval from_pretrained auto-restores them
++        # (zero plumbing, exactly like layer_cutoff). pruning_mode='none' -> no-op (bit-identical).
++        FlexAttnFunc.pruning_mode = pruning_mode
++        if pruning_mode == "random":
++            FlexAttnFunc.random_keep = FlexAttnFunc._build_random_keep(num_layers, random_seed)
++        else:
++            FlexAttnFunc.random_keep = None
++        FlexAttnFunc.attention_mask_random = {}
+         self.num_attention_heads = num_attention_heads
+         self.attention_head_dim = attention_head_dim
+         inner_dim = num_attention_heads * attention_head_dim
+@@ -640,7 +925,9 @@
+                                 num_attention_heads,
+                                 cross_attn_norm,
+                                 eps,
+-                                attn_mode=attn_mode) for _ in range(num_layers)
++                                attn_mode=attn_mode,
++                                layer_idx=i,
++                                layer_cutoff=layer_cutoff) for i in range(num_layers)
+         ])
+ 
+         self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
+@@ -762,13 +1049,16 @@
+                       condition_action_hidden_states.shape[1],
+                       padded_length]
+ 
+-        FlexAttnFunc.init_mask(latent_dict['noisy_latents'].shape, 
+-                               action_dict['noisy_latents'].shape, 
+-                               padded_length, 
++        FlexAttnFunc.init_mask(latent_dict['noisy_latents'].shape,
++                               action_dict['noisy_latents'].shape,
++                               padded_length,
+                                input_dict["chunk_size"],
+                                window_size=input_dict['window_size'],
+                                patch_size=self.patch_size,
+-                               device=hidden_states.device
++                               device=hidden_states.device,
++                               build_cut=(self.config.layer_cutoff is not None),
++                               build_random=(getattr(self.config, 'pruning_mode', 'none') == 'random'),
++                               num_layers=self.config.num_layers,
+                                )
+ 
+         for block in self.blocks:
+@@ -863,7 +1153,8 @@
+                                          timestep_proj,
+                                          rotary_emb,
+                                          update_cache=update_cache,
+-                                         cache_name=cache_name)
++                                         cache_name=cache_name,
++                                         action_mode=action_mode)
+         temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
+         shift, scale = rearrange(temb_scale_shift_table,
+                                  'b l n c -> b n l c').chunk(2, dim=1)
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va/train.py
+--- a/wan_va/train.py	2026-04-28 23:34:14
++++ b/wan_va/train.py	2026-11-30 01:02:47
+@@ -85,8 +85,23 @@
+             transformer_path,
+             torch_dtype=torch.float32,
+             torch_device='cpu',
+-            attn_mode="flex"
++            attn_mode="flex",
++            layer_cutoff=getattr(config, 'layer_cutoff', None),
++            pruning_mode=getattr(config, 'pruning_mode', 'none'),
++            random_seed=getattr(config, 'random_seed', 42),
+         )
++        # Log the fusion pattern as installed on the LOADED model, not the config echo: the mask is applied at
++        # forward time and is not stored in the weights, so this line is the evidence that it is active.
++        if config.rank == 0:
++            from modules.model import FlexAttnFunc
++            cut_layers = [i for i, b in enumerate(self.transformer.blocks)
++                          if b.attn1.layer_cutoff is not None and i >= b.attn1.layer_cutoff]
++            keep = FlexAttnFunc.random_keep
++            keep_desc = "None" if keep is None else f"kept {int(keep.sum())}/{keep.numel()} (q_expert, kv_expert) pairs"
++            logger.info(f"[fusion] layer_cutoff={self.transformer.config.layer_cutoff} "
++                        f"pruning_mode={FlexAttnFunc.pruning_mode} random_seed={self.transformer.config.random_seed} "
++                        f"| layers restricted to their own block: {len(cut_layers)}/{len(self.transformer.blocks)} "
++                        f"| random_keep={keep_desc} | init={transformer_path}")
+ 
+         logger.info("Setting up activation checkpointing ...")
+         apply_ac(self.transformer)
+@@ -103,6 +118,16 @@
+         self.transformer.train()
+         self.transformer.requires_grad_(True)
+ 
++        # The action branch deepcopies condition_embedder (incl. its text_embedder) but never
++        # invokes condition_embedder_action.text_embedder (action has no text input). Freeze
++        # those dead params so they are (1) excluded from the optimizer, (2) keep future
++        # checkpoints' state/params counts matched, (3) don't waste optimizer memory. Done
++        # after requires_grad_(True) so it overrides the blanket enable.
++        action_embedder = getattr(self.transformer, 'condition_embedder_action', None)
++        if action_embedder is not None and hasattr(action_embedder, 'text_embedder'):
++            for p in action_embedder.text_embedder.parameters():
++                p.requires_grad_(False)
++
+         # Optimizer
+         self.optimizer = torch.optim.AdamW(
+             [p for p in self.transformer.parameters() if p.requires_grad],
+@@ -145,8 +170,11 @@
+ 
+         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
+         self.train_loader_iter = None
+-        # if hasattr(config, 'resume_from') and config.resume_from:
+-        #     self._load_training_state(config.resume_from)
++        # Resume optimizer/step/lr_scheduler if resume_from is set (model weights already
++        # loaded from resume_from/transformer via transformer_path above). First run leaves
++        # resume_from=None -> fresh optimizer at step 0, weights from the official ckpt.
++        if getattr(config, 'resume_from', None):
++            self._load_training_state(config.resume_from)
+     
+     def _get_next_batch(self):
+         """Get next batch from iterator, reset if epoch is finished."""
+@@ -336,11 +364,15 @@
+                 options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+             )
+             state_dict_bf16 = {k: v.to(torch.bfloat16) for k, v in state_dict.items()}
+-            # optim_state = get_optimizer_state_dict(
+-            #         self.transformer, self.optimizer,
+-            #         options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+-            #     )
+ 
++            # COLLECTIVE: gathers the FSDP-sharded optimizer state into a full,
++            # cpu-offloaded state dict. Must run on ALL ranks (before the rank==0
++            # guard) or it deadlocks. Only rank 0 serializes it below.
++            optim_state = get_optimizer_state_dict(
++                self.transformer, self.optimizer,
++                options=StateDictOptions(full_state_dict=True, cpu_offload=True),
++            )
++
+             # Only rank 0 saves the checkpoint
+             if self.config.rank == 0:
+                 checkpoint_dir = self.save_dir / f"checkpoint_step_{self.step}"
+@@ -364,15 +396,21 @@
+                 with open(config_file, 'w') as f:
+                     json.dump(config_dict, f, indent=2)
+ 
+-                # # Save optimizer state and training metadata in PyTorch format
+-                # training_state_path = checkpoint_dir / "training_state.pt"
+-                # logger.info(f"Saving training state to {training_state_path}")
+-                # torch.save({
+-                #     'step': self.step,
+-                #     'optimizer_state_dict': optim_state,
+-                #     'config': vars(self.config),
+-                # }, training_state_path)
++                # Save optimizer + lr_scheduler + step (training dynamics) for resume.
++                training_state_path = checkpoint_dir / "training_state.pt"
++                logger.info(f"Saving training state to {training_state_path}")
++                torch.save({
++                    'step': self.step,
++                    'optimizer_state_dict': optim_state,
++                    'lr_scheduler_state_dict': self.lr_scheduler.state_dict(),
++                    'sampler_epoch': getattr(self.train_loader.sampler, 'epoch', 0),
++                    'config': vars(self.config),
++                }, training_state_path)
+ 
++                # Prune old optimizer states (keep model weights for all checkpoints,
++                # but only the most recent keep_last_optim_states training_state.pt).
++                self._prune_old_optim_states()
++
+                 logger.info(f"Checkpoint saved successfully at step {self.step}")
+ 
+             # Synchronize all processes after saving
+@@ -388,8 +426,34 @@
+             if dist.is_initialized():
+                 dist.barrier()
+ 
++    def _prune_old_optim_states(self):
++        """Keep only the most recent `keep_last_optim_states` training_state.pt files.
++        Model weights (transformer/) are kept for ALL checkpoints (still eval-able);
++        only the large optimizer-state files of older checkpoints are deleted, so those
++        checkpoints can no longer be resumed-from but remain usable for evaluation.
++        Rank-0 only (called from inside the rank==0 guard in save_checkpoint)."""
++        keep = getattr(self.config, 'keep_last_optim_states', 2)
++        if keep is None or keep <= 0:
++            return
++        ckpt_dirs = []
++        for d in self.save_dir.glob("checkpoint_step_*"):
++            try:
++                step_n = int(d.name.rsplit("_", 1)[1])
++            except (ValueError, IndexError):
++                continue
++            if (d / "training_state.pt").exists():
++                ckpt_dirs.append((step_n, d))
++        ckpt_dirs.sort(key=lambda x: x[0])
++        for step_n, d in ckpt_dirs[:-keep]:
++            ts = d / "training_state.pt"
++            try:
++                ts.unlink()
++                logger.info(f"Pruned old optimizer state: {ts}")
++            except OSError as e:
++                logger.warning(f"Failed to prune {ts}: {e}")
++
+     def _load_training_state(self, checkpoint_path):
+-        """Load training state (optimizer + step) after FSDP and optimizer creation."""
++        """Load training state (optimizer + step + lr_scheduler) after FSDP and optimizer creation."""
+         checkpoint_dir = Path(checkpoint_path)
+         training_state_path = checkpoint_dir / "training_state.pt"
+ 
+@@ -404,6 +468,23 @@
+         # All ranks load the training state directly
+         training_state = torch.load(training_state_path, map_location='cpu', weights_only=False)
+ 
++        # Backfill empty optimizer state for any param in param_groups that has no saved state.
++        # These are requires_grad=True params that never received a gradient (e.g.
++        # condition_embedder_action.text_embedder.*: the action branch deepcopies
++        # condition_embedder but never calls its text_embedder, action has no text input),
++        # so AdamW never created state for them. PyTorch's _split_optim_state_dict indexes
++        # optim_state['state'][fqn] for EVERY requires_grad param -> KeyError without this.
++        # Empty dict == "never stepped" (semantically correct; AdamW lazily inits on first
++        # update, which never comes for these dead params). Does not change training behavior.
++        osd = training_state['optimizer_state_dict']
++        saved_state_keys = set(osd['state'].keys())
++        for pg in osd['param_groups']:
++            for fqn in pg['params']:
++                if fqn not in saved_state_keys:
++                    osd['state'][fqn] = {}
++                    if self.config.rank == 0:
++                        logger.warning(f"Backfilled empty optimizer state for param without saved state: {fqn}")
++
+         # All ranks load optimizer state (required for FSDP)
+         set_optimizer_state_dict(
+             self.transformer, self.optimizer,
+@@ -411,6 +492,22 @@
+             options=StateDictOptions(full_state_dict=True, strict=False)
+         )
+         self.step = training_state.get('step', 0)
++
++        # Restore lr_scheduler so lr continues at the right value (no re-warmup).
++        # load_state_dict sets last_epoch == self.step; with the pure warmup_constant
++        # lambda, lr depends only on last_epoch.
++        sched_state = training_state.get('lr_scheduler_state_dict', None)
++        if sched_state is not None:
++            self.lr_scheduler.load_state_dict(sched_state)
++        else:
++            # Fallback for older checkpoints lacking scheduler state.
++            self.lr_scheduler.last_epoch = self.step
++
++        # Best-effort: advance sampler epoch so this epoch's shuffle is reproducible
++        # (within-epoch position / dataloader-worker / noise RNG are NOT restored).
++        saved_epoch = training_state.get('sampler_epoch', None)
++        if saved_epoch is not None and hasattr(self.train_loader.sampler, 'set_epoch'):
++            self.train_loader.sampler.set_epoch(saved_epoch)
+ 
+         if self.config.rank == 0:
+             logger.info(f"Training state loaded, resuming from step {self.step}")
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/wan_va_server.py b/wan_va/wan_va_server.py
+--- a/wan_va/wan_va_server.py	2026-04-28 23:34:14
++++ b/wan_va/wan_va_server.py	2026-11-30 01:02:47
+@@ -47,6 +47,7 @@
+         self.dtype = job_config.param_dtype
+         self.device = torch.device(f"cuda:{job_config.local_rank}")
+         self.enable_offload = getattr(job_config, 'enable_offload', True)  # offload vae & text_encoder to save vram
++        self.save_debug_pt = getattr(job_config, 'save_debug_pt', True)  # per-chunk latent/action/obs .pt dumps (debugging; large over a full evaluation)
+ 
+         self.scheduler = FlowMatchScheduler(shift=self.job_config.snr_shift,
+                                             sigma_min=0.0,
+@@ -84,6 +85,11 @@
+             torch_device=self.device,
+             attn_mode="torch"
+         )
++        # The fusion pattern (layer_cutoff / pruning_mode / random_seed) is restored from transformer/config.json; log it
++        # from the loaded model: the mask is applied at forward time, so this line is the evidence that it is active.
++        cfg = self.transformer.config
++        logger.info(f"[fusion] layer_cutoff={cfg.layer_cutoff} pruning_mode={cfg.pruning_mode} random_seed={cfg.random_seed} "
++              f"(from {job_config.wan22_pretrained_model_name_or_path})")
+         shard_fn = shard_model
+         self.transformer = _configure_model(model=self.transformer,
+                                             shard_fn=shard_fn,
+@@ -562,8 +568,9 @@
+ 
+         actions[:, ~self.action_mask] *= 0
+ 
+-        save_async(latents, os.path.join(self.exp_save_root, f'latents_{frame_st_id}.pt'))
+-        save_async(actions, os.path.join(self.exp_save_root, f'actions_{frame_st_id}.pt'))
++        if self.save_debug_pt:
++            save_async(latents, os.path.join(self.exp_save_root, f'latents_{frame_st_id}.pt'))
++            save_async(actions, os.path.join(self.exp_save_root, f'actions_{frame_st_id}.pt'))
+ 
+         actions = self.postprocess_action(actions)
+         torch.cuda.empty_cache()
+@@ -572,7 +579,8 @@
+     def _compute_kv_cache(self, obs):
+         ### optional async save obs for debug
+         self.transformer.clear_pred_cache(self.cache_name)
+-        save_async(obs['obs'], os.path.join(self.exp_save_root, f'obs_data_{self.frame_st_id}.pt'))
++        if self.save_debug_pt:
++            save_async(obs['obs'], os.path.join(self.exp_save_root, f'obs_data_{self.frame_st_id}.pt'))
+         latent_model_input = self._encode_obs(obs)
+         if self.frame_st_id == 0:
+             latent_model_input = torch.cat(

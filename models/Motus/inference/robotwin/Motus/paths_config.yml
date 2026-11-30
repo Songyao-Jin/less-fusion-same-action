@@ -1,0 +1,44 @@
+# Motus Evaluation Path Configuration
+# Paths needed for inference
+
+# ============================================================================
+# Core Paths - MUST MODIFY THESE
+# ============================================================================
+robotwin_root: "..."     # e.g., "/path/to/RoboTwin"
+conda_env: "..."         # e.g., "/path/to/miniconda3/envs/RoboTwin"
+checkpoint_path: "..."   # (directory containing mp_rank_00_model_states.pt)
+
+# Pretrained model paths (only for loading configs, not weights)
+wan_path: "..."          # e.g., "/path/to/Wan2.2-TI2V-5B"
+vlm_path: "..."    # e.g., "/path/to/Qwen3-VL-2B-Instruct"
+
+# ============================================================================
+# Optional Configuration
+# ============================================================================
+# GPU IDs (empty means auto-detect)
+gpu_ids: []  # e.g., [0, 1, 2, 3, 4, 5, 6, 7]
+
+# Task configuration
+task_config: "demo_randomized"
+seed: 42
+tasks_file: "tasks_all.txt"
+
+# ============================================================================
+# Expert-connectivity sparsification (Less Fusion, Same Action)
+# Must match what the checkpoint was trained with: the mask is applied at
+# forward time and is not stored in the weights.
+# ============================================================================
+fusion: "dense"           # dense | early | random
+fusion_layers: 15         # early: layers >= fusion_layers keep only within-expert attention
+random_seed: 42           # random: seed of the mask
+
+# ============================================================================
+# eval_pool_v2.sh - pool scheduler settings
+# ============================================================================
+task_config_mode: "both"  # clean | rand | both (demo_clean / demo_randomized)
+test_num: 100             # episodes per (task, setting)
+tasks_per_worker: 4       # (task, setting) pairs that share one model load
+tag: ""                   # suffix of the run directory
+output_root: ""           # "" = <this directory>/output
+resume_dir: ""            # an existing run directory to resume
+t5_device: ""             # "cpu" keeps the T5 text encoder off the GPU (~11 GB)

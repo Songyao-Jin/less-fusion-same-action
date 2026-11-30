@@ -1,0 +1,1299 @@
+diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
+--- a/README.md	2026-05-12 11:51:34
++++ b/README.md	2026-11-30 13:40:14
+@@ -1,46 +1,83 @@
+-# openpi
+-This is the openpi fork repo for running RoboCasa benchmark experiments. This fork is based on the original [openpi code](https://github.com/Physical-Intelligence/openpi) from the Physical Intelligence team.
++# π0.5 (openpi) with sparsified expert connectivity
+ 
+-## Recommended system specs
+-For training we recommend a GPU with at least 80 Gb of memory (H100, H200, etc).
+-For inference we recommend a GPU with at least 8 Gb of memory.
++This directory holds the π0.5 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
++Mixture-of-Transformer based Robot Policy Models*. It is the PyTorch training/serving path of
++[openpi](https://github.com/Physical-Intelligence/openpi) (Physical Intelligence), taken at commit `5a6beda` of
++[robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi), plus the changes listed below; everything
++else is upstream code. Installation, checkpoint download and data preparation follow the upstream documentation
++(`README_upstream.md`, `docs/`, `examples/libero/`). The exact delta against upstream is `../../patches/openpi.patch`.
+ 
++## What was added
+ 
+-## Installation
++| Where | What |
++|---|---|
++| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-layer fusion / Random), configured by `PI05_FUSION*` environment variables and applied by the same code in training and serving |
++| `pi0_pytorch.py`, `gemma_pytorch.py`, `transformers_replace/.../modeling_gemma.py` | Per-layer attention masks in the training (joint) and inference (KV-cache) paths |
++| `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS`, a multi-rank overwrite fix |
++| `src/openpi/training/config.py` | `pi05_robotwin_cotrain` config; quantile normalization restored for the pi05 configs; RoboCasa imports made optional |
++| `src/openpi/policies/policy_config.py`, `src/openpi/serving/websocket_policy_server.py` | RoboCasa / GR00T data utilities imported only when available; no server-side websocket keepalive pings (the first request's `torch.compile` autotune exceeds the ping timeout and would drop the client) |
++| `robotwin/` | RoboTwin 2.0 evaluation adapter (websocket client policy) |
++| `scripts/less_fusion/` | Training launchers for the paper's arms |
++| `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
++
++## Fusion patterns: paper ↔ code
++
++π0.5 has two experts: **Und** (image, language and state tokens; openpi's *prefix*) and **Action** (openpi's
++*suffix*). Und queries only read Und keys, so sparsification acts on the Action expert's 18 layers × 2 key blocks
++(*cross* = Und keys, *within* = Action keys).
++
++| Paper | `PI05_FUSION` | Parameters | Removed blocks |
++|---|---|---|---|
++| Dense | `dense` (default) | – | none |
++| Early-half fusion (N = 9) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
++| Early-layer fusion, N layers | `early` | `PI05_FUSION_LAYERS=N` | cross block of layers N–17 |
++| Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED` (default 42) | one of the two blocks in every layer, drawn from the seed |
++
++The mask is applied at forward time and is not stored in the checkpoint: serve and evaluate a checkpoint with the
++same variables it was trained with (the server logs `[fusion] FusionSpec(...)` at its first request). A different
++seed is a different random mask.
++
++## Training
++
++**RoboTwin 2.0.** The Dense reference is `pi05_base` (JAX → PyTorch with `examples/convert_jax_model_to_pytorch.py`)
++fine-tuned on the 27,500-episode RoboTwin 2.0 LeRobot dataset for 200k steps. The sparse arms start from the Dense
++reference's weights (optimizer and schedule restart) and are fine-tuned for another 200k steps under their mask.
++Recipe: global batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95), fp32 master weights + bf16
++autocast, no EMA.
++
++```bash
++INIT=<pi05_base_pytorch>                 bash scripts/less_fusion/train_robotwin.sh dense  pi05_robotwin_dense
++INIT=<pi05_robotwin_dense/200000>        bash scripts/less_fusion/train_robotwin.sh early  pi05_robotwin_early9
++INIT=<pi05_robotwin_dense/200000>        bash scripts/less_fusion/train_robotwin.sh random pi05_robotwin_random
+ ```
+-git clone https://github.com/robocasa-benchmark/openpi
+-cd openpi
+-pip install -e .
+-pip install -e packages/openpi-client/
+-```
+ 
+-## Key files
+-- Training: [scripts/train.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/train.py)
+-- Evaluation: [scripts/serve_policy.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/serve_policy.py) and [examples/robocasa/main.py](https://github.com/robocasa-benchmark/openpi/blob/main/examples/robocasa/main.py)
+-- Setting up configs: [src/openpi/training/config.py](https://github.com/robocasa-benchmark/openpi/blob/main/src/openpi/training/config.py)
++**LIBERO.** Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from that
++checkpoint (converted to PyTorch) and run 30k steps of the unchanged `pi05_libero` config: global batch 256, lr 5e-5
++constant after a 10k-step warm-up, EMA 0.999, fp32 master weights + bf16 autocast.
+ 
+-## Experiment workflow
++```bash
++INIT=<pi05_libero_pytorch>                 bash scripts/less_fusion/train_libero.sh early  pi05_libero_early9
++INIT=<pi05_libero_pytorch>                 bash scripts/less_fusion/train_libero.sh random pi05_libero_random
+ ```
+-# train model
+-XLA_PYTHON_CLIENT_MEM_FRACTION=1.0 python scripts/train.py \
+-<dataset-soup> \
+---exp-name=<exp-name>
+ 
+-# evaluate model
+-# part a: start inference server
+-python scripts/serve_policy.py \
+---port=8000 policy:checkpoint \
+---policy.config=<dataset-soup> \
+---policy.dir=<checkpoint-path>
++Both launchers take 8 GPUs; on 80 GB cards set `OPENPI_GRAD_ACCUM=2` (same global batch, half the micro-batch).
+ 
+-# part b: run evals on server
+-python examples/robocasa/main.py \
+---args.port 8000 \
+---args.task_set <task-set> \
+---args.split <split> \
+---args.log_dir <checkpoint-path>
++## Evaluation
+ 
+-# report evaluation results
+-python examples/robocasa/get_eval_stats.py \
+---dir <checkpoint-path>
++Start a policy server with the arm's variables, then run the benchmark client against it:
++
++```bash
++PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 8000 \
++    policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=<checkpoint>
+ ```
++
++- RoboTwin 2.0: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the 50
++  predicted actions executed per inference).
++- LIBERO: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server started
++  with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see `examples/libero/README.md`).
++
++## Tests
++
++`python tests/fusion_mask_check.py --skip-integration` runs the mask-construction checks on CPU; with
++`--ckpt <checkpoint>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and that
++the N = 18 mask is bit-identical to Dense.
+diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
+--- a/README_upstream.md	1969-12-31 16:00:00
++++ b/README_upstream.md	2026-11-30 03:04:06
+@@ -0,0 +1,46 @@
++# openpi
++This is the openpi fork repo for running RoboCasa benchmark experiments. This fork is based on the original [openpi code](https://github.com/Physical-Intelligence/openpi) from the Physical Intelligence team.
++
++## Recommended system specs
++For training we recommend a GPU with at least 80 Gb of memory (H100, H200, etc).
++For inference we recommend a GPU with at least 8 Gb of memory.
++
++
++## Installation
++```
++git clone https://github.com/robocasa-benchmark/openpi
++cd openpi
++pip install -e .
++pip install -e packages/openpi-client/
++```
++
++## Key files
++- Training: [scripts/train.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/train.py)
++- Evaluation: [scripts/serve_policy.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/serve_policy.py) and [examples/robocasa/main.py](https://github.com/robocasa-benchmark/openpi/blob/main/examples/robocasa/main.py)
++- Setting up configs: [src/openpi/training/config.py](https://github.com/robocasa-benchmark/openpi/blob/main/src/openpi/training/config.py)
++
++## Experiment workflow
++```
++# train model
++XLA_PYTHON_CLIENT_MEM_FRACTION=1.0 python scripts/train.py \
++<dataset-soup> \
++--exp-name=<exp-name>
++
++# evaluate model
++# part a: start inference server
++python scripts/serve_policy.py \
++--port=8000 policy:checkpoint \
++--policy.config=<dataset-soup> \
++--policy.dir=<checkpoint-path>
++
++# part b: run evals on server
++python examples/robocasa/main.py \
++--args.port 8000 \
++--args.task_set <task-set> \
++--args.split <split> \
++--args.log_dir <checkpoint-path>
++
++# report evaluation results
++python examples/robocasa/get_eval_stats.py \
++--dir <checkpoint-path>
++```
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/README.md b/robotwin/README.md
+--- a/robotwin/README.md	1969-12-31 16:00:00
++++ b/robotwin/README.md	2026-11-29 23:18:02
+@@ -0,0 +1,12 @@
++# robotwin — π0.5 on RoboTwin 2.0
++
++- Training config: `pi05_robotwin_cotrain` in `src/openpi/training/config.py` (mirrors RoboTwin's official
++  `policy/pi05` `pi05_aloha_full_base`: pi05_base init, full finetune, 3 cameras, task-string prompts).
++  Data: the LeRobot v2.1 RoboTwin 2.0 set (27,500 episodes = 50 tasks x (50 clean + 500 randomized)),
++  placed at `$HF_LEROBOT_HOME/robotwin2.0`. Launcher: `scripts/less_fusion/train_robotwin.sh`.
++- Evaluation: RoboTwin's own harness (`script/eval_policy.py`, 100 episodes per task x config) through
++  `policy_pi05_ws/`, a copy of RoboTwin's `policy/pi05` glue whose model class talks to an openpi websocket
++  server (`scripts/serve_policy.py --policy.config=pi05_robotwin_cotrain`, started with the same `PI05_FUSION*`
++  environment as training) instead of loading JAX in-process. Copy the directory to `<RoboTwin>/policy/pi05_ws/`
++  and run `bash policy/pi05_ws/eval.sh <task> <demo_clean|demo_randomized> <tag> <seed> <gpu> <port>`.
++- `pi0_step: 15` in `deploy_policy.yml`: 15 of the 50 predicted actions are executed per inference (paper protocol).
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/__init__.py b/robotwin/policy_pi05_ws/__init__.py
+--- a/robotwin/policy_pi05_ws/__init__.py	1969-12-31 16:00:00
++++ b/robotwin/policy_pi05_ws/__init__.py	2026-11-29 22:16:50
+@@ -0,0 +1 @@
++from .deploy_policy import *
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/deploy_policy.py b/robotwin/policy_pi05_ws/deploy_policy.py
+--- a/robotwin/policy_pi05_ws/deploy_policy.py	1969-12-31 16:00:00
++++ b/robotwin/policy_pi05_ws/deploy_policy.py	2026-11-29 22:21:58
+@@ -0,0 +1,43 @@
++import os, sys
++import numpy as np
++
++current_file_path = os.path.abspath(__file__)
++parent_directory = os.path.dirname(current_file_path)
++sys.path.append(parent_directory)
++from pi_model import PI0WS
++
++
++def encode_obs(observation):
++    input_rgb_arr = [
++        observation["observation"]["head_camera"]["rgb"],
++        observation["observation"]["right_camera"]["rgb"],
++        observation["observation"]["left_camera"]["rgb"],
++    ]
++    input_state = observation["joint_action"]["vector"]
++    return input_rgb_arr, input_state
++
++
++def get_model(usr_args):
++    # Executed actions per inference ("pi0_step"): the paper executes 15 of the 50 predicted actions per inference
++    # (deploy_policy.yml: pi0_step: 15); RoboTwin's own policy/pi05 defaults to the full chunk of 50.
++    pi0_step = int(usr_args.get("pi0_step", 15))
++    print(f"[pi05_ws] executing {pi0_step} of the 50 predicted actions per inference (deploy_policy.yml pi0_step)", flush=True)
++    return PI0WS(usr_args.get("host", "127.0.0.1"), usr_args.get("port", 8000), pi0_step)
++
++
++def eval(TASK_ENV, model, observation):
++    if model.observation_window is None:
++        instruction = TASK_ENV.get_instruction()
++        model.set_language(instruction)
++    input_rgb_arr, input_state = encode_obs(observation)
++    model.update_observation_window(input_rgb_arr, input_state)
++    actions = model.get_action()[: model.pi0_step]
++    for action in actions:
++        TASK_ENV.take_action(action)
++        observation = TASK_ENV.get_obs()
++        input_rgb_arr, input_state = encode_obs(observation)
++        model.update_observation_window(input_rgb_arr, input_state)
++
++
++def reset_model(model):
++    model.reset_obsrvationwindows()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/deploy_policy.yml b/robotwin/policy_pi05_ws/deploy_policy.yml
+--- a/robotwin/policy_pi05_ws/deploy_policy.yml	1969-12-31 16:00:00
++++ b/robotwin/policy_pi05_ws/deploy_policy.yml	2026-11-29 22:21:58
+@@ -0,0 +1,12 @@
++# Basic experiment configuration (keep unchanged)
++policy_name: null
++task_name: null
++task_config: null
++ckpt_setting: null
++seed: null
++instruction_type: unseen
++
++# websocket openpi server (started separately with scripts/serve_policy.py from this fork)
++host: 127.0.0.1
++port: 8000
++pi0_step: 15   # executed actions per inference out of the 50 predicted (paper protocol); RoboTwin's policy/pi05 uses 50
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/eval.sh b/robotwin/policy_pi05_ws/eval.sh
+--- a/robotwin/policy_pi05_ws/eval.sh	1969-12-31 16:00:00
++++ b/robotwin/policy_pi05_ws/eval.sh	2026-11-29 22:16:50
+@@ -0,0 +1,16 @@
++#!/bin/bash
++# usage: bash policy/pi05_ws/eval.sh <task_name> <task_config> <ckpt_setting_tag> <seed> <gpu_id> <port> [host]
++task_name=${1}; task_config=${2}; ckpt_setting=${3}; seed=${4}; gpu_id=${5}; port=${6}; host=${7:-127.0.0.1}
++export CUDA_VISIBLE_DEVICES=${gpu_id}
++unset __EGL_VENDOR_LIBRARY_DIRS
++cd "$(dirname "$0")/../.."   # RoboTwin root
++PYTHONWARNINGS=ignore::UserWarning \
++python script/eval_policy.py --config policy/pi05_ws/deploy_policy.yml \
++    --overrides \
++    --task_name ${task_name} \
++    --task_config ${task_config} \
++    --ckpt_setting ${ckpt_setting} \
++    --seed ${seed} \
++    --policy_name pi05_ws \
++    --host ${host} \
++    --port ${port}
+diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/pi_model.py b/robotwin/policy_pi05_ws/pi_model.py
+--- a/robotwin/policy_pi05_ws/pi_model.py	1969-12-31 16:00:00
++++ b/robotwin/policy_pi05_ws/pi_model.py	2026-11-29 23:18:02
+@@ -0,0 +1,40 @@
++"""RoboTwin policy adapter that talks to an openpi policy server over websocket (PyTorch policy from this fork;
++the PI05_FUSION* env vars live in the SERVER process). Observation encoding mirrors policy/pi05/pi_model.py exactly."""
++import numpy as np
++from openpi_client import websocket_client_policy as _wcp
++
++
++class PI0WS:
++    def __init__(self, host, port, pi0_step):
++        self.policy = _wcp.WebsocketClientPolicy(host=host, port=int(port))
++        meta = self.policy.get_server_metadata()
++        print(f"connected to openpi server {host}:{port} metadata={meta}")
++        self.observation_window = None
++        self.instruction = None
++        self.pi0_step = int(pi0_step)
++
++    def set_language(self, instruction):
++        self.instruction = instruction
++        print(f"successfully set instruction:{instruction}")
++
++    def update_observation_window(self, img_arr, state):
++        img_front, img_right, img_left = img_arr[0], img_arr[1], img_arr[2]
++        # same layout as policy/pi05/pi_model.py: CHW uint8 per camera, 14-d joint state
++        self.observation_window = {
++            "state": np.asarray(state, dtype=np.float32),
++            "images": {
++                "cam_high": np.transpose(img_front, (2, 0, 1)),
++                "cam_left_wrist": np.transpose(img_left, (2, 0, 1)),
++                "cam_right_wrist": np.transpose(img_right, (2, 0, 1)),
++            },
++            "prompt": self.instruction,
++        }
++
++    def get_action(self):
++        assert self.observation_window is not None, "update observation_window first!"
++        return np.asarray(self.policy.infer(self.observation_window)["actions"])
++
++    def reset_obsrvationwindows(self):
++        self.instruction = None
++        self.observation_window = None
++        print("successfully unset obs and language intruction")
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
+--- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/train_libero.sh	2026-11-29 23:18:02
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# pi0.5 x LIBERO: fine-tune one sparse arm (early-layer / random fusion) from the released pi05_libero checkpoint with the
++# unchanged pi05_libero config = the paper's LIBERO recipe: 30k steps, global batch 256, lr 5e-5 constant after a 10k-step
++# warm-up, EMA 0.999, fp32 master weights + bf16 autocast. The paper's Dense row is the released checkpoint evaluated as is.
++#
++# usage: INIT=<pi05_libero PyTorch weights dir> bash scripts/less_fusion/train_libero.sh <early|random> <exp_name> [steps=30000] [gpus=0,1,2,3,4,5,6,7]
++# env:   INIT (required), HF_LEROBOT_HOME (holds physical-intelligence/libero), PI05_FUSION_LAYERS (default 9), PI05_RANDOM_SEED (default 42),
++#        OPENPI_GRAD_ACCUM (batch 256 = 8 x 32 x 1 on B200/H200; 2 on 80 GB H100), OPENPI_NUM_WORKERS (default 16), PYTHON, RESUME=1
++set -euo pipefail
++FUSION=${1:?early|random}; EXP=${2:?exp_name}; STEPS=${3:-30000}; GPUS=${4:-0,1,2,3,4,5,6,7}
++: "${INIT:?set INIT=<dir with model.safetensors>}"
++cd "$(dirname "$0")/../.."   # openpi root
++NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l)
++export PI05_FUSION=$FUSION PI05_FUSION_LAYERS=${PI05_FUSION_LAYERS:-9} PI05_RANDOM_SEED=${PI05_RANDOM_SEED:-42}
++export CUDA_VISIBLE_DEVICES=$GPUS JAX_PLATFORMS=cpu TOKENIZERS_PARALLELISM=false
++export OPENPI_AMP=1 OPENPI_EMA=1 OPENPI_ADAMW_FUSED=${OPENPI_ADAMW_FUSED:-1} OPENPI_GRAD_ACCUM=${OPENPI_GRAD_ACCUM:-1}
++[ -f "$INIT/model.safetensors" ] || { echo "init weights missing: $INIT/model.safetensors"; exit 2; }
++[ $((256 % (NGPU * OPENPI_GRAD_ACCUM))) -eq 0 ] || { echo "batch 256 is not divisible by gpus ($NGPU) x OPENPI_GRAD_ACCUM ($OPENPI_GRAD_ACCUM)"; exit 2; }
++echo "[$(date -u)] fusion=$PI05_FUSION layers=$PI05_FUSION_LAYERS seed=$PI05_RANDOM_SEED exp=$EXP steps=$STEPS gpus=$GPUS init=$INIT accum=$OPENPI_GRAD_ACCUM"
++exec ${PYTHON:-python} -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$NGPU scripts/train_pytorch.py pi05_libero \
++  --exp-name "$EXP" --pytorch-weight-path "$INIT" \
++  --num-train-steps $STEPS --save-interval ${SAVE_INTERVAL:-5000} --num-workers ${OPENPI_NUM_WORKERS:-16} \
++  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
+--- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
++++ b/scripts/less_fusion/train_robotwin.sh	2026-11-29 23:18:02
+@@ -0,0 +1,33 @@
++#!/bin/bash
++# pi0.5 x RoboTwin 2.0: train one arm of the paper with the pi05_robotwin_cotrain config.
++#
++#   Dense reference : FUSION=dense,         INIT = pi05_base converted to PyTorch (examples/convert_jax_model_to_pytorch.py)
++#   Sparse arms     : FUSION=early|random,  INIT = <dense reference>/200000 (weights only; optimizer and schedule restart)
++#
++# Recipe (paper Tables 12/13): 200k steps, global batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95),
++# weight decay 1e-10, grad clip 1.0, fp32 master weights + bf16 autocast, no EMA, seed 42.
++#
++# usage: INIT=<weights dir> bash scripts/less_fusion/train_robotwin.sh <dense|early|random> <exp_name> [steps=200000] [gpus=0,1,2,3,4,5,6,7]
++# env:   INIT               (required) directory containing model.safetensors to start from
++#        HF_LEROBOT_HOME    LeRobot root holding robotwin2.0/ (openpi default: ~/.cache/huggingface/lerobot)
++#        PI05_FUSION_LAYERS early: number of layers that keep cross-expert attention (default 9 = early-half fusion)
++#        PI05_RANDOM_SEED   random: seed of the mask (default 42); a different seed is a different mask
++#        OPENPI_GRAD_ACCUM  micro-batches per optimizer step: batch 128 = 8 GPUs x 16 x 1 on B200/H200, 8 x 8 x 2 on 80 GB H100
++#        OPENPI_NUM_WORKERS dataloader workers per rank (default 8); PYTHON (default python); RESUME=1 to continue <exp_name>
++set -euo pipefail
++FUSION=${1:?dense|early|random}; EXP=${2:?exp_name}; STEPS=${3:-200000}; GPUS=${4:-0,1,2,3,4,5,6,7}
++: "${INIT:?set INIT=<dir with model.safetensors>}"
++cd "$(dirname "$0")/../.."   # openpi root
++NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l)
++export PI05_FUSION=$FUSION PI05_FUSION_LAYERS=${PI05_FUSION_LAYERS:-9} PI05_RANDOM_SEED=${PI05_RANDOM_SEED:-42}
++export CUDA_VISIBLE_DEVICES=$GPUS JAX_PLATFORMS=cpu TOKENIZERS_PARALLELISM=false
++export OPENPI_AMP=1 OPENPI_EMA=0 OPENPI_RANK8_TWEAKS=0 OPENPI_ADAMW_FUSED=${OPENPI_ADAMW_FUSED:-1} OPENPI_GRAD_ACCUM=${OPENPI_GRAD_ACCUM:-1}
++BATCH=128; WARMUP=2000; PEAK_LR=5e-5; DECAY_LR=5e-5   # decay_lr == peak_lr -> constant learning rate after the warm-up
++[ -f "$INIT/model.safetensors" ] || { echo "init weights missing: $INIT/model.safetensors"; exit 2; }
++[ $((BATCH % (NGPU * OPENPI_GRAD_ACCUM))) -eq 0 ] || { echo "batch $BATCH is not divisible by gpus ($NGPU) x OPENPI_GRAD_ACCUM ($OPENPI_GRAD_ACCUM)"; exit 2; }
++echo "[$(date -u)] fusion=$PI05_FUSION layers=$PI05_FUSION_LAYERS seed=$PI05_RANDOM_SEED exp=$EXP steps=$STEPS gpus=$GPUS init=$INIT batch=$BATCH accum=$OPENPI_GRAD_ACCUM"
++exec ${PYTHON:-python} -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$NGPU scripts/train_pytorch.py pi05_robotwin_cotrain \
++  --exp-name "$EXP" --pytorch-weight-path "$INIT" --batch-size $BATCH \
++  --lr-schedule.warmup-steps $WARMUP --lr-schedule.peak-lr $PEAK_LR --lr-schedule.decay-steps $STEPS --lr-schedule.decay-lr $DECAY_LR \
++  --num-train-steps $STEPS --save-interval ${SAVE_INTERVAL:-5000} --num-workers ${OPENPI_NUM_WORKERS:-8} \
++  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+--- a/scripts/train_pytorch.py	2026-05-12 11:51:34
++++ b/scripts/train_pytorch.py	2026-11-29 22:21:58
+@@ -23,6 +23,8 @@
+ 
+ """
+ 
++import contextlib
++import copy
+ import dataclasses
+ import gc
+ import logging
+@@ -146,7 +148,7 @@
+     )
+ 
+ 
+-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
++def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, ema_model=None):
+     """Save a checkpoint with model state, optimizer state, and metadata."""
+     if not is_main:
+         return
+@@ -164,7 +166,12 @@
+ 
+         # Save model state using safetensors (handle shared tensors)
+         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+-        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
++        if ema_model is not None:
++            # Like the JAX trainer: the served/evaluated weights are the EMA; raw params are kept for resume.
++            safetensors.torch.save_model(ema_model, tmp_ckpt_dir / "model.safetensors")
++            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model_raw.safetensors")
++        else:
++            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+ 
+         # Save optimizer state using PyTorch format
+         torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
+@@ -222,6 +229,8 @@
+         # Load model state with error handling
+         logging.info("Loading model state...")
+         safetensors_path = ckpt_dir / "model.safetensors"
++        if (ckpt_dir / "model_raw.safetensors").exists():
++            safetensors_path = ckpt_dir / "model_raw.safetensors"  # EMA ckpt: model.safetensors holds the EMA weights
+ 
+         if safetensors_path.exists():
+             model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+@@ -332,9 +341,17 @@
+                 raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
+         else:
+             raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
+-    elif config.overwrite and config.checkpoint_dir.exists():
+-        shutil.rmtree(config.checkpoint_dir)
+-        logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
++    elif config.overwrite:
++        # Only rank 0 deletes. This used to run on every rank, and a fast rank's mkdir a few lines below
++        # recreates the directory between a slow rank's exists() check and its own rmtree -- the slow rank then
++        # raced into FileNotFoundError. Reliably fatal at 8 ranks, usually survivable at 4.
++        # config.overwrite is identical on every rank, so all of them reach the barrier; putting exists() in the
++        # elif (as before) would let some ranks skip it and deadlock the rest.
++        if is_main and config.checkpoint_dir.exists():
++            shutil.rmtree(config.checkpoint_dir)
++            logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
++        if use_ddp:
++            dist.barrier()
+ 
+     # Create checkpoint directory with experiment name
+     if not resuming:
+@@ -354,13 +371,22 @@
+     # Calculate effective batch size per GPU for DDP
+     # For N GPUs, each GPU should get batch_size/N samples, so total across all GPUs is batch_size
+     world_size = torch.distributed.get_world_size() if use_ddp else 1
++    # OPENPI_GRAD_ACCUM=N: config.batch_size stays the *optimizer-step* global batch; the loader yields
++    # micro-batches of batch_size/(world_size*N) per rank and we step every N micro-batches.
++    grad_accum = int(os.environ.get("OPENPI_GRAD_ACCUM", "1"))
++    if grad_accum < 1 or config.batch_size % (world_size * grad_accum) != 0:
++        raise ValueError(
++            f"batch_size={config.batch_size} must be divisible by world_size*grad_accum={world_size}*{grad_accum}"
++        )
+     effective_batch_size = config.batch_size // world_size
++    micro_batch_size = effective_batch_size // grad_accum
+     logging.info(
+-        f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
++        f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size}); "
++        f"grad_accum={grad_accum} -> micro-batch per GPU {micro_batch_size}"
+     )
+ 
+-    # Pass the original batch size to data loader - it will handle DDP splitting internally
+-    loader, data_config = build_datasets(config)
++    # The loader splits batch_size by world size internally; hand it the micro-batch global size.
++    loader, data_config = build_datasets(dataclasses.replace(config, batch_size=config.batch_size // grad_accum))
+ 
+     # Log sample images to wandb on first batch
+     if is_main and config.wandb_enabled and not resuming:
+@@ -424,8 +450,13 @@
+     if is_main and torch.cuda.is_available():
+         log_memory_usage(device, 0, "after_model_creation")
+ 
++    # OPENPI_RANK8_TWEAKS=0 keeps these OFF at 8+ ranks. They are NOT free: allow_tf32 changes fp32 matmul
++    # numerics and static_graph changes DDP's backward, so an 8-rank run is otherwise a different recipe from
++    # a 4-rank one. The RoboTwin baseline ran on 4 ranks (where this block never fires), so the pruned arms
++    # must run with these off to stay comparable even though they use 8 cards.
++    rank8_tweaks = os.environ.get("OPENPI_RANK8_TWEAKS", "1") == "1"
+     # Enable memory optimizations for large-scale training
+-    if world_size >= 8:
++    if world_size >= 8 and rank8_tweaks:
+         torch.backends.cudnn.benchmark = True
+         torch.backends.cuda.matmul.allow_tf32 = True
+         torch.backends.cudnn.allow_tf32 = True
+@@ -439,7 +470,7 @@
+             device_ids=[device.index] if device.type == "cuda" else None,
+             find_unused_parameters=True,  # Disable for memory efficiency
+             gradient_as_bucket_view=True,  # Enable for memory efficiency
+-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
++            static_graph=(world_size >= 8 and rank8_tweaks),  # see OPENPI_RANK8_TWEAKS above
+         )
+ 
+     # Load weights from weight_loader if specified (for fine-tuning)
+@@ -465,6 +496,8 @@
+         betas=(config.optimizer.b1, config.optimizer.b2),
+         eps=config.optimizer.eps,
+         weight_decay=config.optimizer.weight_decay,
++        # OPENPI_ADAMW_FUSED=1: single-kernel AdamW (same fp32 math, lower peak memory than the default foreach path)
++        fused=True if os.environ.get("OPENPI_ADAMW_FUSED", "0") == "1" else None,
+     )
+ 
+     # Load checkpoint if resuming
+@@ -473,6 +506,29 @@
+         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+         logging.info(f"Resumed training from step {global_step}")
+ 
++    # OPENPI_EMA=1: fp32 EMA of the weights on the main rank only (all ranks hold identical params), matching the
++    # JAX trainer's default (TrainConfig.ema_decay=0.99, checkpoint params = EMA). Requires fp32 params (OPENPI_AMP=1).
++    ema_model = None
++    ema_decay = None
++    ema_params = raw_params = None
++    if os.environ.get("OPENPI_EMA", "0") == "1" and config.pytorch_training_precision != "float32":
++        # checked on every rank: raising on rank 0 only would leave the other ranks hanging in NCCL
++        raise ValueError("OPENPI_EMA=1 needs fp32 params (set OPENPI_AMP=1)")
++    if os.environ.get("OPENPI_EMA", "0") == "1" and is_main:
++        ema_decay = float(os.environ.get("OPENPI_EMA_DECAY", config.ema_decay if config.ema_decay is not None else 0.99))
++        base_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
++        ema_model = copy.deepcopy(base_model)
++        for p_ in ema_model.parameters():
++            p_.requires_grad_(False)
++        if resuming:
++            ema_path = config.checkpoint_dir / f"{global_step}" / "model.safetensors"
++            if ema_path.exists():
++                safetensors.torch.load_model(ema_model, ema_path, device=str(device))
++                logging.info(f"Restored EMA weights from {ema_path}")
++        ema_params = list(ema_model.parameters())
++        raw_params = list(base_model.parameters())
++        logging.info(f"EMA enabled: decay={ema_decay}, {sum(p_.numel() for p_ in ema_params)/1e9:.2f}B params (fp32, rank 0)")
++
+     def lr_schedule(step: int):
+         if step < warmup_steps:
+             # Match JAX behavior: start from peak_lr / (warmup_steps + 1)
+@@ -503,6 +559,18 @@
+         logging.info("EMA is not supported for PyTorch training")
+         logging.info(f"Training precision: {model_cfg.dtype}")
+ 
++    # OPENPI_AMP=1: params + optimizer states stay fp32 (forced in main()), forward/backward run under bf16 autocast.
++    use_amp = os.environ.get("OPENPI_AMP", "0") == "1"
++    if use_amp and config.pytorch_training_precision != "float32":
++        raise ValueError("OPENPI_AMP=1 requires pytorch_training_precision=float32 (fp32 master weights)")
++    amp_ctx = (
++        torch.autocast(device.type, dtype=torch.bfloat16)
++        if (use_amp and device.type == "cuda")
++        else contextlib.nullcontext()
++    )
++    if is_main:
++        logging.info(f"AMP (fp32 master weights + bf16 autocast): {'ON' if use_amp else 'OFF'}")
++
+     # Training loop - iterate until we reach num_train_steps
+     pbar = (
+         tqdm.tqdm(total=config.num_train_steps, initial=global_step, desc="Training", disable=not is_main)
+@@ -510,10 +578,12 @@
+         else None
+     )
+ 
++    accum_i = 0
++    micro_loss_sum = 0.0
+     while global_step < config.num_train_steps:
+         # Set epoch for distributed training
+         if use_ddp and hasattr(loader, "set_epoch"):
+-            loader.set_epoch(global_step // len(loader))
++            loader.set_epoch((global_step * grad_accum) // len(loader))
+ 
+         for observation, actions in loader:
+             # Check if we've reached the target number of steps
+@@ -525,32 +595,52 @@
+             actions = actions.to(torch.float32)  # noqa: PLW2901
+             actions = actions.to(device)  # noqa: PLW2901
+ 
+-            # Update LR
+-            for pg in optim.param_groups:
+-                pg["lr"] = lr_schedule(global_step)
++            # Update LR once per optimizer step (first micro-batch of the accumulation window)
++            if accum_i == 0:
++                for pg in optim.param_groups:
++                    pg["lr"] = lr_schedule(global_step)
++                micro_loss_sum = 0.0
+ 
+-            # Forward pass
+-            losses = model(observation, actions)
+-            # Ensure losses is a tensor and handle different return types
+-            if isinstance(losses, list | tuple):
+-                losses = torch.stack(losses)
+-            elif not isinstance(losses, torch.Tensor):
+-                losses = torch.tensor(losses, device=device, dtype=torch.float32)
++            is_last_micro = accum_i + 1 == grad_accum
++            # Skip the DDP all-reduce on non-final micro-batches. Not allowed under DDP(static_graph=True)
++            # (reducer asserts expect_autograd_hooks_), so fall back to reducing every micro-batch there:
++            # all-reduce is linear, so per-micro-batch averaging + local accumulation gives the same gradient.
++            can_nosync = use_ddp and hasattr(model, "no_sync") and not getattr(model, "static_graph", False)
++            sync_ctx = model.no_sync() if (can_nosync and not is_last_micro) else contextlib.nullcontext()
++            with sync_ctx, amp_ctx:
++                # Forward pass
++                losses = model(observation, actions)
++                # Ensure losses is a tensor and handle different return types
++                if isinstance(losses, list | tuple):
++                    losses = torch.stack(losses)
++                elif not isinstance(losses, torch.Tensor):
++                    losses = torch.tensor(losses, device=device, dtype=torch.float32)
+ 
+-            loss = losses.mean()
++                loss = losses.mean()
+ 
+-            # Backward pass
+-            loss.backward()
++                # Backward pass (scaled so the accumulated gradient equals the full-batch mean)
++                (loss / grad_accum).backward()
++            micro_loss_sum += loss.item()
+ 
+             # Log memory usage after backward pass
+             if global_step < 5 and is_main and torch.cuda.is_available():
+                 log_memory_usage(device, global_step, "after_backward")
+ 
++            if not is_last_micro:
++                accum_i += 1
++                continue
++            accum_i = 0
++            step_loss = micro_loss_sum / grad_accum
++
+             # Gradient clipping
+             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+ 
+             # Optimizer step
+             optim.step()
++            if ema_model is not None:
++                with torch.no_grad():
++                    torch._foreach_mul_(ema_params, ema_decay)
++                    torch._foreach_add_(ema_params, raw_params, alpha=1.0 - ema_decay)
+             optim.zero_grad(set_to_none=True)
+ 
+             # Clear gradients more aggressively
+@@ -563,7 +653,7 @@
+             if is_main:
+                 infos.append(
+                     {
+-                        "loss": loss.item(),
++                        "loss": step_loss,
+                         "learning_rate": optim.param_groups[0]["lr"],
+                         "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
+                     }
+@@ -606,13 +696,13 @@
+ 
+             global_step += 1
+             # Save checkpoint using the new mechanism
+-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
++            save_checkpoint(model, optim, global_step, config, is_main, data_config, ema_model=ema_model)
+ 
+             # Update progress bar
+             if pbar is not None:
+                 pbar.update(1)
+                 pbar.set_postfix(
+-                    {"loss": f"{loss.item():.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
++                    {"loss": f"{step_loss:.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
+                 )
+ 
+     # Close progress bar
+@@ -629,6 +719,12 @@
+ def main():
+     init_logging()
+     config = _config.cli()
++    if os.environ.get("OPENPI_AMP", "0") == "1":
++        # fp32 master weights + bf16 autocast (see train_loop). The default pure-bf16 params silently freeze every
++        # element whose bf16 half-ULP exceeds the Adam step: at lr 2.5e-5 that is |w| >~ 0.008, i.e. ~86% of the
++        # network (measured on the RoboCasa arms, 09-13). The JAX trainer keeps trainable params in fp32.
++        config = dataclasses.replace(config, pytorch_training_precision="float32")
++        logging.info("OPENPI_AMP=1: pytorch_training_precision forced to float32 (fp32 master weights, bf16 autocast)")
+     train_loop(config)
+ 
+ 
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/fusion_mask.py b/src/openpi/models_pytorch/fusion_mask.py
+--- a/src/openpi/models_pytorch/fusion_mask.py	1969-12-31 16:00:00
++++ b/src/openpi/models_pytorch/fusion_mask.py	2026-11-29 23:15:16
+@@ -0,0 +1,167 @@
++"""Expert-connectivity sparsification masks for the pi0 / pi0.5 action expert ("Less Fusion, Same Action").
++
++pi0.5 is a two-expert Mixture-of-Transformers: the Und expert (openpi's *prefix*: image, language and
++discretised-state tokens) and the Action expert (openpi's *suffix*: the noisy action tokens). At every layer
++an Action query natively reads two key blocks:
++    "cross"  : keys [0, prefix_len)                        -> the Und expert (cross-expert block)
++    "within" : keys [prefix_len, prefix_len + suffix_len)  -> the other action tokens (within-expert block)
++Und queries only ever read Und keys, so the Und stream is never sparsified.
++
++The fusion pattern is read from environment variables so that training (scripts/train_pytorch.py) and serving
++(scripts/serve_policy.py) apply the *identical* mask without any config plumbing. The mask is applied at forward
++time and is NOT baked into the weights: serve a checkpoint with the same variables it was trained with.
++
++    PI05_FUSION          dense | early | random   (default: dense = the native connectivity)
++    PI05_FUSION_LAYERS   int, default 9 (early only). The first N layers keep the native connectivity; layers >= N
++                         keep only within-expert attention (Action -> Action). N = 9 of 18 is the paper's
++                         early-half fusion.
++    PI05_RANDOM_SEED     int, default 42 (random only). In EVERY layer exactly one of the two key blocks is removed
++                         at random, i.e. half of the Action expert's native blocks (retention ratio 0.5). A "within"
++                         cut removes the whole action block including the diagonal (the row keeps its cross block,
++                         so no query row is ever empty). Change the seed to draw a different mask: the budget is
++                         seed-independent, the cross/within split is not (seed 42: 12 cross / 6 within).
++    PI05_NUM_LAYERS      int, default 18 (depth of the Gemma-300M action expert).
++
++Unused Und layers: Action layer l reads Und layer l, and the Und expert carries no loss of its own, so every Und
++layer deeper than the last layer whose cross block survives is unused at inference and receives no gradient
++(`FusionSpec.unused_und_layers`). Early fusion with N layers leaves Und layers >= N unused, which is what allows
++the Und stack to be truncated at deployment; a random mask may also leave a trailing run of unused layers
++(seed 42: none, seed 7: layers 14-17).
++
++The returned mask is bool [L, B, Q, K] (one slice per layer) and is consumed by
++PaliGemmaWithExpertModel.forward (training, joint path) and the patched GemmaModel.forward
++(inference, KV-cache path), which index it with layer_idx.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import functools
++import logging
++import os
++
++import numpy as np
++import torch
++
++_MODES = ("dense", "early", "random")
++
++
++@dataclasses.dataclass(frozen=True)
++class FusionSpec:
++    mode: str = "dense"
++    fusion_layers: int = 9
++    seed: int = 42
++    num_layers: int = 18
++
++    def __post_init__(self):
++        if self.mode not in _MODES:
++            raise ValueError(f"PI05_FUSION must be one of {_MODES}, got {self.mode!r}")
++        if not 0 <= self.fusion_layers <= self.num_layers:
++            raise ValueError(f"fusion_layers must be in [0, {self.num_layers}], got {self.fusion_layers}")
++
++    @property
++    def active(self) -> bool:
++        return self.mode != "dense"
++
++    @functools.cached_property
++    def removed_blocks(self) -> dict[int, str]:
++        """layer_idx -> key block removed from the Action queries in that layer ("cross" or "within")."""
++        if self.mode == "dense":
++            return {}
++        if self.mode == "early":
++            return {layer: "cross" for layer in range(self.fusion_layers, self.num_layers)}
++        # random: every layer removes exactly one of its two blocks -> retention ratio 0.5
++        rng = np.random.RandomState(self.seed)
++        blocks = [str(x) for x in rng.choice(["cross", "within"], size=self.num_layers)]
++        return dict(enumerate(blocks))
++
++    @property
++    def unused_und_layers(self) -> int:
++        """Und layers deeper than the deepest layer whose cross block survives: unused at inference, no gradient."""
++        n = 0
++        for layer in range(self.num_layers - 1, -1, -1):
++            if self.removed_blocks.get(layer) != "cross":
++                break
++            n += 1
++        return n
++
++    def describe(self) -> str:
++        if not self.active:
++            return "FusionSpec(mode=dense)"
++        return (
++            f"FusionSpec(mode={self.mode}, fusion_layers={self.fusion_layers}, seed={self.seed}, "
++            f"num_layers={self.num_layers}, removed_blocks={self.removed_blocks}, "
++            f"unused_und_layers={self.unused_und_layers})"
++        )
++
++
++def spec_from_env() -> FusionSpec:
++    return FusionSpec(
++        mode=os.environ.get("PI05_FUSION", "dense").strip().lower(),
++        fusion_layers=int(os.environ.get("PI05_FUSION_LAYERS", "9")),
++        seed=int(os.environ.get("PI05_RANDOM_SEED", "42")),
++        num_layers=int(os.environ.get("PI05_NUM_LAYERS", "18")),
++    )
++
++
++_SPEC: FusionSpec | None = None
++
++
++def get_spec() -> FusionSpec:
++    """Process-wide spec, read once from the environment (logged on first use)."""
++    global _SPEC  # noqa: PLW0603
++    if _SPEC is None:
++        _SPEC = spec_from_env()
++        logging.info("[fusion] %s", _SPEC.describe())
++        if _SPEC.mode == "random" and "PI05_RANDOM_SEED" not in os.environ:
++            # A random mask is only reproducible with its own seed: serving a checkpoint under a
++            # different seed silently applies the WRONG mask.
++            logging.warning(
++                "[fusion] mode=random with no PI05_RANDOM_SEED in the environment; using the default seed %d. "
++                "Set it explicitly to match the seed the checkpoint was TRAINED with.",
++                _SPEC.seed,
++            )
++    return _SPEC
++
++
++def set_spec(spec: FusionSpec | None) -> None:
++    """Override the process-wide spec (tests / notebooks). None -> re-read env on next use."""
++    global _SPEC  # noqa: PLW0603
++    _SPEC = spec
++
++
++def apply_fusion_mask(
++    att_2d: torch.Tensor, prefix_len: int, suffix_len: int, spec: FusionSpec | None = None
++) -> torch.Tensor:
++    """Expand a bool attention mask into per-layer masks with the removed blocks masked out.
++
++    Args:
++        att_2d: bool [B, Q, K].  K == prefix_len + suffix_len.  The LAST `suffix_len` query rows are the
++            Action (suffix) queries: Q == K in the training path, Q == suffix_len in denoise_step.
++        prefix_len / suffix_len: token counts of the Und (prefix) and Action (suffix) segments along the key axis.
++        spec: fusion spec; defaults to the process-wide spec from the environment.
++
++    Returns:
++        att_2d itself (unchanged object) under dense fusion, else bool [L, B, Q, K].
++    """
++    if spec is None:
++        spec = get_spec()
++    if not spec.active:
++        return att_2d
++    if att_2d.ndim != 3:
++        raise ValueError(f"expected [B, Q, K], got {tuple(att_2d.shape)}")
++    bsz, q_len, k_len = att_2d.shape
++    if k_len != prefix_len + suffix_len:
++        raise ValueError(f"K={k_len} != prefix_len({prefix_len}) + suffix_len({suffix_len})")
++    if q_len < suffix_len:
++        raise ValueError(f"Q={q_len} < suffix_len={suffix_len}")
++    q0 = q_len - suffix_len
++    out = att_2d.unsqueeze(0).repeat(spec.num_layers, 1, 1, 1)
++    for layer, block in spec.removed_blocks.items():
++        if block == "cross":
++            out[layer, :, q0:, :prefix_len] = False
++        elif block == "within":
++            out[layer, :, q0:, prefix_len:] = False  # whole action block incl. diagonal
++        else:
++            raise ValueError(block)
++    return out
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/gemma_pytorch.py b/src/openpi/models_pytorch/gemma_pytorch.py
+--- a/src/openpi/models_pytorch/gemma_pytorch.py	2026-05-12 11:51:34
++++ b/src/openpi/models_pytorch/gemma_pytorch.py	2026-11-29 23:18:02
+@@ -197,13 +197,18 @@
+                 batch_size = query_states.shape[0]
+                 scaling = self.paligemma.language_model.layers[layer_idx].self_attn.scaling
+ 
+-                # Attention computation
++                # Attention computation (per-layer mask when fusion_mask produced [L,B,1,Q,K])
++                layer_mask = (
++                    attention_mask[layer_idx]
++                    if (attention_mask is not None and attention_mask.dim() == 5)
++                    else attention_mask
++                )
+                 att_output, _ = modeling_gemma.eager_attention_forward(
+                     self.paligemma.language_model.layers[layer_idx].self_attn,
+                     query_states,
+                     key_states,
+                     value_states,
+-                    attention_mask,
++                    layer_mask,
+                     scaling,
+                 )
+                 # Get head_dim from the current layer, not from the model
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
+--- a/src/openpi/models_pytorch/pi0_pytorch.py	2026-05-12 11:51:34
++++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-11-29 23:18:02
+@@ -6,6 +6,8 @@
+ from torch import nn
+ import torch.nn.functional as F  # noqa: N812
+ 
++from openpi.models_pytorch import fusion_mask
++
+ import openpi.models.gemma as _gemma
+ from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
+ import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+@@ -154,8 +156,8 @@
+         return func(*args, **kwargs)
+ 
+     def _prepare_attention_masks_4d(self, att_2d_masks):
+-        """Helper method to prepare 4D attention masks for transformer."""
+-        att_2d_masks_4d = att_2d_masks[:, None, :, :]
++        """Prepare additive attention masks: bool [B,Q,K] -> [B,1,Q,K]; per-layer bool [L,B,Q,K] -> [L,B,1,Q,K]."""
++        att_2d_masks_4d = att_2d_masks.unsqueeze(-3)
+         return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
+ 
+     def _preprocess_observation(self, observation, *, train=True):
+@@ -340,6 +342,10 @@
+         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+ 
+         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
++        # expert-connectivity sparsification (early-layer / random fusion): no-op unless PI05_FUSION is set
++        att_2d_masks = fusion_mask.apply_fusion_mask(
++            att_2d_masks, prefix_len=prefix_pad_masks.shape[1], suffix_len=suffix_pad_masks.shape[1]
++        )
+         position_ids = torch.cumsum(pad_masks, dim=1) - 1
+ 
+         # Prepare attention masks
+@@ -438,6 +444,8 @@
+         suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
+ 
+         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
++        # expert-connectivity sparsification: identical mask function as the training path (suffix rows only)
++        full_att_2d_masks = fusion_mask.apply_fusion_mask(full_att_2d_masks, prefix_len=prefix_len, suffix_len=suffix_len)
+ 
+         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
+--- a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py	2026-05-12 11:51:34
++++ b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py	2026-11-29 23:18:02
+@@ -491,6 +491,11 @@
+         if position_ids is None:
+             position_ids = cache_position.unsqueeze(0)
+ 
++        # openpi fusion_mask: a 5-D mask [L,B,1,Q,K] carries one additive mask per decoder layer.
++        layer_masks = None
++        if attention_mask is not None and attention_mask.dim() == 5:
++            layer_masks = attention_mask
++            attention_mask = attention_mask[0]
+         causal_mask = create_causal_mask(
+             config=self.config,
+             input_embeds=inputs_embeds,
+@@ -519,13 +524,13 @@
+         all_hidden_states = () if output_hidden_states else None
+         all_self_attns = () if output_attentions else None
+ 
+-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
++        for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+             if output_hidden_states:
+                 all_hidden_states += (hidden_states,)
+ 
+             layer_outputs = decoder_layer(
+                 hidden_states,
+-                attention_mask=causal_mask,
++                attention_mask=(layer_masks[layer_idx] if layer_masks is not None else causal_mask),
+                 position_ids=position_ids,
+                 past_key_value=past_key_values,
+                 output_attentions=output_attentions,
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
+--- a/src/openpi/policies/policy_config.py	2026-05-12 11:51:34
++++ b/src/openpi/policies/policy_config.py	2026-11-29 22:21:58
+@@ -13,7 +13,10 @@
+ import openpi.transforms as transforms
+ import openpi.shared.normalize as _normalize
+ 
+-import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
++try:  # pulls in robocasa (GR00T data utils); only the RoboCasa/GR00T data configs need it
++    import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
++except ImportError:
++    _groot_openpi_dataset = None
+ 
+ 
+ def create_trained_policy(
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/serving/websocket_policy_server.py b/src/openpi/serving/websocket_policy_server.py
+--- a/src/openpi/serving/websocket_policy_server.py	2026-05-12 11:51:34
++++ b/src/openpi/serving/websocket_policy_server.py	2026-11-29 22:16:51
+@@ -41,6 +41,7 @@
+             self._port,
+             compression=None,
+             max_size=None,
++            ping_interval=None,  # no server-side keepalive: the loop blocks for minutes during the first-request torch.compile autotune, and a 20 s ping timeout then closes every other client with 1011
+             process_request=_health_check,
+         ) as server:
+             await server.serve_forever()
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/config.py b/src/openpi/training/config.py
+--- a/src/openpi/training/config.py	2026-05-12 11:51:34
++++ b/src/openpi/training/config.py	2026-11-29 23:18:02
+@@ -32,10 +32,25 @@
+ import openpi.transforms as _transforms
+ import numpy as np
+ 
+-import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
+-from robocasa.macros import DATASET_BASE_PATH
+-from robocasa.utils.dataset_registry import DATASET_SOUP_REGISTRY, get_ds_meta
++try:  # pulls in robocasa (GR00T data utils); only the RoboCasa/GR00T configs need it
++    import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
++except ImportError:
++    _groot_openpi_dataset = None
++try:  # robocasa is only needed by the RoboCasa configs below; LIBERO/RoboTwin boxes may not have it installed
++    from robocasa.macros import DATASET_BASE_PATH
++    from robocasa.utils.dataset_registry import DATASET_SOUP_REGISTRY, get_ds_meta
++except ImportError:  # the RoboCasa entries of _CONFIGS are still constructed (with empty data_dirs) so the registry stays complete
++    DATASET_BASE_PATH = None
+ 
++    class _NoRoboCasaRegistry(dict):
++        def __missing__(self, key):
++            return []
++
++    DATASET_SOUP_REGISTRY = _NoRoboCasaRegistry()
++
++    def get_ds_meta(*args, **kwargs):
++        return {}
++
+ ModelType: TypeAlias = _model.ModelType
+ # Work around a tyro issue with using nnx.filterlib.Filter directly.
+ Filter: TypeAlias = nnx.filterlib.Filter
+@@ -199,6 +214,10 @@
+             repo_id=repo_id,
+             asset_id=asset_id,
+             norm_stats=existing_stats if existing_stats is not None else loaded_stats,
++            # upstream openpi: pi0.5 / pi0-FAST checkpoints are trained with quantile (q01/q99) normalization.
++            # This line had been dropped in the RoboCasa fork, silently making every config z-score normalize;
++            # LeRobotRobocasaDataConfig pins use_quantile_norm=False explicitly to keep the RoboCasa runs unchanged.
++            use_quantile_norm=model_config.model_type != ModelType.PI0,
+         )
+ 
+     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
+@@ -211,12 +230,14 @@
+             return norm_stats
+         except FileNotFoundError:
+             logging.info(f"Norm stats not found in {data_assets_dir}.")
+-            # Fallback: try to read and convert stats from repo meta
+-            # TODO: fix
+-            converted = _groot_openpi_dataset._convert_stats_from_repo_meta(asset_id)
+-            if converted is not None:
+-                logging.info(f"Converted norm stats from repo meta for {asset_id}")
+-                return converted
++            # Fallback: try to read and convert stats from repo meta (helper not present in this fork;
++            # guard so non-RoboCasa configs such as pi05_libero fall through to None like upstream openpi)
++            convert = getattr(_groot_openpi_dataset, "_convert_stats_from_repo_meta", None)
++            if convert is not None:
++                converted = convert(asset_id)
++                if converted is not None:
++                    logging.info(f"Converted norm stats from repo meta for {asset_id}")
++                    return converted
+         return None
+ 
+ 
+@@ -594,6 +615,7 @@
+             norm_stats=base.norm_stats or fallback_norm_stats,
+             data_dirs=self.data_dirs,
+             dataset_weights=self.dataset_weights,
++            use_quantile_norm=False,  # RoboCasa fork trained/evaluated its pi0/pi05 ckpts with z-score norm; keep it
+         )
+ 
+ 
+@@ -1064,6 +1086,43 @@
+         ),
+         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+         num_train_steps=20_000,
++    ),
++    #
++    # RoboTwin 2.0 co-training (Less Fusion, Same Action). Data = LeRobot v2.1 RoboTwin 2.0 set
++    # (aloha-agilex, 3 cams 480x640, 14-d state/action, fps 50, task strings as prompts), e.g. the
++    # 27,500-episode release used by the InternVLA-A1 / LingBot papers (HF: yuanty/robotwin2.0-fastwam)
++    # or a 2,500-clean-demo subset for the RoboTwin leaderboard "cotrain" protocol. Mirrors the official
++    # RoboTwin policy/pi05 `pi05_aloha_full_base` (full finetune from pi05_base, adapt_to_pi=False,
++    # prompt_from_task=True, batch 64); steps are set per protocol on the command line.
++    #
++    TrainConfig(
++        name="pi05_robotwin_cotrain",
++        model=pi0_config.Pi0Config(pi05=True),
++        data=LeRobotAlohaDataConfig(
++            repo_id="robotwin2.0",
++            adapt_to_pi=False,
++            repack_transforms=_transforms.Group(
++                inputs=[
++                    _transforms.RepackTransform(
++                        {
++                            "images": {
++                                "cam_high": "observation.images.cam_high",
++                                "cam_left_wrist": "observation.images.cam_left_wrist",
++                                "cam_right_wrist": "observation.images.cam_right_wrist",
++                            },
++                            "state": "observation.state",
++                            "actions": "action",
++                            "prompt": "prompt",
++                        }
++                    )
++                ]
++            ),
++            base_config=DataConfig(prompt_from_task=True),
++        ),
++        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++        num_train_steps=60_000,
++        batch_size=64,
++        fsdp_devices=1,
+     ),
+     #
+     # Debugging configs.
+diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
+--- a/src/openpi/training/data_loader.py	2026-05-12 11:51:34
++++ b/src/openpi/training/data_loader.py	2026-11-29 22:16:51
+@@ -15,7 +15,10 @@
+ import openpi.training.config as _config
+ from openpi.training.droid_rlds_dataset import DroidRldsDataset
+ import openpi.transforms as _transforms
+-import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
++try:  # pulls in robocasa (GR00T data utils); only the RoboCasa/GR00T data configs need it
++    import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
++except ImportError:
++    _groot_openpi_dataset = None
+ 
+ T_co = TypeVar("T_co", covariant=True)
+ 
+@@ -156,7 +159,10 @@
+             raise ValueError
+ 
+     # Standard (openpi) LeRobot dataset loading
+-    import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
++    try:
++        import lerobot.common.datasets.lerobot_dataset as lerobot_dataset  # lerobot <= 0.2 layout (upstream openpi pin)
++    except ModuleNotFoundError:
++        import lerobot.datasets.lerobot_dataset as lerobot_dataset  # lerobot >= 0.3 layout (this fork pins 0.3.3)
+     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+     dataset = lerobot_dataset.LeRobotDataset(
+         data_config.repo_id,
+diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/fusion_mask_check.py b/tests/fusion_mask_check.py
+--- a/tests/fusion_mask_check.py	1969-12-31 16:00:00
++++ b/tests/fusion_mask_check.py	2026-11-29 23:15:17
+@@ -0,0 +1,182 @@
++"""Checks for fusion_mask (expert-connectivity sparsification of the pi0.5 action expert).
++
++usage: python tests/fusion_mask_check.py --skip-integration                              # mask-construction unit tests (CPU)
++       TORCHDYNAMO_DISABLE=1 python tests/fusion_mask_check.py --ckpt <pytorch ckpt dir>   # + GPU integration checks
++"""
++import argparse
++import os
++import sys
++
++if "--compiled" not in sys.argv:
++    os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")  # sample_actions is torch.compile'd; keep the test eager unless --compiled
++import numpy as np
++import torch
++
++import openpi.models_pytorch.pi0_pytorch as pi0_pt
++from openpi.models_pytorch import fusion_mask as fm
++
++L = 18
++
++
++def unit_tests():
++    early9 = fm.FusionSpec("early", 9)
++    rd7 = fm.FusionSpec("random", 9, 7)
++    assert early9.removed_blocks == {l: "cross" for l in range(9, L)}, early9.removed_blocks
++    assert rd7.removed_blocks == fm.FusionSpec("random", 9, 7).removed_blocks, "random not deterministic"
++    assert len(rd7.removed_blocks) == L, "random must remove exactly one block in EVERY layer"
++    assert sorted(rd7.removed_blocks) == list(range(L))
++    assert rd7.removed_blocks != fm.FusionSpec("random", 9, 42).removed_blocks, "seed has no effect"
++    assert rd7.removed_blocks == fm.FusionSpec("random", 3, 7).removed_blocks, "random must ignore fusion_layers"
++
++    # The budget is seed-independent (one block per layer = half of the native blocks); the cross/within split
++    # and the trailing run of cross cuts (= Und layers left unused, FusionSpec.unused_und_layers) are not.
++    rd42 = fm.FusionSpec("random", 9, 42)
++    assert rd42.removed_blocks == {
++        0: "cross", 1: "within", 2: "cross", 3: "cross", 4: "cross", 5: "within", 6: "cross", 7: "cross", 8: "cross",
++        9: "within", 10: "cross", 11: "cross", 12: "cross", 13: "cross", 14: "within", 15: "cross", 16: "within", 17: "within",
++    }, rd42.removed_blocks
++    assert rd42.unused_und_layers == 0 and rd7.unused_und_layers == 4 and early9.unused_und_layers == L - 9
++    for bad in ("layercut", "none", "keep"):
++        try:
++            fm.FusionSpec(bad)
++            raise AssertionError(f"mode={bad} must be rejected")
++        except ValueError:
++            pass
++    print("[unit] removed_blocks ok:", rd7.describe())
++
++    B, P, S = 2, 37, 50
++    pad = torch.ones(B, P + S, dtype=torch.bool)
++    pad[0, 3:5] = False  # some prefix padding in sample 0
++    att = torch.tensor([0] * P + [1] + [0] * (S - 1))[None].expand(B, -1)
++    full = pi0_pt.make_att_2d_masks(pad, att)  # training path [B,N,N]
++    den = torch.cat(
++        [pad[:, None, :P].expand(B, S, P), pi0_pt.make_att_2d_masks(pad[:, P:], att[:, P:])], dim=2
++    )  # denoise path [B,S,P+S]
++    assert torch.equal(full[:, P:, :], den), "test fixture: train suffix rows != denoise rows"
++
++    dense = fm.FusionSpec("dense")
++    assert fm.apply_fusion_mask(full, P, S, dense) is full, "dense spec must return the input object"
++    early18 = fm.apply_fusion_mask(full, P, S, fm.FusionSpec("early", 18))
++    assert early18.shape == (L, B, P + S, P + S) and torch.equal(early18, full[None].expand(L, -1, -1, -1)), "early18 must be a no-op"
++
++    for spec in (early9, rd7, rd42, fm.FusionSpec("early", 0), fm.FusionSpec("random", 0, 1)):
++        tr = fm.apply_fusion_mask(full, P, S, spec)
++        de = fm.apply_fusion_mask(den, P, S, spec)
++        assert tr.shape == (L, B, P + S, P + S) and de.shape == (L, B, S, P + S), (tr.shape, de.shape)
++        assert torch.equal(tr[:, :, P:, :], de), f"{spec.mode}: train-path suffix rows != denoise-path rows"
++        assert torch.equal(tr[:, :, :P, :], full[None, :, :P, :].expand(L, -1, -1, -1)), "Und (prefix) rows modified"
++        assert bool(tr[:, :, P:, :].any(-1).all()), "an Action query row lost all keys"
++        for layer, block in spec.removed_blocks.items():
++            if block == "cross":
++                assert not tr[layer, :, P:, :P].any(), "cross block not removed"
++                assert torch.equal(tr[layer, :, P:, P:], full[:, P:, P:]), "within block touched by a cross cut"
++            else:
++                assert torch.equal(tr[layer, :, P:, :P], full[:, P:, :P]), "cross block touched by a within cut"
++                assert not tr[layer, :, P:, P:].any(), "within cut must remove the whole action block (incl. diagonal)"
++        untouched = [l for l in range(L) if l not in spec.removed_blocks]
++        for layer in untouched:
++            assert torch.equal(tr[layer], full), f"layer {layer} modified but not in spec"
++    print("[unit] apply_fusion_mask train/denoise consistency ok")
++
++    # reverse assertion: removing blocks must change the mask
++    assert not torch.equal(fm.apply_fusion_mask(full, P, S, early9), early18), "early9 identical to the dense mask"
++    print("[unit] ALL OK")
++
++
++def _to_torch_obs(cfg, batch_size, device):
++    import jax
++    from openpi.models import model as _model
++
++    obs = cfg.model.fake_obs(batch_size)
++    act = cfg.model.fake_act(batch_size)
++    conv = lambda x: torch.from_numpy(np.asarray(x)).to(device)  # noqa: E731
++    d = jax.tree.map(conv, obs.to_dict())
++    # the pytorch data loader delivers channels-first images; preprocess_observation_pytorch restores that layout
++    d["image"] = {k: v.permute(0, 3, 1, 2).contiguous() for k, v in d["image"].items()}
++    obs_t = _model.Observation.from_dict(d)
++    return obs_t, conv(act)
++
++
++def integration(ckpt, device="cuda", dump=None, compare=None):
++    import safetensors.torch
++    from openpi.training import config as _config
++
++    cfg = _config.get_config("pi05_libero")  # any pi05 config works: only its model config is used here
++    model = pi0_pt.PI0Pytorch(cfg.model).to(device)
++    safetensors.torch.load_model(model, os.path.join(ckpt, "model.safetensors"), device=device)
++    model.eval()
++    compiled = os.environ.get("TORCHDYNAMO_DISABLE", "1") != "1"
++    if compiled:
++        # serving compiles sample_actions with mode="max-autotune"; re-wrap in default mode so each spec's
++        # recompilation takes ~1 min instead of a long autotune sweep (same dynamo graph, only kernel choice differs)
++        orig = getattr(model.sample_actions, "_torch_dynamo_orig_callable", None)
++        if orig is not None:
++            model.sample_actions = torch.compile(orig, mode="default")
++    obs, act = _to_torch_obs(cfg, 2, device)
++    g = torch.Generator(device=device).manual_seed(0)
++    noise = torch.randn(act.shape, generator=g, device=device)
++    time = torch.full((act.shape[0],), 0.5, device=device)
++    act_noise = torch.randn(act.shape, generator=g, device=device)
++
++    def run(spec):
++        fm.set_spec(spec)
++        with torch.no_grad():
++            torch.manual_seed(0)  # training-path image augmentation draws random crops
++            loss = model(obs, act, noise=noise, time=time).float().mean().item()
++            torch.manual_seed(0)
++            acts = model.sample_actions(device, obs, noise=act_noise, num_steps=3).float().cpu()
++        return loss, acts
++
++    out = {}
++    specs = [
++        ("dense", fm.FusionSpec("dense")),
++        ("dense2", fm.FusionSpec("dense")),
++        ("early18", fm.FusionSpec("early", 18)),
++        ("early9", fm.FusionSpec("early", 9)),
++        ("rd7", fm.FusionSpec("random", 9, 7)),
++        ("early0", fm.FusionSpec("early", 0)),
++    ]
++    if compiled:
++        specs = [s for s in specs if s[0] in ("dense", "dense2", "early18", "early9", "rd7")]
++    for name, spec in specs:
++        out[name] = run(spec)
++        print(f"[integ] {name:7s} loss={out[name][0]:.6f} act[0,0,:4]={out[name][1][0, 0, :4].tolist()}")
++
++    def same(a, b):
++        return out[a][0] == out[b][0] and torch.equal(out[a][1], out[b][1])
++
++    def dist(a, b):
++        return (out[a][1] - out[b][1]).abs().max().item()
++
++    assert same("dense", "dense2"), "non-deterministic baseline"
++    assert same("dense", "early18"), f"5-D mask plumbing changed numerics: maxdiff={dist('dense','early18')}"
++    assert not same("dense", "early9"), "early9 has no effect (the mask is not reaching the attention!)"
++    assert not same("dense", "rd7"), "random (seed 7) has no effect"
++    assert not same("early9", "rd7"), "early9 == random"
++    print("[integ] maxdiff dense-vs-early9=%.4g dense-vs-rd7=%.4g%s" % (dist("dense", "early9"), dist("dense", "rd7"), "" if "early0" not in out else " dense-vs-early0=%.4g" % dist("dense", "early0")))
++    if dump:
++        torch.save({k: (v[0], v[1]) for k, v in out.items()}, dump)
++        print("[integ] dumped", dump)
++    if compare:
++        ref = torch.load(compare)
++        for k in out:
++            if k not in ref:
++                continue
++            md = (out[k][1] - ref[k][1]).abs().max().item()
++            assert md < 1e-1, f"{k}: compiled vs eager maxdiff {md}"  # bf16 kernel differences over 10 denoise steps x 18 layers
++            print(f"[integ] {k:7s} vs reference maxdiff={md:.3e} ok")
++    print("[integ] ALL OK (compiled=%s)" % (os.environ.get("TORCHDYNAMO_DISABLE", "1") != "1"))
++
++
++if __name__ == "__main__":
++    p = argparse.ArgumentParser()
++    p.add_argument("--ckpt", default=None, help="PyTorch checkpoint dir (contains model.safetensors) for the GPU integration checks")
++    p.add_argument("--skip-integration", action="store_true")
++    p.add_argument("--compiled", action="store_true", help="leave torch.compile on (serving path); pair with --compare")
++    p.add_argument("--dump", default=None, help="save per-spec (loss, actions) to this .pt")
++    p.add_argument("--compare", default=None, help="compare against a dump from the other mode")
++    a = p.parse_args()
++    unit_tests()
++    if not a.skip_integration:
++        assert a.ckpt, "--ckpt <pytorch checkpoint dir> is required unless --skip-integration"
++        integration(a.ckpt, dump=a.dump, compare=a.compare)
