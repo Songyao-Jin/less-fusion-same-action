@@ -48,12 +48,12 @@ keeps half of the attention blocks, and early-half fusion.
 
 ## 🤖 Supported Models
 
-| Policy | Code | Upstream | Benchmarks |
-|---|---|---|---|
-| π0.5 | [`models/openpi/`](models/openpi/) | [robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi) (fork of [Physical-Intelligence/openpi](https://github.com/Physical-Intelligence/openpi)) at [`5a6beda`](https://github.com/robocasa-benchmark/openpi/commit/5a6beda9ff99da30b4e1b59320f6a32971d7c397) | RoboTwin 2.0, LIBERO |
-| InternVLA-A1 | [`models/InternVLA-A1/`](models/InternVLA-A1/) | [Sage-PhysicalAI/InternVLA-A-series](https://github.com/Sage-PhysicalAI/InternVLA-A-series) (formerly InternRobotics/InternVLA-A1) at [`a370759`](https://github.com/Sage-PhysicalAI/InternVLA-A-series/commit/a3707592607575aac35355ecf010264f666a700b) | RoboTwin 2.0, LIBERO |
-| Motus | [`models/Motus/`](models/Motus/) | [thu-ml/Motus](https://github.com/thu-ml/Motus) at [`f771216`](https://github.com/thu-ml/Motus/commit/f771216802b8a1601599422f12088bee3c068c14) | RoboTwin 2.0, LIBERO |
-| LingBot-VA | [`models/lingbot-va/`](models/lingbot-va/) | [Robbyant/lingbot-va](https://github.com/Robbyant/lingbot-va) at [`58c2ae5`](https://github.com/Robbyant/lingbot-va/commit/58c2ae5bac46bd8114065bea9d7d256eb67c16c3) | RoboTwin 2.0, LIBERO |
+| Policy | Code | Upstream | Commit | Benchmarks |
+|---|---|---|---|---|
+| π0.5 | [`models/openpi/`](models/openpi/) | [robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi), a fork of [Physical-Intelligence/openpi](https://github.com/Physical-Intelligence/openpi) | [`5a6beda`](https://github.com/robocasa-benchmark/openpi/commit/5a6beda9ff99da30b4e1b59320f6a32971d7c397) | RoboTwin 2.0, LIBERO |
+| InternVLA-A1 | [`models/InternVLA-A1/`](models/InternVLA-A1/) | [Sage-PhysicalAI/InternVLA-A-series](https://github.com/Sage-PhysicalAI/InternVLA-A-series), formerly InternRobotics/InternVLA-A1 | [`a370759`](https://github.com/Sage-PhysicalAI/InternVLA-A-series/commit/a3707592607575aac35355ecf010264f666a700b) | RoboTwin 2.0, LIBERO |
+| Motus | [`models/Motus/`](models/Motus/) | [thu-ml/Motus](https://github.com/thu-ml/Motus) | [`f771216`](https://github.com/thu-ml/Motus/commit/f771216802b8a1601599422f12088bee3c068c14) | RoboTwin 2.0, LIBERO |
+| LingBot-VA | [`models/lingbot-va/`](models/lingbot-va/) | [Robbyant/lingbot-va](https://github.com/Robbyant/lingbot-va) | [`58c2ae5`](https://github.com/Robbyant/lingbot-va/commit/58c2ae5bac46bd8114065bea9d7d256eb67c16c3) | RoboTwin 2.0, LIBERO |
 
 Each policy directory is a complete copy of its upstream repository at the pinned commit plus the changes made for
 the paper. `models/<policy>/README.md` lists the changes and how to train and evaluate; `patches/<policy>.patch` is
@@ -130,24 +130,33 @@ patch -p1 < ../patches/InternVLA-A1.patch
 
 The paper's three variants are the same three settings in every code base:
 
-| | π0.5 | InternVLA-A1 | Motus | LingBot-VA |
-|---|---|---|---|---|
-| Layers / early-half N | 18 / 9 | 28 / 14 | 30 / 15 | 30 / 15 |
-| Dense | `PI05_FUSION=dense` | `--fusion dense` | `--fusion dense` | `LINGBOT_FUSION=dense` |
-| Early-half fusion | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `--fusion early --fusion_layers 14` | `--fusion early --fusion_layers 15` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` |
-| Random (ρ = 0.5) | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` | `--fusion random --random_seed <seed>` | `--fusion random --random_seed <seed>` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
+| Policy | Layers / early-half N | Dense | Early-half fusion | Random (ρ = 0.5) |
+|---|:-:|---|---|---|
+| π0.5 | 18 / 9 | `PI05_FUSION=dense` | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` |
+| InternVLA-A1 | 28 / 14 | `--fusion dense` | `--fusion early --fusion_layers 14` | `--fusion random --random_seed <seed>` |
+| Motus | 30 / 15 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` |
+| LingBot-VA | 30 / 15 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
-- π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command
-  lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`;
-  a different seed is a different random mask.
-- Training: `models/<policy>/scripts/less_fusion/train_{robotwin,libero}.sh <early|random>` reproduces the paper's
-  sparse arms with the recipe of each policy's README; `dense` is accepted where the paper's dense reference was
-  trained here rather than taken from a released checkpoint.
-- Evaluation: the pools run the benchmarks in parallel over GPUs and resume on restart:
-  `evaluation/RoboTwin/eval_pool.sh` and `evaluation/LIBERO/eval_pool_libero.sh` (InternVLA-A1),
-  `inference/robotwin/Motus/eval_pool_v2.sh` and `inference/libero/eval_pool_libero.sh` (Motus),
-  `scripts/less_fusion/eval_pool_{robotwin,libero}.sh` (LingBot-VA); π0.5 serves `scripts/serve_policy.py` with the
-  fusion variables and runs the upstream RoboTwin / LIBERO clients.
+π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command
+lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`; a different seed is
+a different random mask.
+
+**Training.** Each policy directory has two launchers, `scripts/less_fusion/train_robotwin.sh` and
+`scripts/less_fusion/train_libero.sh`, which take `early | random` and reproduce the paper's sparse arms with the
+recipe of the policy's README (`dense` is accepted where the paper's dense reference was trained here rather than
+taken from a released checkpoint).
+
+**Evaluation.** The pools spread a benchmark over the GPUs of one host and resume on restart; π0.5 is evaluated
+through its policy server. Paths are relative to the policy directory:
+
+- **π0.5**: [`scripts/serve_policy.py`](models/openpi/scripts/serve_policy.py) with the fusion variables, then the
+  RoboTwin adapter [`robotwin/`](models/openpi/robotwin/) and the upstream LIBERO client [`examples/libero/`](models/openpi/examples/libero/)
+- **InternVLA-A1**: [`evaluation/RoboTwin/eval_pool.sh`](models/InternVLA-A1/evaluation/RoboTwin/eval_pool.sh) ·
+  [`evaluation/LIBERO/eval_pool_libero.sh`](models/InternVLA-A1/evaluation/LIBERO/eval_pool_libero.sh)
+- **Motus**: [`inference/robotwin/Motus/eval_pool_v2.sh`](models/Motus/inference/robotwin/Motus/eval_pool_v2.sh) ·
+  [`inference/libero/eval_pool_libero.sh`](models/Motus/inference/libero/eval_pool_libero.sh)
+- **LingBot-VA**: [`scripts/less_fusion/eval_pool_robotwin.sh`](models/lingbot-va/scripts/less_fusion/eval_pool_robotwin.sh) ·
+  [`scripts/less_fusion/eval_pool_libero.sh`](models/lingbot-va/scripts/less_fusion/eval_pool_libero.sh)
 
 <a id="results"></a>
 
