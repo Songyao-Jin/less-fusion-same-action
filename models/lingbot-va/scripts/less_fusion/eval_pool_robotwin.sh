@@ -18,6 +18,9 @@ set -o pipefail
 : "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
 : "${ROBOTWIN_ROOT:?set ROBOTWIN_ROOT=<RoboTwin 2.0 checkout>}"
 export LINGBOT_EVAL_CKPT ROBOTWIN_ROOT
+for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
+    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
+done
 REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
 PY=${PY:-python}
 TEST_NUM=${1:-100}; SEED=${2:-0}; RESUME_DIR=${3:-}
@@ -76,11 +79,11 @@ trap 'echo "interrupted"; stop_servers; exit 130' INT TERM
 # --- 2. wait until every server listens (up to 15 min) ---
 echo "[2] waiting for the servers to load..."
 for t in $(seq 1 180); do
-    READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
+    READY=$(grep -hE "\[server\] listening|server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
     [ "$READY" -ge "$NUM_SERVERS" ] && break
     sleep 5
 done
-READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
+READY=$(grep -hE "\[server\] listening|server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see logs/server_*.log"; stop_servers; exit 1; fi
 echo "    all $NUM_SERVERS servers listening"
 
@@ -116,7 +119,7 @@ launch_on_slot() {
     local slot=$1 task=$2 port=$((START_PORT + slot)) gpu=${GPUS[$slot]}
     [ "${PORT_BUSY[$port]:-0}" = 1 ] && { echo "    port $port is busy, refusing to start $task"; return 1; }
     CUDA_VISIBLE_DEVICES=$gpu PYTHONWARNINGS=ignore::UserWarning XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 \
-        "$PY" -m evaluation.robotwin.eval_polict_client_openpi --config policy/ACT/deploy_policy.yml \
+        timeout -k 60 "${CLIENT_TIMEOUT:-14400}" "$PY" -m evaluation.robotwin.eval_polict_client_openpi --config policy/ACT/deploy_policy.yml \
         --overrides --task_name "$task" --task_config "$TASK_CONFIG" --train_config_name 0 \
         --model_name 0 --ckpt_setting 0 --seed "$SEED" --policy_name ACT --save_root "$SAVE_ROOT" \
         --video_guidance_scale 5 --action_guidance_scale 1 --test_num "$TEST_NUM" --port "$port" \

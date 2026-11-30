@@ -1090,7 +1090,7 @@ _CONFIGS = [
     #
     # RoboTwin 2.0 co-training (Less Fusion, Same Action). Data = LeRobot v2.1 RoboTwin 2.0 set
     # (aloha-agilex, 3 cams 480x640, 14-d state/action, fps 50, task strings as prompts), e.g. the
-    # 27,500-episode release used by the InternVLA-A1 / LingBot papers (HF: yuanty/robotwin2.0-fastwam)
+    # 27,500-episode LeRobot v2.1 conversion on Hugging Face (yuanty/robotwin2.0-fastwam) used in the paper,
     # or a 2,500-clean-demo subset for the RoboTwin leaderboard "cotrain" protocol. Mirrors the official
     # RoboTwin policy/pi05 `pi05_aloha_full_base` (full finetune from pi05_base, adapt_to_pi=False,
     # prompt_from_task=True, batch 64); steps are set per protocol on the command line.

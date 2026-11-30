@@ -23,7 +23,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torch.utils.tensorboard import SummaryWriter
 import wandb
 from accelerate import Accelerator
-from accelerate.utils import DeepSpeedPlugin, ProjectConfiguration
+from accelerate.utils import DeepSpeedPlugin, DistributedType, GradientAccumulationPlugin, ProjectConfiguration
 import yaml
 from omegaconf import OmegaConf
 from datetime import datetime
@@ -276,9 +276,9 @@ class UniDiffuserTrainer:
             for non-DeepSpeed; DeepSpeed engine handles its own scaling internally)
           - optimizer.step() / scheduler.step() / zero_grad() effectively run only on
             sync boundaries. We additionally hand-gate `scheduler.step()` because our
-            custom LambdaLinearScheduler is NOT passed through accelerator.prepare(),
-            so Accelerate's auto-skip-on-non-sync does not apply to it.
-          - clip_grad_norm_ uses accelerator helper (handles DeepSpeed-ZeRO sharded grads).
+            custom LambdaLinearScheduler is not a torch LRScheduler: accelerator.prepare()
+            returns it unwrapped, so Accelerate's auto-skip on non-sync micro-batches does not apply to it.
+          - gradient clipping only without DeepSpeed (see below).
         """
         self.model.train()
 
@@ -317,14 +317,17 @@ class UniDiffuserTrainer:
             did_update = self.accelerator.sync_gradients
 
             if did_update:
-                # Use raw torch clip: under DeepSpeed, accelerator.clip_grad_norm_ is a
-                # no-op (it just returns DeepSpeed engine's global_grad_norm; actual
-                # clipping requires `gradient_clipping` in the DS config, which we don't
-                # set). ZeRO-1 keeps the full grad on each rank (only optimizer state is
-                # sharded), so torch.nn.utils.clip_grad_norm_ on model.parameters() sees
-                # the correct cross-rank-reduced grad and yields the right global norm.
-                grad_clip_norm = self.config.training.grad_clip_norm if hasattr(self.config.training, 'grad_clip_norm') else 1.0
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=grad_clip_norm)
+                # Gradient clipping is applied only without DeepSpeed: under the DeepSpeed launcher
+                # accelerator.backward() has already run engine.step() (optimizer step + zero_grad) at this
+                # point and DeepSpeed's own clipping is not configured (configs/zero1.json), so the paper's
+                # runs used no gradient clipping.
+                grad_clip_norm = self.config.training.get('grad_clip_norm', None)
+                if grad_clip_norm and self.accelerator.distributed_type != DistributedType.DEEPSPEED:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=grad_clip_norm)
+                elif grad_clip_norm and not getattr(self, '_warned_grad_clip', False):
+                    self._warned_grad_clip = True
+                    if self.rank == 0:
+                        logger.info(f"grad_clip_norm={grad_clip_norm} is not applied under DeepSpeed (no clipping, as in the paper's runs)")
 
             # Safe to always call under DeepSpeed — engine no-ops on non-sync boundary.
             self.optimizer.step()
@@ -396,7 +399,7 @@ class UniDiffuserTrainer:
 
             # Diagnostic: confirm accumulate contract on first 20 micro-batches.
             if micro_batch_count <= 20 and self.rank == 0:
-                logger.info(
+                logger.debug(
                     f"[ga-debug] micro_batch={micro_batch_count} "
                     f"ga={self.accelerator.gradient_accumulation_steps} "
                     f"did_update={did_update} global_step={self.global_step}"
@@ -469,7 +472,7 @@ class UniDiffuserTrainer:
         # 96GB write of the same step that the % save_interval == 0 branch just saved).
         # NOT gated on rank == 0 — save_checkpoint -> accelerator.save_state is a NCCL
         # collective; gating it on rank 0 deadlocks the other ranks at the 30-min
-        # ALLREDUCE watchdog and SIGABRTs (observed 2026-05-23 on prune Run A step 50000).
+        # ALLREDUCE watchdog and SIGABRTs (observed in practice).
         # Loop exit is no longer guaranteed at sync boundary; ranks may desync by a
         # few micro-batches → wait_for_everyone() before the collective save.
         if self.global_step % self.save_interval != 0:
@@ -650,7 +653,10 @@ def main():
         deepspeed_plugin=DeepSpeedPlugin(
             hf_ds_config=args.deepspeed
         ) if args.deepspeed is not None else None,
-        gradient_accumulation_steps=config.training.get('gradient_accumulation_steps', 1),
+        # sync_with_dataloader=False: Accelerate must not reset its micro-step counter at the end of a dataloader pass,
+        # otherwise its sync boundary drifts from DeepSpeed's own accumulation counter and global_step is miscounted.
+        gradient_accumulation_plugin=GradientAccumulationPlugin(
+            num_steps=config.training.get('gradient_accumulation_steps', 1), sync_with_dataloader=False),
         mixed_precision="bf16",
         log_with=config.logging.get('report_to', 'tensorboard'),
         project_dir=config.system.checkpoint_dir,

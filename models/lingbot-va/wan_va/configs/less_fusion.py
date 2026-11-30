@@ -34,21 +34,26 @@ from .va_robotwin_train_cfg import va_robotwin_train_cfg
 FUSION_MODES = ("dense", "early", "random")
 
 
+def _env_int(name, default):
+    value = os.environ.get(name)
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except ValueError as e:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from e
+
+
 def fusion_fields():
     """layer_cutoff / pruning_mode / random_seed (the model's config keys) for the pattern named by the environment."""
     mode = os.environ.get("LINGBOT_FUSION", "dense").strip().lower()
     if mode not in FUSION_MODES:
         raise ValueError(f"LINGBOT_FUSION must be one of {FUSION_MODES}, got {mode!r}")
     return dict(
-        layer_cutoff=int(os.environ.get("LINGBOT_FUSION_LAYERS", "15")) if mode == "early" else None,
+        layer_cutoff=_env_int("LINGBOT_FUSION_LAYERS", 15) if mode == "early" else None,
         pruning_mode="random" if mode == "random" else "none",
-        random_seed=int(os.environ.get("LINGBOT_RANDOM_SEED", "42")),
+        random_seed=_env_int("LINGBOT_RANDOM_SEED", 42),
     )
-
-
-def _env_int(name, default):
-    value = os.environ.get(name)
-    return default if value in (None, "") else int(value)
 
 
 def _train_cfg(base, name, grad_accum, num_steps, save_interval):

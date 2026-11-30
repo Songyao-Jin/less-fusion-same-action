@@ -456,17 +456,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 14:57:41
-@@ -1,153 +1,108 @@
++++ b/README.md	2026-11-30 15:42:16
+@@ -1,153 +1,122 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
 -# InternVLA-A1: Unifying Understanding, Generation, and Action for Robotic Manipulation​
 +This directory holds the InternVLA-A1 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
 +Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series)
-+at commit `a370759` plus the changes listed below; everything else is upstream code, kept with its documentation
-+(`README_upstream.md`, `tutorials/`, `evaluation/RoboTwin/README.md`). The exact delta against upstream is
-+`../../patches/InternVLA-A1.patch`.
++at commit `a370759` (on that repository's `InternVLA-A1` branch; `master` is InternVLA-A1.5) plus the changes listed
++below; everything else is upstream code, kept with its documentation (`README_upstream.md`, `tutorials/`,
++`evaluation/RoboTwin/README.md`). The exact delta against upstream is `../../patches/InternVLA-A1.patch`.
  
 -</div>
 +**License.** Upstream InternVLA-A1 is released under CC BY-NC-SA 4.0 (`LICENSE`; non-commercial, share-alike). The
@@ -485,8 +485,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| `src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py` | The sparsification mask: `FusionSpec`, the per-layer block masks of the early-layer and random patterns, an eager attention kernel that applies them (pre-softmax in training, post-softmax in evaluation), and the install functions used by the trainer and the evaluation harnesses |
 +| `src/lerobot/scripts/lerobot_train_with_fusion_mask.py` | `lerobot_train.py` with `--fusion / --fusion_layers / --random_seed` and the mask installed on the policy before DDP wrapping |
 +| `src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py` | `sample_actions` derives the Gen tokens' position ids from the pad masks like training's `forward` does; with a masked camera slot (the synthesized third camera of two-camera data such as LIBERO) the old `arange` shifted the Act expert's RoPE positions at inference |
-+| `evaluation/RoboTwin/inference_full_eval.py`, `eval_pool.sh`, `aggregate_eval_results.py` | RoboTwin 2.0 evaluation: one policy load per worker, 50 tasks × clean / randomized, resumable pool |
-+| `evaluation/LIBERO/inference_libero_eval.py`, `eval_pool_libero.sh`, `README.md` | LIBERO evaluation (A1.5 protocol) for the two-camera LIBERO data |
++| `evaluation/RoboTwin/inference_full_eval.py`, `evaluation/RoboTwin/eval_pool.sh`, `evaluation/RoboTwin/aggregate_eval_results.py` | RoboTwin 2.0 evaluation: one policy load per worker, 50 tasks × clean / randomized, resumable pool |
++| `evaluation/LIBERO/inference_libero_eval.py`, `evaluation/LIBERO/eval_pool_libero.sh`, `evaluation/LIBERO/README.md` | LIBERO evaluation (InternVLA-A1.5 protocol) for the two-camera LIBERO data |
 +| `evaluation/common/a1_eval_utils.py` | Policy loading and transforms shared by the two harnesses |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
 +| `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
@@ -509,7 +509,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Dense | `--fusion dense` (default) | none |
 +| Early-half fusion (N = 14) | `--fusion early --fusion_layers 14` | Act→Und, Act→Gen and Gen→Und of layers 14–27 (42 blocks) |
 +| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the same blocks of layers N–27 |
-+| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` (default 42) | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
++| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
  
 ->  **InternVLA-A1** delivers superior performance across both real-world deployments and simulation benchmarks.
 -- **Real-World:** Robust execution across 12 diverse tasks, including dynamic scenarios such as conveyor belt sorting.
@@ -518,8 +518,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +checkpoint under the pattern it was trained with. Training masks the removed key blocks before the softmax of the
 +joint attention; evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and
 +renormalises. The two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log
-+`[fusion] ...` with the removed block counts, and the harnesses write them to `run_meta.json`. A different seed is a
-+different random mask.
++`[fusion] ...` with the removed block counts, and the pools record the pattern in `run_meta.json`. A different seed
++is a different random mask.
  
 -<table width="100%">
 -  <tr>
@@ -549,52 +549,58 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 -- **Simulation:** State-of-the-art results on RoboTwin 2.0 Benchmark (averaged over 50 tasks)
 +Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
-+`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`.
++`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
++8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
++over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
  
 -| Metric | $\pi_0$ | $\pi_{0.5}$ | **InternVLA-A1-3B** |
 -|--------|---------|-------------|---------------------|
 -| Avg. Success (Easy) | 79.98% | 86.76% | **89.40%**   |
 -| Avg. Success (Hard) | 79.50% | 86.96% | **89.64%**   |
-+**RoboTwin 2.0** (paper Table 2). Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated
-+as is. The sparse arms start from its weights and run 200k optimizer steps under their mask: 8 GPUs × batch 16 = 128,
-+lr 5e-5 → 5e-6 (cosine over the 200k steps, 2k warm-up), seed 42, delta actions normalised with the external
-+`aloha/delta` stats. Data: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated stats, prepared as in
-+`tutorials/finetune_internvla_a1_with_robotwin.md`.
++**Data.** RoboTwin 2.0: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
++`tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
++launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
++LIBERO: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own statistics, see
++`evaluation/LIBERO/README.md`):
++```bash
++hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
++```
  
 -## 📢 News
-+```bash
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
-+```
++**RoboTwin 2.0** (paper Table 2). Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated
++as is. The sparse arms start from its weights and run 200k optimizer steps under their mask with delta actions
++normalised by the external `aloha/delta` statistics:
  
 -- **[2026/02/27]** Support weighting different datasets during training. 
 -- **[2026/01/23]** InternVLA-A1-3B achieves State-of-The-Art result on RoboTwin 2.0 benchmark! We have released the finetuned model **InternVLA-A1-3B-RoboTwin** on 🤗 [HuggingFace](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin).
 -- **[2026/01/14]** We release the Pre-training code and guidelines of InternVLA-A1-3B.
 -- **[2026/01/07]** We released our [paper](https://arxiv.org/pdf/2601.02456) on arXiv.
 -- **[2026/01/05]** We release the InternVLA-A1 codebase (for LeRobot V3.0 ecosystem).
-+**LIBERO** (paper Table 3). Data: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own
-+stats, see `evaluation/LIBERO/README.md`). The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`
-+with the same optimizer settings; the paper's Dense is its 40k checkpoint. The sparse arms start from that 40k
-+checkpoint's weights with a fresh 100k schedule and were stopped after 60k steps; the paper evaluates their 50k
-+checkpoint.
- 
 +```bash
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
-+HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model \
-+    bash scripts/less_fusion/train_libero.sh early
-+HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model \
-+    bash scripts/less_fusion/train_libero.sh random
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
 +```
+ 
++**LIBERO** (paper Table 3). The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's
++Dense is its 40k checkpoint. The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the
++paper evaluates their 50k checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same
++schedule and stops there).
  
 -## 📅 TODO List
 -- [x] Release InternVLA-A1-3B
 -- [x] Release fine-tuning code on downstream tasks
 -- [x] Release pretraining code on large-scale dataset
 -- [ ] Release InternVLA-A1-2B
++```bash
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
++HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
++    bash scripts/less_fusion/train_libero.sh early
++HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
++    bash scripts/less_fusion/train_libero.sh random
++```
+ 
 +Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
 +`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
- 
-+## Evaluation
  
 -## 📑 Table of Contents
 -- [Installation](#section-Installation)
@@ -604,16 +610,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  - [Finetuning on LeRobot V2.1 dataset](#subsection-Finetuning-on-LeRobotV21-dataset) 
 -  - [Finetuning on RoboTwin 2.0](#subsection-Finetuning-on-RoboTwin2_0) 
 -- [Evaluation & Inference](#section-Evaluation)
-+**RoboTwin 2.0.** Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
-+`evaluation/RoboTwin/README.md`. The pool runs one resident policy per worker and refills GPU
-+slots as tasks finish; the paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and `demo_randomized`:
++## Evaluation
  
 ----
 -<span id="section-Installation"></span>
 -## 🛠️ Installation
--
++Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
++holds `run_meta.json` (the pool's settings, including the fusion pattern), `run/results.jsonl` (one line per task),
++`run/errors.jsonl` (crashed tasks, retried by `resume <run dir>`), `run/summary.json` (per-setting and overall means)
++and the rollout videos under `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`.
+ 
 -This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
--
++**RoboTwin 2.0.** Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
++`evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
++`demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
+ 
 -Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
 -
 ----
@@ -627,6 +638,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
  ```bash
 -bash launch/internvla_a1_3b_finetune.sh lerobot/pusht abs false
++# the released Dense checkpoint
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
++# a fine-tuned sparse arm, evaluated under its training pattern
 +GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
 +    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
 +    --test-num 100 --tag early14 --yes
@@ -635,7 +650,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -Here, **`abs`** indicates using **absolute actions**, and **`false`** means that the training
 -script will use the **statistics file (`stats.json`) provided by `lerobot/pusht` itself**.
 +**LIBERO.** Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50
-+episodes with the A1.5 protocol (`evaluation/LIBERO/README.md`):
++episodes with the InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
  
 ----
 -<span id="section-Pretraining"></span>
@@ -678,12 +693,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 -## Contact
 -If you have any questions, feel free to submit GitHub issues or email jiazeng.ai@gmail.com.
-+Both pools write `run/results.jsonl` (one line per task, resumable with `resume <run dir>`) and `run/summary.json`
-+(per-setting and overall means).
- 
--## Acknowledgments
 +## Tests
  
+-## Acknowledgments
+-
 -- [Lerobot](https://github.com/huggingface/lerobot)
 -- [openpi](https://github.com/Physical-Intelligence/openpi)
 -- [InternVL](https://github.com/OpenGVLab/InternVL)
@@ -691,7 +704,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [COSMOS](https://github.com/nvidia-cosmos)
 -
 +```bash
-+python tests/test_fusion_mask.py   # CPU: block masks of both patterns, the seed-42 arrays, training == evaluation masking, the patched kernel
++python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
 +```
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
@@ -852,8 +865,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/REA
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/README.md b/evaluation/LIBERO/README.md
 --- a/evaluation/LIBERO/README.md	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/README.md	2026-11-30 02:39:00
-@@ -0,0 +1,55 @@
++++ b/evaluation/LIBERO/README.md	2026-11-30 15:42:16
+@@ -0,0 +1,58 @@
 +# LIBERO evaluation for InternVLA-A1
 +
 +In-process port of the InternVLA-A1.5 LIBERO protocol, wired to this fork's policy loading and to the forward-time
@@ -885,6 +898,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/README
 +| history | each camera slot = `[frame 15 env steps ago, current]` (clamped at episode start) |
 +| gripper | sign-binarized (`gripper_rule=auto` reads the stats; A1.5's `<0.5` rule is for {0,1} datasets and would invert it here) |
 +| action_dim | from `stats.json["panda"]` (7), NOT `config.output_features` (32 = padded) |
++| actions | clipped to the dataset's min / max (`clip_to_stats=True`) |
 +
 +## Running
 +
@@ -904,11 +918,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/README
 +```
 +
 +`--args.fusion` / `--fusion` must be the pattern the checkpoint was trained with: the mask lives in the forward pass,
-+not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks and, after the first forward, the
-+sequence layout the mask used; `run_meta.json` records both.
++not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks at start-up and, after the first
++forward, the sequence layout the mask used; the pool's `run_meta.json` records the pattern. The pool needs bash ≥ 5.1.
 +
-+Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run/{results.jsonl, errors.jsonl, summary.json, run_meta.json}`
-+and `<suite>/NN_<task>/{success,failure}_<k>.mp4`. `summary.json` has the per-suite means and the overall mean.
++Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run_meta.json` (the pool's settings) and, under `run/`,
++`results.jsonl` (one line per task), `errors.jsonl` (crashed tasks, retried on `resume`), `summary.json` (per-suite
++means and the overall mean), one `run_meta_resume_<ts>.json` per worker and the videos
++`<suite>/NN_<task>/{success,failure}_<k>.mp4`.
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/eval_pool_libero.sh b/evaluation/LIBERO/eval_pool_libero.sh
 --- a/evaluation/LIBERO/eval_pool_libero.sh	1969-12-31 16:00:00
 +++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-11-30 02:39:00
@@ -1385,13 +1401,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/eval_p
 +fi
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/inference_libero_eval.py b/evaluation/LIBERO/inference_libero_eval.py
 --- a/evaluation/LIBERO/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 02:41:34
-@@ -0,0 +1,675 @@
++++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 15:36:14
+@@ -0,0 +1,674 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
 +In-process port of the InternVLA-A1.5 LIBERO protocol (evaluation/LIBERO of
-+InternRobotics/InternVLA-A-series), driven the same way as
++Sage-PhysicalAI/InternVLA-A-series), driven the same way as
 +evaluation/RoboTwin/inference_full_eval.py:
 +
 +  * loads the policy ONCE, iterates over (suite, task_idx) pairs,
@@ -1473,7 +1489,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/infere
 +
 +# LIBERO / MuJoCo (headless GL backends; can be overridden before launching).
 +# Imported lazily (see _libero()) so the input-construction helpers above can be
-+# reused by evaluation/LIBERO/openloop_probe.py on a box without LIBERO.
 +os.environ.setdefault("MUJOCO_GL", "egl")
 +os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 +
@@ -2064,8 +2079,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/infere
 +    tyro.cli(main)
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggregate_eval_results.py b/evaluation/RoboTwin/aggregate_eval_results.py
 --- a/evaluation/RoboTwin/aggregate_eval_results.py	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/aggregate_eval_results.py	2026-11-30 02:31:27
-@@ -0,0 +1,97 @@
++++ b/evaluation/RoboTwin/aggregate_eval_results.py	2026-11-30 15:36:14
+@@ -0,0 +1,103 @@
 +#!/usr/bin/env python
 +"""Aggregate a results.jsonl produced by inference_full_eval.py into a summary.
 +
@@ -2091,6 +2106,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggr
 +            if not line:
 +                continue
 +            entries.append(json.loads(line))
++    # Entries without rollouts (crashed pairs written by older versions) must not enter the averages.
++    skipped = [e for e in entries if e.get("error") or int(e.get("test_num", 0)) <= 0]
++    if skipped:
++        print(f"WARNING: {len(skipped)} entries without rollouts excluded from the averages", file=sys.stderr)
++        entries = [e for e in entries if not (e.get("error") or int(e.get("test_num", 0)) <= 0)]
 +
 +    # Group by task_config
 +    per_config: dict[str, list[dict]] = {}
@@ -2118,6 +2138,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggr
 +
 +    return {
 +        "num_entries": len(entries),
++        "num_skipped": len(skipped),
 +        "config_means": config_means,
 +        "overall_mean": overall_mean,
 +        "per_config": per_config_task_lists,
@@ -2165,8 +2186,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggr
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/eval_pool.sh b/evaluation/RoboTwin/eval_pool.sh
 --- a/evaluation/RoboTwin/eval_pool.sh	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 02:39:00
-@@ -0,0 +1,431 @@
++++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 15:36:14
+@@ -0,0 +1,436 @@
 +#!/usr/bin/env bash
 +###############################################################################
 +# eval_pool.sh -- per-task pool scheduler for the RoboTwin 2.0 evaluation of InternVLA-A1.
@@ -2416,6 +2437,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/eval
 +        d = json.loads(ln)
 +    except Exception:
 +        continue
++    if d.get("error") or int(d.get("test_num", 0)) <= 0:
++        continue   # crashed pairs are retried
 +    if "task_config" in d and "task_idx" in d:
 +        print(f"{d['task_config']}:{d['task_idx']}")
 +PY
@@ -2598,18 +2621,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/eval
 +"${PY}" "${PROJ_ROOT}/evaluation/RoboTwin/aggregate_eval_results.py" "${PARENT}/run/results.jsonl" "${PARENT}/run/summary.json" || true
 +echo "PARENT=${PARENT}"
 +echo "Results: ${PARENT}/run/results.jsonl   Summary: ${PARENT}/run/summary.json"
++if [[ -s "${PARENT}/run/errors.jsonl" ]]; then
++    echo "WARNING: crashed pairs recorded in ${PARENT}/run/errors.jsonl (run 'resume' to retry)"
++fi
 diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/inference_full_eval.py b/evaluation/RoboTwin/inference_full_eval.py
 --- a/evaluation/RoboTwin/inference_full_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 02:39:00
-@@ -0,0 +1,474 @@
++++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 15:36:14
+@@ -0,0 +1,477 @@
 +#!/usr/bin/env python
 +"""RoboTwin 2.0 evaluation of InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
 +Loads the policy once, re-applies the fusion mask the checkpoint was trained with (--args.fusion dense | early |
 +random, see lerobot.policies.InternVLA_A1_3B.fusion_mask) and iterates over (task_config, task_idx) pairs with the
 +rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
-+30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable) and
-+summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
++30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
++crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
 +"""
 +import json
 +import sys
@@ -2629,7 +2655,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +# Reuse from the standard inference script (it imports the RoboTwin world: run inside third_party/RoboTwin)
 +# ---------------------------------------------------------------------------
 +from inference import (
-+    ROOT_PATH,
 +    TASK_NAMES,
 +    build_task_args,
 +    class_decorator,
@@ -2966,6 +2991,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +                    except json.JSONDecodeError as e:
 +                        print(f"WARN: skipping corrupt line {ln_no} in {results_path}: {e}")
 +                        continue
++                    if entry.get("error") or int(entry.get("test_num", 0)) <= 0:
++                        continue   # a crashed pair recorded by an older version: retry it
 +                    done_keys.add((entry["task_config"], int(entry["task_idx"])))
 +        print(f"RESUME: reusing {run_dir} ({len(done_keys)} entries already done)")
 +    else:
@@ -3015,7 +3042,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +        iter_pairs = [(c, i) for c in args.task_configs for i in args.task_indices]
 +    total_jobs = len(iter_pairs)
 +    job_i = 0
-+    with open(results_path, "a", buffering=1) as results_f:
++    errors_path = run_dir / "errors.jsonl"
++    with open(results_path, "a", buffering=1) as results_f, open(errors_path, "a", buffering=1) as errors_f:
 +        for task_config, task_idx in iter_pairs:
 +            job_i += 1
 +            task_name = TASK_NAMES[task_idx]
@@ -3049,16 +3077,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +                    "success_rate": (suc / n) if n > 0 else 0.0,
 +                }
 +            except Exception as e:
++                # A crashed pair goes to errors.jsonl, not results.jsonl: it must not count as done (resume retries it)
++                # and must not enter the averages.
 +                logging.exception(f"Rollout crashed for {task_config}/{task_name}: {e}")
-+                entry = {
++                errors_f.write(json.dumps({
 +                    "task_config": task_config,
 +                    "task_idx": task_idx,
 +                    "task_name": task_name,
-+                    "suc": 0,
-+                    "test_num": 0,
-+                    "success_rate": 0.0,
 +                    "error": str(e),
-+                }
++                    "timestamp": timestamp,
++                }) + "\n")
++                continue
 +
 +            results_f.write(json.dumps(entry) + "\n")
 +            results_f.flush()
@@ -3190,7 +3219,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/common/a1_eva
 +    return out
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_libero.sh	2026-11-30 02:39:00
++++ b/scripts/less_fusion/train_libero.sh	2026-11-30 15:36:14
 @@ -0,0 +1,50 @@
 +#!/bin/bash
 +# InternVLA-A1 x LIBERO (paper Table 3): train one arm of the paper on lerobot/libero (LeRobot v3.0, the four LIBERO
@@ -3230,7 +3259,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +JOB_NAME="$(date +'%Y_%m_%d_%H_%M_%S')-qwena1-libero-abs-${TAG}-finetune"
 +OUTPUT_DIR=${OUTPUT_ROOT:-outputs}/qwena1/${JOB_NAME}
 +echo "[$(date -u)] fusion=$FUSION flags=${FLAGS[*]:-none} gpus=$GPUS (x$BATCH_SIZE = $((NGPU * BATCH_SIZE))) steps=$STEPS init=$PRETRAINED_PATH data=$DATASET_REPO_ID out=$OUTPUT_DIR"
-+exec accelerate launch --multi_gpu --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
++exec accelerate launch $( [ "$NGPU" -gt 1 ] && echo --multi_gpu ) --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
 +    --main_process_ip=127.0.0.1 --main_process_port="${MASTER_PORT:-6379}" \
 +    "$SCRIPT" "${FLAGS[@]}" \
 +    --output_dir="$OUTPUT_DIR" --job_name="$JOB_NAME" --num_workers=12 \
@@ -3244,7 +3273,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +    --wandb.enable="${WANDB_ENABLE:-false}" --wandb.project=lerobot_lab_qwena1_libero --wandb.disable_artifact=true
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 02:39:00
++++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 15:36:14
 @@ -0,0 +1,52 @@
 +#!/bin/bash
 +# InternVLA-A1 x RoboTwin 2.0 (paper Table 2): train one arm of the paper.
@@ -3285,7 +3314,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +JOB_NAME="$(date +'%Y_%m_%d_%H_%M_%S')-qwena1-robotwin-delta-${TAG}-finetune"
 +OUTPUT_DIR=${OUTPUT_ROOT:-outputs}/qwena1/${JOB_NAME}
 +echo "[$(date -u)] fusion=$FUSION flags=${FLAGS[*]:-none} gpus=$GPUS (x$BATCH_SIZE = $((NGPU * BATCH_SIZE))) steps=$STEPS init=$PRETRAINED_PATH repos=$(echo $DATASET_REPO_ID | wc -w | tr -d ' ') out=$OUTPUT_DIR"
-+exec accelerate launch --multi_gpu --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
++exec accelerate launch $( [ "$NGPU" -gt 1 ] && echo --multi_gpu ) --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
 +    --main_process_ip=127.0.0.1 --main_process_port="${MASTER_PORT:-6379}" \
 +    "$SCRIPT" "${FLAGS[@]}" \
 +    --output_dir="$OUTPUT_DIR" --job_name="$JOB_NAME" --num_workers=12 \
@@ -3300,8 +3329,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +    --wandb.enable="${WANDB_ENABLE:-false}" --wandb.project=lerobot_lab_qwena1 --wandb.disable_artifact=true
 diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 02:31:26
-@@ -0,0 +1,413 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 15:36:14
+@@ -0,0 +1,418 @@
 +"""Sparsified expert connectivity for InternVLA-A1 ("Less Fusion, Same Action").
 +
 +InternVLA-A1 fuses three experts with one layer-aligned joint attention: at layer L the Act expert's queries read the
@@ -3557,8 +3586,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +
 +    def modifier(scores: torch.Tensor, module) -> torch.Tensor:
 +        layer_idx = module._layer_idx
-+        if not (has_act[layer_idx] or has_gen[layer_idx]) or not lengths.ready():
++        if not (has_act[layer_idx] or has_gen[layer_idx]):
 +            return scores
++        if not lengths.ready():
++            raise RuntimeError(
++                "[fusion] the training mask is installed but the sequence lengths were not captured: "
++                "embed_prefix / embed_middle / embed_suffix did not run before this attention call"
++            )
 +        L_total = scores.shape[-1]
 +        if cache["key"] != (lengths.L_und, lengths.L_gen, L_total, scores.device):
 +            build(lengths.L_und, lengths.L_gen, L_total, scores.device)
@@ -3742,7 +3776,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
          self.qwen3_vl_with_expert.gen_expert.config._attn_implementation = "eager"  # noqa: SLF001
 diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py
 --- a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	2026-11-30 02:31:27
++++ b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,445 @@
 +#!/usr/bin/env python
 +
@@ -3765,7 +3799,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/scripts/lero
 +    --fusion {dense,early,random} [--fusion_layers N] [--random_seed S]
 +which are consumed here before draccus parses the rest. The mask is installed on the policy right after it is
 +created and before DDP wrapping (lerobot.policies.InternVLA_A1_3B.fusion_mask.install_training_mask); everything
-+else is lerobot_train.py. --fusion dense trains exactly like lerobot_train.py.
++else is lerobot_train.py. --fusion dense trains like lerobot_train.py (the only other difference is the PYTORCH_CUDA_ALLOC_CONF default set below).
 +"""
 +import argparse
 +import logging
@@ -4191,15 +4225,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/scripts/lero
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.py b/tests/test_fusion_mask.py
 --- a/tests/test_fusion_mask.py	1969-12-31 16:00:00
-+++ b/tests/test_fusion_mask.py	2026-11-30 02:39:00
++++ b/tests/test_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,153 @@
-+"""Checks for lerobot.policies.InternVLA_A1_3B.fusion_mask (CPU; needs torch and transformers, no checkpoint).
++"""Checks for lerobot.policies.InternVLA_A1_3B.fusion_mask (CPU, run inside the training environment; no checkpoint needed).
 +
 +    python tests/test_fusion_mask.py
 +
 +  1. early: layers >= N remove Act->Und, Act->Gen and Gen->Und and nothing else; N = 14 removes 42 of 140 blocks.
 +  2. random: 42 of the 84 Act blocks (at most two per layer) and one Gen block per layer, deterministic, seed-dependent;
-+     the seed-42 arrays are the mask of the paper's random arms (pinned); seed 7 is a second pinned reference.
++     two pinned reference arrays (seeds 42 and 7) guard the generator.
 +  3. The pre-softmax training modifier and the post-softmax evaluation modifiers give the same attention probabilities
 +     on the Act and Gen query rows (one joint matrix vs one forward per expert).
 +  4. The patched eager attention kernel applies a weight modifier (masked columns get probability 0, rows sum to 1) and
@@ -4222,7 +4256,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.p
 +)
 +
 +NL = 28
-+# The arrays of the paper's random arms (seed 42) and a second reference (seed 7): 1 = block removed in that layer.
++# Two pinned reference arrays: 1 = block removed in that layer.
 +PINNED = {
 +    42: dict(skip_und="0000110010111111000100101000", skip_gen="1010011100010110110010111011",
 +             skip_act="1110001110101001101011000010", skip_und_for_gen="0001111100101011101001100111",
@@ -4270,7 +4304,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.p
 +    ok &= check("random ignores fusion_layers", build_skip_arrays(FusionSpec("random", 3, 42), NL) == r42)
 +    for seed, want in PINNED.items():
 +        got = {k: bits(v) for k, v in build_skip_arrays(FusionSpec("random", seed=seed), NL).items()}
-+        what = "the paper's arrays" if seed == 42 else "the reference arrays"
++        what = "the pinned reference arrays"
 +        ok &= check(f"seed {seed} reproduces {what}", got == want)
 +        if got != want:
 +            for k in want:

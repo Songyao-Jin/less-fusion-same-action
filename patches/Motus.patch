@@ -19,8 +19,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-11-30 14:57:41
-@@ -1,201 +1,83 @@
++++ b/README.md	2026-11-30 15:42:16
+@@ -1,201 +1,99 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
@@ -31,7 +31,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +commit `f771216` plus the changes listed below; everything else is upstream code. Installation, the pretrained
 +checkpoints (`Motus`, `Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline
 +follow the upstream documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as
-+`README_upstream.md`). The exact delta against upstream is `../../patches/Motus.patch`.
++`README_upstream.md`). The exact delta against upstream is `../../patches/Motus.patch`. License: Apache 2.0 (upstream
++`LICENSE`, unchanged; our changes are released under the same license).
  
 -<div align="center">
 -  <h1>Motus: A Unified Latent Action World Model</h1>
@@ -55,16 +56,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -</div>
 +| Where | What |
 +|---|---|
-+| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
++| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
 +| `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
-+| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`), so `max_steps` and the intervals are optimizer updates; a collective final save; `finetune.filter_action_io` |
++| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
 +| `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
 +| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random}.yaml` | The paper's arms |
-+| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter |
-+| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on CPU |
++| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
++| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
 +| `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
-+| `train/test_fusion_mask.py` | Mask unit tests, including the masks the paper's random arms used |
++| `train/test_fusion_mask.py` | Mask unit tests (two pinned reference masks) |
  
 -## Table of Contents
 -- [Table of Contents](#table-of-contents)
@@ -91,7 +92,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Dense | `--fusion dense` (default) | none |
 +| Early-half fusion (N = 15) | `--fusion early --fusion_layers 15` | the 6 cross-expert blocks of layers 15–29 (90 blocks) |
 +| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the cross-expert blocks of layers N–29 |
-+| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` (default 42) | 45 of each query expert's 90 blocks, at most 2 per layer (135 blocks) |
++| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
  
 -| Component | Base Model | Parameters |
 -|-----------|------------|------------|
@@ -100,19 +101,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -| **Action Expert** | - | ~641.5M |
 -| **Understanding Expert** | - | ~253.5M |
 -| **Total** | - | **~8B** |
-+The same flags go to training (`train/train.py`) and to evaluation (`inference_runner.py` through
-+`paths_config.yml`, `inference_libero_eval.py` through `--args.fusion ...`). The mask lives in the forward
-+pass, not in the checkpoint: evaluate a checkpoint with the settings it was trained with. A different seed
-+is a different random mask.
++The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
++through `paths_config.yml`, `inference/libero/inference_libero_eval.py` through `--args.fusion ...`). The mask lives
++in the forward pass, not in the checkpoint: evaluate a checkpoint with the settings it was trained with. A different
++seed is a different random mask.
  
 -**Key Results (RoboTwin 2.0 Simulation.** With 50 clean and 500 randomized data entries per task, we merge the data from all 50 tasks for multi-task training.):
 -- **87.02%** average success rate (+15% over X-VLA, +45% over π₀.₅)
 +## Training
  
 -## Updates
-+**RoboTwin 2.0.** Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms start
-+from its weights and run 40k optimizer updates under their mask (effective batch 256, lr 5e-5 near-constant,
-+warm-up 200). Set `dataset_dir` and the model paths in the config, then:
++**Data.** RoboTwin 2.0: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
++`data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written. LIBERO:
++`python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts HF
++`lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
++environment).
  
 -- [2025-12-16] **Initial release of Motus with pretrained checkpoints and training code.**
 -- [2025-12-20] **Simple RoboTwin inference**
@@ -121,9 +124,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [2025-12-26] **MultiLeRobotDataset format support**
 -- [2025-12-27] **RoboTwin raw dataset conversion**
 -- [2025-12-27] **Three-view image concatenation scripts**
--
++**Recipe.** Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01,
++lr 5e-5 with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
++`configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
++optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
++which is the directory the evaluators and `finetune.checkpoint_path` take.
+ 
 -We welcome community members to help maintain and extend Motus. Welcome to join the Motus community and contribute together!
--
++**RoboTwin 2.0** (paper Table 2). Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms
++start from its weights and run 40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the
++config, then:
+ 
 -## Requirements
 -
 -| Mode | VRAM | Recommended GPU |
@@ -160,10 +171,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  ```
  
 -## Model Checkpoints
-+**LIBERO.** Convert the data with `python data/libero/libero_converter.py --dataset-root ... --output-root ...
-+--wan-path ...`, train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse
-+arms from its 15k checkpoint (15k updates; `finetune.checkpoint_path` in `configs/libero_early.yaml` /
-+`configs/libero_random.yaml`):
++**LIBERO** (paper Table 3). Train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse
++arms from its 15k checkpoint (15k updates): set `finetune.checkpoint_path` in `configs/libero_early.yaml` and
++`configs/libero_random.yaml` to `checkpoints/libero/libero_dense/checkpoint_step_15000/pytorch_model` for the run
++names below.
  
 -We provide multiple checkpoints for different use cases:
 -
@@ -208,17 +219,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +## Evaluation
  
 -Motus supports three types of datasets with specific directory structures for optimal training and inference.
-+- RoboTwin 2.0: fill in `inference/robotwin/Motus/paths_config.yml` (RoboTwin checkout, environment,
-+  checkpoint and model paths, and the `fusion*` fields of the checkpoint), then
-+  `bash inference/robotwin/Motus/eval_pool_v2.sh`. 100 episodes per task and setting (`demo_clean`,
-+  `demo_randomized`); `aggregate_results.py` writes `summary.json`.
++- RoboTwin 2.0: install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment, fill in
++  `inference/robotwin/Motus/paths_config.yml` (RoboTwin checkout, environment, checkpoint and model paths, the
++  `fusion*` fields of the checkpoint; `t5_device: cpu` keeps ~11 GB of GPU memory free), then
++  `bash inference/robotwin/Motus/eval_pool_v2.sh` from this directory (the runner adds this repository to the path
++  itself; nothing is copied into the RoboTwin checkout). 100 episodes per task and setting (`demo_clean`,
++  `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
 +- LIBERO: `MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new
-+  --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"`.
-+  50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`.
++  --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"`,
++  where the environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training
++  dependencies. 50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`.
  
 -**📖 See detailed guide:** [**Data Format Guide**](DATA_FORMAT.md)
-+Both evaluators print the installed mask and check after the first forward pass that the hook fired with
-+the expected sequence layout.
++Both evaluators print the installed mask and check after the first evaluated task that the hook fired with the
++expected sequence layout.
  
 -**Quick Overview:**
 -- **RoboTwin 2.0**: Simulation data with clean/randomized splits
@@ -282,7 +296,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -Thank you!
 -
 +`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
-+mask construction, NaN safety, and that the evaluation copy of the module is identical.
++mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 03:04:06
@@ -490,7 +504,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/REA
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attention.py b/bak/wan/modules/attention.py
 --- a/bak/wan/modules/attention.py	2026-01-05 08:43:59
-+++ b/bak/wan/modules/attention.py	2026-11-29 23:46:36
++++ b/bak/wan/modules/attention.py	2026-11-30 15:36:14
 @@ -1,4 +1,6 @@
  # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 +import math
@@ -498,7 +512,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attentio
  import torch
  
  try:
-@@ -21,6 +23,84 @@
+@@ -21,6 +23,86 @@
  ]
  
  
@@ -512,7 +526,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attentio
 +
 +    NOTE: This is ~5-10x slower than flash_attn (no kernel fusion, materialises the
 +    [B, Nq, Lq, Lk] attention matrix). Only enabled when the env var is set so the
-+    normal (dense) path is unaffected.
++    normal (dense) path is unaffected. Numerics: QK^T is formed in the input dtype
++    (bf16) and only the softmax runs in fp32, so this path is not bit-identical to
++    flash attention; the sparse arms are trained and evaluated through this same path.
 +    """
 +    # Input shapes:  q [B, Lq, Nq, C1], k [B, Lk, Nk, C1], v [B, Lk, Nk, C2]
 +    half_dtypes = (torch.float16, torch.bfloat16)
@@ -583,7 +599,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attentio
  def flash_attention(
      q,
      k,
-@@ -35,6 +115,7 @@
+@@ -35,6 +117,7 @@
      deterministic=False,
      dtype=torch.bfloat16,
      version=None,
@@ -591,7 +607,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attentio
  ):
      """
      q:              [B, Lq, Nq, C1].
-@@ -49,6 +130,17 @@
+@@ -49,6 +132,17 @@
      deterministic:  bool. If True, slightly slower and uses more memory.
      dtype:          torch.dtype. Apply when dtype of q/k/v is not float16/bfloat16.
      """
@@ -625,7 +641,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/model.py
              x_out = attn_out[:, :L_x, :, :]
 diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero.yaml b/configs/libero.yaml
 --- a/configs/libero.yaml	1969-12-31 16:00:00
-+++ b/configs/libero.yaml	2026-11-29 23:50:49
++++ b/configs/libero.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,101 @@
 +# Motus x LIBERO, dense reference (Less Fusion, Same Action).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
@@ -703,7 +719,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero.yaml b/co
 +  cycle_length: 5000000               # near-constant learning rate over the run
 +  f_max: 0.99
 +  f_min: 0.4
-+  grad_clip_norm: 0.5
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 +  use_amp: true
 +  find_unused_parameters: false
 +
@@ -730,7 +746,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero.yaml b/co
 +  checkpoint_path: "pretrained_models/Motus"   # released Stage-2 Motus checkpoint; the action input encoder / decoder are re-initialised for LIBERO
 diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_early.yaml b/configs/libero_early.yaml
 --- a/configs/libero_early.yaml	1969-12-31 16:00:00
-+++ b/configs/libero_early.yaml	2026-11-29 23:50:49
++++ b/configs/libero_early.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,104 @@
 +# Motus x LIBERO, early-layer fusion arm (Less Fusion, Same Action).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
@@ -808,7 +824,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_early.yam
 +  cycle_length: 5000000               # near-constant learning rate over the run
 +  f_max: 0.99
 +  f_min: 0.4
-+  grad_clip_norm: 0.5
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 +  use_amp: true
 +  find_unused_parameters: false
 +
@@ -838,13 +854,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_early.yam
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_random.yaml b/configs/libero_random.yaml
 --- a/configs/libero_random.yaml	1969-12-31 16:00:00
-+++ b/configs/libero_random.yaml	2026-11-29 23:50:49
++++ b/configs/libero_random.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,104 @@
 +# Motus x LIBERO, random sparsification arm (Less Fusion, Same Action).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
 +# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 +# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
-+# The mask is selected at launch: --fusion random --random_seed 42.
++# The mask is selected at launch: --fusion random --random_seed <seed>.
 +
 +common:
 +  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
@@ -916,7 +932,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_random.ya
 +  cycle_length: 5000000               # near-constant learning rate over the run
 +  f_max: 0.99
 +  f_min: 0.4
-+  grad_clip_norm: 0.5
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 +  use_amp: true
 +  find_unused_parameters: false
 +
@@ -946,7 +962,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_random.ya
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_early.yaml b/configs/robotwin_early.yaml
 --- a/configs/robotwin_early.yaml	1969-12-31 16:00:00
-+++ b/configs/robotwin_early.yaml	2026-11-29 23:50:49
++++ b/configs/robotwin_early.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,174 @@
 +# Motus x RoboTwin 2.0, early-layer fusion arm (Less Fusion, Same Action).
 +# Same recipe as the released Stage-3 checkpoint's fine-tuning: 40k optimizer updates, effective batch 256
@@ -1072,7 +1088,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_early.y
 +  f_min: 0.4            # Minimum learning rate multiplier at end
 +
 +  # Gradient settings
-+  grad_clip_norm: 0.5
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 +
 +  # Mixed precision
 +  use_amp: true          # Use automatic mixed precision
@@ -1124,12 +1140,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_early.y
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_random.yaml b/configs/robotwin_random.yaml
 --- a/configs/robotwin_random.yaml	1969-12-31 16:00:00
-+++ b/configs/robotwin_random.yaml	2026-11-29 23:50:49
++++ b/configs/robotwin_random.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,174 @@
 +# Motus x RoboTwin 2.0, random sparsification arm (Less Fusion, Same Action).
 +# Same recipe as the released Stage-3 checkpoint's fine-tuning: 40k optimizer updates, effective batch 256
 +# (8 GPUs x micro-batch 4 x 8 accumulation), lr 5e-5 near-constant, warm-up 200. The mask is selected at launch:
-+# --fusion random --random_seed 42. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh).
++# --fusion random --random_seed <seed>. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh).
 +
 +common:
 +  # Robot dimensions
@@ -1250,7 +1266,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_random.
 +  f_min: 0.4            # Minimum learning rate multiplier at end
 +
 +  # Gradient settings
-+  grad_clip_norm: 0.5
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 +
 +  # Mixed precision
 +  use_amp: true          # Use automatic mixed precision
@@ -2226,10 +2242,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_
          converter.convert_dataset()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/aggregate_eval_results.py b/inference/libero/aggregate_eval_results.py
 --- a/inference/libero/aggregate_eval_results.py	1969-12-31 16:00:00
-+++ b/inference/libero/aggregate_eval_results.py	2026-11-29 23:40:35
++++ b/inference/libero/aggregate_eval_results.py	2026-11-30 15:36:14
 @@ -0,0 +1,97 @@
 +#!/usr/bin/env python
-+"""Aggregate a results.jsonl produced by inference_full_eval.py into a summary.
++"""Aggregate a results.jsonl produced by inference_libero_eval.py into a summary.
 +
 +Reports:
 +  - Per-task success rate (grouped by task_config)
@@ -2467,13 +2483,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/eval_po
 +echo "PARENT=${RUN_DIR}"
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/inference_libero_eval.py b/inference/libero/inference_libero_eval.py
 --- a/inference/libero/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/inference/libero/inference_libero_eval.py	2026-11-29 23:50:49
-@@ -0,0 +1,423 @@
++++ b/inference/libero/inference_libero_eval.py	2026-11-30 15:36:14
+@@ -0,0 +1,422 @@
 +#!/usr/bin/env python
-+"""LIBERO evaluation for Motus (in-process; ported from InternVLA-A1's
-+evaluation/LIBERO/inference_libero_eval.py so both models share ONE protocol).
++"""LIBERO evaluation for Motus (in-process; the same protocol as the InternVLA-A1 evaluator of this repository).
 +
-+Protocol (OpenVLA-OFT / A1.5 / our A1 harness):
++Protocol (OpenVLA-OFT / InternVLA-A1.5 parity):
 +  * suites libero_spatial / libero_object / libero_goal / libero_10,
 +    max steps 220 / 280 / 300 / 520, 10 dummy steps ([0]*6+[-1]) first,
 +  * OffScreenRenderEnv 256x256, env.seed(seed) once per task, seed 7,
@@ -2485,7 +2500,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/inferen
 +  * Motus predicts a 32-action chunk; execute `replan_steps` (default 8) then re-plan,
 +  * gripper sign-binarized (+1 close / -1 open) -- lerobot/libero stores raw +-1.
 +
-+Outputs (same schema as the A1 harness so the same aggregator / watcher work):
++Outputs (same schema as the InternVLA-A1 evaluator):
 +  <output_root>/eval_libero_<timestamp>[_<tag>]/
 +    results.jsonl, errors.jsonl, summary.json, run_meta*.json, <suite>/NN_<task>/{success,failure}_kk.mp4
 +"""
@@ -2894,7 +2909,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/inferen
 +    tyro.cli(main)
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/motus_libero_policy.py b/inference/libero/motus_libero_policy.py
 --- a/inference/libero/motus_libero_policy.py	1969-12-31 16:00:00
-+++ b/inference/libero/motus_libero_policy.py	2026-11-29 23:40:35
++++ b/inference/libero/motus_libero_policy.py	2026-11-30 15:36:14
 @@ -0,0 +1,202 @@
 +"""Motus policy wrapper for LIBERO (in-process, no websocket).
 +
@@ -3021,7 +3036,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/motus_l
 +            action_dim=int(common["action_dim"]),
 +            action_expert_dim=int(model_cfg["action_expert"]["hidden_size"]),
 +            action_expert_ffn_dim_multiplier=int(model_cfg["action_expert"]["ffn_dim_multiplier"]),
-+            action_expert_norm_eps=1e-6,
++            action_expert_norm_eps=1e-6,   # as upstream's deploy_policy.py (the training configs use 1e-5; numerically negligible)
 +            global_downsample_rate=int(common["global_downsample_rate"]),
 +            video_action_freq_ratio=int(common["video_action_freq_ratio"]),
 +            num_video_frames=int(common["num_video_frames"]),
@@ -3233,7 +3248,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +    sys.exit(main())
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/bak/wan/modules/attention.py b/inference/robotwin/Motus/bak/wan/modules/attention.py
 --- a/inference/robotwin/Motus/bak/wan/modules/attention.py	2026-01-05 08:43:59
-+++ b/inference/robotwin/Motus/bak/wan/modules/attention.py	2026-11-29 23:46:36
++++ b/inference/robotwin/Motus/bak/wan/modules/attention.py	2026-11-30 15:36:14
 @@ -1,4 +1,6 @@
  # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 +import math
@@ -3241,7 +3256,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
  import torch
  
  try:
-@@ -21,6 +23,84 @@
+@@ -21,6 +23,86 @@
  ]
  
  
@@ -3255,7 +3270,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +
 +    NOTE: This is ~5-10x slower than flash_attn (no kernel fusion, materialises the
 +    [B, Nq, Lq, Lk] attention matrix). Only enabled when the env var is set so the
-+    normal (dense) path is unaffected.
++    normal (dense) path is unaffected. Numerics: QK^T is formed in the input dtype
++    (bf16) and only the softmax runs in fp32, so this path is not bit-identical to
++    flash attention; the sparse arms are trained and evaluated through this same path.
 +    """
 +    # Input shapes:  q [B, Lq, Nq, C1], k [B, Lk, Nk, C1], v [B, Lk, Nk, C2]
 +    half_dtypes = (torch.float16, torch.bfloat16)
@@ -3326,7 +3343,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
  def flash_attention(
      q,
      k,
-@@ -35,6 +115,7 @@
+@@ -35,6 +117,7 @@
      deterministic=False,
      dtype=torch.bfloat16,
      version=None,
@@ -3334,7 +3351,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
  ):
      """
      q:              [B, Lq, Nq, C1].
-@@ -49,6 +130,17 @@
+@@ -49,6 +132,17 @@
      deterministic:  bool. If True, slightly slower and uses more memory.
      dtype:          torch.dtype. Apply when dtype of q/k/v is not float16/bfloat16.
      """
@@ -3368,18 +3385,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
              x_out = attn_out[:, :L_x, :, :]
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/deploy_policy.py b/inference/robotwin/Motus/deploy_policy.py
 --- a/inference/robotwin/Motus/deploy_policy.py	2026-01-05 08:43:59
-+++ b/inference/robotwin/Motus/deploy_policy.py	2026-11-29 23:40:35
-@@ -52,11 +52,18 @@
++++ b/inference/robotwin/Motus/deploy_policy.py	2026-11-30 15:36:14
+@@ -52,11 +52,16 @@
          # Initialize model WITHOUT loading pretrained backbones
          self.model = self._load_model()
  
 -        # Initialize T5 encoder for language embeddings (WAN text encoder)
 +        # Initialize T5 encoder for language embeddings (WAN text encoder).
-+        # MOTUS_T5_DEVICE env var lets eval scripts force T5 to CPU (l40s tenant
-+        # scenario where Motus needs ~40GB peak on a card with ~6GB tenant; T5
-+        # alone is ~11GB, so moving it to CPU drops worker footprint to ~29GB
-+        # and fits in the remaining 39-40GB free). T5 forward is called once
-+        # per episode (text -> embedding), so CPU overhead is ~1-3s/episode total.
++        # MOTUS_T5_DEVICE lets the evaluation scripts keep T5 on the CPU when GPU memory is short (Motus needs
++        # ~40 GB peak at load time, T5 alone is ~11 GB, so this drops the worker footprint to ~29 GB). T5 runs
++        # once per unique instruction (cached below), so the CPU overhead is a few seconds per episode.
 +        t5_device = os.environ.get("MOTUS_T5_DEVICE", device)
 +        self.t5_device = t5_device
          self.t5_encoder = T5EncoderModel(
@@ -3390,7 +3405,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
              checkpoint_path=os.path.join(self.wan_path, 'models_t5_umt5-xxl-enc-bf16.pth'),
              tokenizer_path=os.path.join(self.wan_path, 'google', 'umt5-xxl'),
          )
-@@ -88,6 +95,15 @@
+@@ -88,6 +93,15 @@
  
          logger.info("Motus Policy initialized successfully")
  
@@ -3406,16 +3421,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
      def set_instruction(self, instruction: str):
          """Set the current instruction for the policy."""
          self.current_instruction = instruction
-@@ -231,18 +247,26 @@
+@@ -231,18 +245,25 @@
          
          current_frame = self.obs_cache[-1]
  
 -        # Encode instruction with T5
 +        # Encode instruction with T5, with per-instruction caching so we only
 +        # pay the encoder forward once per unique text. The eval loop calls
-+        # this ~75x per episode with the same instruction; on CPU (l40s tenant
-+        # workaround) forward is ~20-30s, so caching takes the per-episode T5
-+        # cost from ~30 minutes to ~30 seconds.
++        # this ~75x per episode with the same instruction; on the CPU one forward
++        # is ~20-30 s, so caching takes the per-episode T5 cost from ~30 minutes to ~30 seconds.
          scene_prefix = ("The whole scene is in a realistic, industrial art style with three views: "
                          "a fixed rear camera, a movable left arm camera, and a movable right arm camera. "
                          "The aloha robot is currently performing the following task: ")
@@ -3443,8 +3457,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
          first_frame_pil = self._tensor_to_pil_image(current_frame.squeeze(0).cpu())
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/eval_pool_v2.sh b/inference/robotwin/Motus/eval_pool_v2.sh
 --- a/inference/robotwin/Motus/eval_pool_v2.sh	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-11-29 23:50:49
-@@ -0,0 +1,452 @@
++++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-11-30 15:36:14
+@@ -0,0 +1,449 @@
 +#!/bin/bash
 +# eval_pool_v2.sh — Motus pool-mode RoboTwin eval scheduler.
 +#
@@ -3457,8 +3471,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +#
 +# Usage:
 +#   bash eval_pool_v2.sh                          # uses paths_config.yml
-+#   bash eval_pool_v2.sh paths_config.l40s.yml    # per-machine config
-+#   PATHS_CONFIG=paths_config.l40s.yml bash eval_pool_v2.sh
++#   bash eval_pool_v2.sh paths_config.<machine>.yml    # per-machine config
++#   PATHS_CONFIG=paths_config.<machine>.yml bash eval_pool_v2.sh
 +#
 +# Config file resolution (first match wins):
 +#   1. $1 (first positional arg)
@@ -3549,13 +3563,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +TASKS_PER_WORKER=$(yaml_get_from "$RUN_CFG_FILE" tasks_per_worker)
 +TAG=$(yaml_get_from "$RUN_CFG_FILE" tag)
 +
-+# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py).
-+FUSION=$(yaml_get_from "$CONFIG_FILE" fusion)
-+FUSION_LAYERS=$(yaml_get_from "$CONFIG_FILE" fusion_layers)
-+RANDOM_SEED=$(yaml_get_from "$CONFIG_FILE" random_seed)
++# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py). Read from the
++# run snapshot like the other run-level settings, so a resume cannot mix masks inside one results.jsonl.
++FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
++FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
++RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)
 +
 +# Optional: force T5 encoder to a specific device (cpu) to save ~11GB of GPU
-+# memory on tenant-crowded cards. Read into MOTUS_T5_DEVICE env var that
++# memory on shared cards. Read into MOTUS_T5_DEVICE env var that
 +# deploy_policy.py picks up. Empty string -> falls through to default (GPU).
 +T5_DEVICE=$(yaml_get_from "$CONFIG_FILE" t5_device)
 +
@@ -3752,7 +3767,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +# tasks_per_worker: "auto" -> ceil(pending / num_gpus), so each GPU runs exactly
 +# ONE worker that loads the model once and processes its full slice end-to-end.
 +# Avoids the failure mode where a worker dies after its batch and the launcher
-+# tries to spawn a fresh worker on a GPU where a tenant has since claimed memory.
++# tries to spawn a fresh worker on a GPU whose free memory another process has since taken.
 +if [ "$TASKS_PER_WORKER" = "auto" ]; then
 +    N_PENDING=${#PENDING_PAIRS[@]}
 +    N_GPUS=${#GPU_IDS[@]}
@@ -3824,14 +3839,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +        # before a hang are stuck in Python stdout buffer and never written
 +        # to the task log, making it impossible to tell which seed froze.
 +        export PYTHONUNBUFFERED=1
-+        # Combat GPU fragmentation when a tenant shares the device (l40s scenario):
-+        # tenant claims ~6GB; Motus needs ~40GB peak at load time. Free is technically
-+        # enough (45GB - 6 = 39GB) but allocator's contiguous-chunk policy fails to
-+        # find space for the T5 encoder. expandable_segments=True lets PyTorch grow
-+        # segments instead of refusing — recovers some of the wasted-fragmentation
-+        # gap. Inherit if caller already set it; otherwise default to True.
++        # expandable_segments=True lets PyTorch grow allocator segments instead of failing on fragmentation when
++        # the GPU is shared with another process (Motus needs ~40 GB peak at load time). Inherit if already set.
 +        export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
-+        # T5 encoder device (cpu saves ~11GB GPU when tenant occupies the card).
++        # T5 encoder device (cpu saves ~11 GB of GPU memory).
 +        if [ -n "$T5_DEVICE" ]; then
 +            export MOTUS_T5_DEVICE="$T5_DEVICE"
 +        fi
@@ -4195,7 +4206,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
 diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
 --- a/inference/robotwin/Motus/inference_runner.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/inference_runner.py	2026-11-29 23:58:45
++++ b/inference/robotwin/Motus/inference_runner.py	2026-11-30 15:36:14
 @@ -0,0 +1,607 @@
 +"""
 +Multi-pair Motus eval runner.
@@ -4232,7 +4243,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +    redirected to that file via Python; stderr too)
 +  - Videos (if eval_video_log: true in task yml) land in
 +    <output_dir>/<task_config>/<task_name>/{success,failure}_{N}.mp4
-+    (written by run_motus_rollout via imageio, InternVLA-A1 naming;
++    (written by run_motus_rollout via imageio, the {success,failure}_<k>.mp4 naming;
 +     RoboTwin's script/eval_policy.py is NOT used — see run_motus_rollout)
 +"""
 +from __future__ import annotations
@@ -4360,27 +4371,27 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +    """Run `test_num` evaluation episodes for one task and return TASK_ENV.suc.
 +
 +    This is a faithful reimplementation of RoboTwin's `script/eval_policy.py`
-+    `eval_policy()` loop (HEAD 7a01414, lines 200-359) so that RoboTwin can
++    `eval_policy()` loop (script/eval_policy.py) so that RoboTwin can
 +    stay pristine and all Motus eval customisation lives in this repo.
 +
-+    Differences from RoboTwin eval_policy() — all intentional, see plan:
++    Differences from RoboTwin eval_policy() (all intentional):
 +      * No TASK_SEED_BLACKLIST (that was a local RoboTwin hack; H100 SAPIEN
 +        hangs are handled by excluding the task from tasks_all.txt instead).
 +      * Policy is driven inline (reset_model + set_instruction / update_obs /
 +        get_action) instead of via RoboTwin's eval_function_decorator +
 +        deploy_policy.eval wrapper — same call sequence, no decorator.
-+      * mp4 is written with imageio.mimwrite using InternVLA-A1 naming
++      * mp4 is written with imageio.mimwrite using the {success,failure}_<k>.mp4 naming
 +        (`success_{succ_seed}.mp4` / `failure_{succ_seed}.mp4`, fps=10).
 +        One frame is captured per sub-action (dense cadence, like the old
 +        RoboTwin ffmpeg path) so playback is smooth, not jumpy.
 +        We NEVER set args["eval_video_save_dir"], so TASK_ENV.eval_video_path
 +        stays None and RoboTwin's eval_video_ffmpeg coupling (_base_task.py
 +        :1484/:1660) is never touched — this is what makes an inline rollout
-+        possible (R1 in the plan).
++        possible (by design).
 +      * Seed scheme is RoboTwin's original: setup_demo(seed=now_seed) with
 +        now_seed starting at st_seed = 100000*(1+seed), advanced by 1 on
 +        expert-fail and after each completed episode. (Kept identical so the
-+        49-task numbers stay comparable to the runs already on machine 164.)
++        numbers stay comparable across runs.)
 +
 +    The expert_check phase (setup_demo + play_once + check_success, skip the
 +    seed if the scripted expert can't solve it) is kept exactly as RoboTwin.
@@ -4469,7 +4480,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +            # get an action chunk, then step each sub-action. Kept the inner
 +            # TASK_ENV.get_obs() before take_action so the env stepping is
 +            # bit-for-bit the same sequence as the old deploy_policy.eval
-+            # path (determinism parity with the 164 runs).
++            # path (determinism parity across runs).
 +            obs = encode_obs(observation)
 +            policy_instance.set_instruction(TASK_ENV.get_instruction())
 +            policy_instance.update_obs(obs)
@@ -4495,7 +4506,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +                succ = True
 +                break
 +
-+        # Write the mp4 with InternVLA-A1 naming. imageio is used instead of
++        # Write the mp4 with the {success,failure}_<k>.mp4 naming. imageio is used instead of
 +        # RoboTwin's ffmpeg-subprocess pipe; failures here degrade to "no
 +        # video" rather than aborting the episode.
 +        if video_dir is not None and replay_images:
@@ -4556,7 +4567,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +    # import eval_policy() — Motus owns its own rollout (run_motus_rollout
 +    # below) so RoboTwin's script/eval_policy.py can stay pristine and all
 +    # eval customisation travels with the Motus repo (mirrors how
-+    # InternVLA-A1's inference_full_eval.py only borrows class_decorator).
++    # only class_decorator is borrowed from RoboTwin's inference script).
 +    from envs import CONFIGS_PATH
 +    from envs.utils.create_actor import UnStableError
 +    from script.eval_policy import get_camera_config, get_embodiment_config  # pristine helpers
@@ -4645,7 +4656,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +        # we deliberately do NOT set args["eval_video_save_dir"]: that would
 +        # make TASK_ENV.eval_video_path non-None and RoboTwin's take_action
 +        # would then dereference self.eval_video_ffmpeg (never created here),
-+        # crashing every step (R1 in the plan). video_dir=None => no video.
++        # crashing every step (by design). video_dir=None => no video.
 +        if args.get("eval_video_log"):
 +            per_task_video_dir.mkdir(parents=True, exist_ok=True)
 +            video_dir = per_task_video_dir
@@ -4657,7 +4668,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +        TASK_ENV = getattr(envs_module, task_name)()
 +
 +        # st_seed mirrors RoboTwin eval_policy.main's formula (kept identical
-+        # so seed sequences stay comparable to the runs already on machine 164)
++        # so seed sequences stay comparable across runs)
 +        st_seed = 100000 * (1 + seed)
 +
 +        # Run Motus's own rollout loop (RoboTwin eval_policy stays pristine)
@@ -5287,7 +5298,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/fusion_mask.py b/t
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
 diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.py b/train/test_fusion_mask.py
 --- a/train/test_fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/test_fusion_mask.py	2026-11-30 01:42:39
++++ b/train/test_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,144 @@
 +#!/usr/bin/env python
 +"""Checks for train/fusion_mask.py (no GPU, no model: pure mask algebra).
@@ -5300,7 +5311,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.p
 +  3. The wrong L_a (RoboTwin's 21 on a LIBERO sequence) produces a DIFFERENT mask, i.e. the test can see
 +     the bug it guards against.
 +  4. random: 45/90 blocks per expert, <= 2 per (layer, expert) row, deterministic, seed-dependent; the seed-42
-+     mask is the one the paper's random arms used, the seed-7 mask is a second pinned reference (pinned by hash).
++     and seed-7 masks are pinned by hash as generator references.
 +  5. No query row is entirely -inf and softmax has no NaN, in either mode, on all 30 layers.
 +  6. The hook records the observed sequence length on the module it ran on.
 +  7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
@@ -5326,7 +5337,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.p
 +LIBERO_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 4, "video_height": 384, "video_width": 320}
 +L_U = 210          # a plausible Qwen3-VL token count; the exact value does not matter
 +FUSION_LAYERS, SEED = 15, 42
-+# sha256 over the sorted "layer:q:k" list of removed blocks. 42 = the paper's random arms; 7 = a second reference.
++# sha256 over the sorted "layer:q:k" list of removed blocks: two pinned generator references.
 +REFERENCE_HASHES = {
 +    42: "dc444ea37538d4df80272378641e8384751a87edf6a0e24d55b1c4d7a3f8616f",
 +    7: "2445ff4d82c74121da851a600ab3eb5b28dcfb9e52032f2a29f5956c131beb0f",
@@ -5404,7 +5415,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.p
 +    ok &= check("same seed -> identical mask", m1 == m2)
 +    ok &= check("different seed -> different mask", m1 != m3)
 +    for seed, ref in REFERENCE_HASHES.items():
-+        ok &= check(f"seed {seed} reproduces the {'paper' if seed == 42 else 'reference'} mask (hash {ref[:12]}...)",
++        ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
 +                    mask_hash(build_random_cell_mask(seed)) == ref)
 +
 +    print("5. NaN safety (every query row keeps >= 1 finite key)")
@@ -5435,7 +5446,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.p
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/train.py
 --- a/train/train.py	2026-01-05 08:43:59
-+++ b/train/train.py	2026-11-29 23:46:36
++++ b/train/train.py	2026-11-30 15:37:42
+@@ -23,7 +23,7 @@
+ from torch.utils.tensorboard import SummaryWriter
+ import wandb
+ from accelerate import Accelerator
+-from accelerate.utils import DeepSpeedPlugin, ProjectConfiguration
++from accelerate.utils import DeepSpeedPlugin, DistributedType, GradientAccumulationPlugin, ProjectConfiguration
+ import yaml
+ from omegaconf import OmegaConf
+ from datetime import datetime
 @@ -141,7 +141,7 @@
          # Create checkpoint directory
          if rank == 0:
@@ -5467,9 +5487,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
 +            for non-DeepSpeed; DeepSpeed engine handles its own scaling internally)
 +          - optimizer.step() / scheduler.step() / zero_grad() effectively run only on
 +            sync boundaries. We additionally hand-gate `scheduler.step()` because our
-+            custom LambdaLinearScheduler is NOT passed through accelerator.prepare(),
-+            so Accelerate's auto-skip-on-non-sync does not apply to it.
-+          - clip_grad_norm_ uses accelerator helper (handles DeepSpeed-ZeRO sharded grads).
++            custom LambdaLinearScheduler is not a torch LRScheduler: accelerator.prepare()
++            returns it unwrapped, so Accelerate's auto-skip on non-sync micro-batches does not apply to it.
++          - gradient clipping only without DeepSpeed (see below).
 +        """
          self.model.train()
 -        self.optimizer.zero_grad()
@@ -5478,7 +5498,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
          first_frame = batch['first_frame'].to(self.device, dtype=self.dtype)          # [B, C, H, W]
          video_frames = batch['video_frames'].to(self.device, dtype=self.dtype)        # [B, num_video_frames, C, H, W]
          language_embeddings = batch['language_embedding']
-@@ -281,47 +291,53 @@
+@@ -281,47 +291,56 @@
          if state is not None:
              state = state.to(self.device, dtype=self.dtype)      # [B, state_dim]
          actions = batch['action_sequence'].to(self.device, dtype=self.dtype)  # [B, action_chunk_size, action_dim]
@@ -5543,14 +5563,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
 +            did_update = self.accelerator.sync_gradients
 +
 +            if did_update:
-+                # Use raw torch clip: under DeepSpeed, accelerator.clip_grad_norm_ is a
-+                # no-op (it just returns DeepSpeed engine's global_grad_norm; actual
-+                # clipping requires `gradient_clipping` in the DS config, which we don't
-+                # set). ZeRO-1 keeps the full grad on each rank (only optimizer state is
-+                # sharded), so torch.nn.utils.clip_grad_norm_ on model.parameters() sees
-+                # the correct cross-rank-reduced grad and yields the right global norm.
-+                grad_clip_norm = self.config.training.grad_clip_norm if hasattr(self.config.training, 'grad_clip_norm') else 1.0
-+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=grad_clip_norm)
++                # Gradient clipping is applied only without DeepSpeed: under the DeepSpeed launcher
++                # accelerator.backward() has already run engine.step() (optimizer step + zero_grad) at this
++                # point and DeepSpeed's own clipping is not configured (configs/zero1.json), so the paper's
++                # runs used no gradient clipping.
++                grad_clip_norm = self.config.training.get('grad_clip_norm', None)
++                if grad_clip_norm and self.accelerator.distributed_type != DistributedType.DEEPSPEED:
++                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=grad_clip_norm)
++                elif grad_clip_norm and not getattr(self, '_warned_grad_clip', False):
++                    self._warned_grad_clip = True
++                    if self.rank == 0:
++                        logger.info(f"grad_clip_norm={grad_clip_norm} is not applied under DeepSpeed (no clipping, as in the paper's runs)")
 +
 +            # Safe to always call under DeepSpeed — engine no-ops on non-sync boundary.
 +            self.optimizer.step()
@@ -5568,7 +5591,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
          return metrics
      
      def train(self, max_steps: int, resume_from: Optional[str] = None, val_interval: int = 500, reset_scheduler: Optional[bool] = None):
-@@ -346,43 +362,58 @@
+@@ -346,43 +365,58 @@
              
              self.load_checkpoint(resume_from, reset_scheduler=reset_scheduler)
          
@@ -5619,7 +5642,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
 +
 +            # Diagnostic: confirm accumulate contract on first 20 micro-batches.
 +            if micro_batch_count <= 20 and self.rank == 0:
-+                logger.info(
++                logger.debug(
 +                    f"[ga-debug] micro_batch={micro_batch_count} "
 +                    f"ga={self.accelerator.gradient_accumulation_steps} "
 +                    f"did_update={did_update} global_step={self.global_step}"
@@ -5644,7 +5667,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
                  log_str = (
                      f"Step {self.global_step}/{max_steps}, "
                      f"Loss: {metrics['total_loss']:.4f} "
-@@ -390,8 +421,7 @@
+@@ -390,8 +424,7 @@
                      f"LR(main/wan): {lr_main:.2e}/{lr_wan:.2e}, Time: {step_time:.2f}s"
                  )
                  logger.info(log_str)
@@ -5654,7 +5677,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
                  if "wandb" in self.report_to:
                      wandb.log({
                          **metrics,
-@@ -400,9 +430,8 @@
+@@ -400,9 +433,8 @@
                          'step_time': step_time,
                          'epoch': epoch,
                          'global_step': self.global_step,
@@ -5666,7 +5689,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
                  if self.tb_writer is not None:
                      for key, value in metrics.items():
                          self.tb_writer.add_scalar(f'train/{key}', value, self.global_step)
-@@ -420,21 +449,31 @@
+@@ -420,21 +452,31 @@
                      )
                      logger.info(f"Validation - Step {self.global_step}")
                      log_evaluation_metrics(val_metrics, self.tb_writer, self.accelerator, self.global_step)
@@ -5695,7 +5718,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
 +        # 96GB write of the same step that the % save_interval == 0 branch just saved).
 +        # NOT gated on rank == 0 — save_checkpoint -> accelerator.save_state is a NCCL
 +        # collective; gating it on rank 0 deadlocks the other ranks at the 30-min
-+        # ALLREDUCE watchdog and SIGABRTs (observed 2026-05-23 on prune Run A step 50000).
++        # ALLREDUCE watchdog and SIGABRTs (observed in practice).
 +        # Loop exit is no longer guaranteed at sync boundary; ranks may desync by a
 +        # few micro-batches → wait_for_everyone() before the collective save.
 +        if self.global_step % self.save_interval != 0:
@@ -5703,7 +5726,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
              self.save_checkpoint()
  
  def create_model_and_optimizer(config: OmegaConf) -> tuple:
-@@ -561,7 +600,18 @@
+@@ -561,7 +603,18 @@
      # DeepSpeed settings
      parser.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed config file")
      parser.add_argument("--local_rank", type=int, default=-1, help="Local rank for distributed training")
@@ -5723,7 +5746,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
      args = parser.parse_args()
      
      # Load configuration
-@@ -625,7 +675,7 @@
+@@ -600,7 +653,10 @@
+         deepspeed_plugin=DeepSpeedPlugin(
+             hf_ds_config=args.deepspeed
+         ) if args.deepspeed is not None else None,
+-        gradient_accumulation_steps=config.training.get('gradient_accumulation_steps', 1),
++        # sync_with_dataloader=False: Accelerate must not reset its micro-step counter at the end of a dataloader pass,
++        # otherwise its sync boundary drifts from DeepSpeed's own accumulation counter and global_step is miscounted.
++        gradient_accumulation_plugin=GradientAccumulationPlugin(
++            num_steps=config.training.get('gradient_accumulation_steps', 1), sync_with_dataloader=False),
+         mixed_precision="bf16",
+         log_with=config.logging.get('report_to', 'tensorboard'),
+         project_dir=config.system.checkpoint_dir,
+@@ -625,7 +681,7 @@
      run_name = config.logging.get('run_name', None)
      if not run_name:
          run_name = f"unidiffuser_{config.dataset.type}_bs{config.training.batch_size}_lr{config.training.learning_rate}"
@@ -5732,7 +5767,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/t
      # Update checkpoint directory to include run name
      config.system.checkpoint_dir = os.path.join(config.system.checkpoint_dir, run_name)
      logger.info(f"Dataset: {dataset_name}")
-@@ -656,13 +706,40 @@
+@@ -656,13 +712,40 @@
          # Optional: load finetune weights for partial init
          finetune_ckpt = getattr(config.finetune, 'checkpoint_path', None) if hasattr(config, 'finetune') else None
          if getattr(config, 'training_mode', 'finetune') == 'finetune' and finetune_ckpt:

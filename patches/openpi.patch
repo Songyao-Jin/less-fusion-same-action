@@ -1,7 +1,7 @@
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-05-12 11:51:34
-+++ b/README.md	2026-11-30 13:40:14
-@@ -1,46 +1,83 @@
++++ b/README.md	2026-11-30 15:37:46
+@@ -1,46 +1,114 @@
 -# openpi
 -This is the openpi fork repo for running RoboCasa benchmark experiments. This fork is based on the original [openpi code](https://github.com/Physical-Intelligence/openpi) from the Physical Intelligence team.
 +# π0.5 (openpi) with sparsified expert connectivity
@@ -10,23 +10,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -For training we recommend a GPU with at least 80 Gb of memory (H100, H200, etc).
 -For inference we recommend a GPU with at least 8 Gb of memory.
 +This directory holds the π0.5 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is the PyTorch training/serving path of
-+[openpi](https://github.com/Physical-Intelligence/openpi) (Physical Intelligence), taken at commit `5a6beda` of
-+[robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi), plus the changes listed below; everything
-+else is upstream code. Installation, checkpoint download and data preparation follow the upstream documentation
-+(`README_upstream.md`, `docs/`, `examples/libero/`). The exact delta against upstream is `../../patches/openpi.patch`.
++Mixture-of-Transformer based Robot Policy Models*. It is the PyTorch training and serving path of
++[openpi](https://github.com/Physical-Intelligence/openpi) (Physical Intelligence), taken at commit `5a6beda` of the
++[robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi) fork, plus the changes listed below;
++everything else is upstream code, kept with its documentation (`README_upstream.md`, `docs/`, `examples/`). The exact
++delta against upstream is `../../patches/openpi.patch`. License: Apache 2.0 (upstream `LICENSE`, unchanged; our changes
++are released under the same license).
  
 +## What was added
  
 -## Installation
 +| Where | What |
 +|---|---|
-+| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-layer fusion / Random), configured by `PI05_FUSION*` environment variables and applied by the same code in training and serving |
-+| `pi0_pytorch.py`, `gemma_pytorch.py`, `transformers_replace/.../modeling_gemma.py` | Per-layer attention masks in the training (joint) and inference (KV-cache) paths |
-+| `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS`, a multi-rank overwrite fix |
++| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-half fusion / Random), configured by the `PI05_FUSION*` environment variables and applied by the same code in training and serving |
++| `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/models_pytorch/gemma_pytorch.py`, `src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py` | Per-layer attention masks in the training (joint) and inference (KV-cache) paths |
++| `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`, `OPENPI_EMA_DECAY`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS` (TF32 matmuls, cudnn.benchmark and DDP static_graph at 8 ranks), a multi-rank overwrite fix, fail-fast check of the fusion variables |
++| `scripts/serve_policy.py` | Fail-fast check of the fusion variables |
 +| `src/openpi/training/config.py` | `pi05_robotwin_cotrain` config; quantile normalization restored for the pi05 configs; RoboCasa imports made optional |
 +| `src/openpi/policies/policy_config.py`, `src/openpi/serving/websocket_policy_server.py` | RoboCasa / GR00T data utilities imported only when available; no server-side websocket keepalive pings (the first request's `torch.compile` autotune exceeds the ping timeout and would drop the client) |
-+| `robotwin/` | RoboTwin 2.0 evaluation adapter (websocket client policy) |
++| `robotwin/` | RoboTwin 2.0 evaluation adapter (`policy_pi05_ws`, a websocket client policy for RoboTwin's harness) |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
 +| `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
 +
@@ -41,43 +43,68 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Dense | `dense` (default) | – | none |
 +| Early-half fusion (N = 9) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
 +| Early-layer fusion, N layers | `early` | `PI05_FUSION_LAYERS=N` | cross block of layers N–17 |
-+| Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED` (default 42) | one of the two blocks in every layer, drawn from the seed |
++| Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED=<seed>` | one of the two blocks in every layer, drawn from the seed |
 +
 +The mask is applied at forward time and is not stored in the checkpoint: serve and evaluate a checkpoint with the
-+same variables it was trained with (the server logs `[fusion] FusionSpec(...)` at its first request). A different
-+seed is a different random mask.
++same variables it was trained with. Training and serving log `[fusion] FusionSpec(...)` at start-up and fail on a
++mistyped variable. A different seed is a different random mask.
++
++## Setup
++
++The PyTorch path of openpi needs, on top of the upstream installation (`uv sync`, see `README_upstream.md`):
++
++1. `transformers==4.53.2` with the patched Gemma / PaliGemma / SigLIP modules copied over the installed package:
++   `cp -r src/openpi/models_pytorch/transformers_replace/* $(python -c "import transformers, os; print(os.path.dirname(transformers.__file__))")/`
++   (the model refuses to build without them).
++2. The released JAX checkpoints, `gs://openpi-assets/checkpoints/pi05_base` (RoboTwin) and
++   `gs://openpi-assets/checkpoints/pi05_libero` (LIBERO), converted to PyTorch:
++   ```bash
++   JAX_PLATFORMS=cpu python examples/convert_jax_model_to_pytorch.py \
++       --checkpoint_dir <jax checkpoint dir> --config_name pi05_robotwin_cotrain --output_path <pytorch weights dir>
++   ```
++   (`--config_name pi05_libero` for the LIBERO checkpoint; the default `--precision bfloat16` is what the paper used.
++   With `OPENPI_AMP=1` the trainer keeps fp32 master copies of the weights.)
 +
 +## Training
 +
-+**RoboTwin 2.0.** The Dense reference is `pi05_base` (JAX → PyTorch with `examples/convert_jax_model_to_pytorch.py`)
-+fine-tuned on the 27,500-episode RoboTwin 2.0 LeRobot dataset for 200k steps. The sparse arms start from the Dense
-+reference's weights (optimizer and schedule restart) and are fine-tuned for another 200k steps under their mask.
-+Recipe: global batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95), fp32 master weights + bf16
-+autocast, no EMA.
-+
++**Data.** RoboTwin 2.0: the LeRobot v2.1 conversion of the 27,500-episode RoboTwin 2.0 demonstration set (50 tasks ×
++(50 clean + 500 randomized) episodes; on Hugging Face as
++[`yuanty/robotwin2.0-fastwam`](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)), placed at
++`$HF_LEROBOT_HOME/robotwin2.0`, followed by the normalization statistics of the config (quantile normalization):
 +```bash
-+INIT=<pi05_base_pytorch>                 bash scripts/less_fusion/train_robotwin.sh dense  pi05_robotwin_dense
-+INIT=<pi05_robotwin_dense/200000>        bash scripts/less_fusion/train_robotwin.sh early  pi05_robotwin_early9
-+INIT=<pi05_robotwin_dense/200000>        bash scripts/less_fusion/train_robotwin.sh random pi05_robotwin_random
++python scripts/compute_norm_stats.py --config-name pi05_robotwin_cotrain   # -> assets/pi05_robotwin_cotrain/robotwin2.0/
  ```
 -git clone https://github.com/robocasa-benchmark/openpi
 -cd openpi
 -pip install -e .
 -pip install -e packages/openpi-client/
--```
++LIBERO: `physical-intelligence/libero` as in the upstream `pi05_libero` config; the released checkpoint already carries
++its normalization statistics.
++
++**RoboTwin 2.0 recipe.** The Dense reference is `pi05_base` fine-tuned for 200k steps; the sparse arms start from the
++Dense reference's weights (optimizer and schedule restart) and train for another 200k steps under their mask. Global
++batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95) with weight decay 1e-10 and gradient clipping
++1.0, fp32 master weights + bf16 autocast, no EMA, 8 GPUs. The `pi05_robotwin_cotrain` config's own defaults are the
++RoboTwin leaderboard protocol; the launcher passes the paper's values as flags.
++
++```bash
++INIT=<pi05_base pytorch weights dir>                               bash scripts/less_fusion/train_robotwin.sh dense  pi05_robotwin_dense
++INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/less_fusion/train_robotwin.sh early  pi05_robotwin_early9
++INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/less_fusion/train_robotwin.sh random pi05_robotwin_random
+ ```
  
 -## Key files
 -- Training: [scripts/train.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/train.py)
 -- Evaluation: [scripts/serve_policy.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/serve_policy.py) and [examples/robocasa/main.py](https://github.com/robocasa-benchmark/openpi/blob/main/examples/robocasa/main.py)
 -- Setting up configs: [src/openpi/training/config.py](https://github.com/robocasa-benchmark/openpi/blob/main/src/openpi/training/config.py)
-+**LIBERO.** Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from that
-+checkpoint (converted to PyTorch) and run 30k steps of the unchanged `pi05_libero` config: global batch 256, lr 5e-5
-+constant after a 10k-step warm-up, EMA 0.999, fp32 master weights + bf16 autocast.
++**LIBERO recipe.** Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from it and
++run 30k steps of the unchanged `pi05_libero` config: global batch 256, lr 5e-5 constant after a 10k-step warm-up,
++EMA 0.999, fp32 master weights + bf16 autocast, 8 GPUs with `OPENPI_RANK8_TWEAKS=1`.
  
 -## Experiment workflow
 +```bash
-+INIT=<pi05_libero_pytorch>                 bash scripts/less_fusion/train_libero.sh early  pi05_libero_early9
-+INIT=<pi05_libero_pytorch>                 bash scripts/less_fusion/train_libero.sh random pi05_libero_random
++INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh early  pi05_libero_early9
++INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh random pi05_libero_random
  ```
 -# train model
 -XLA_PYTHON_CLIENT_MEM_FRACTION=1.0 python scripts/train.py \
@@ -90,7 +117,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 ---port=8000 policy:checkpoint \
 ---policy.config=<dataset-soup> \
 ---policy.dir=<checkpoint-path>
-+Both launchers take 8 GPUs; on 80 GB cards set `OPENPI_GRAD_ACCUM=2` (same global batch, half the micro-batch).
++Both launchers take 8 GPUs and one micro-batch per step on 141 GB cards; on smaller cards raise `OPENPI_GRAD_ACCUM`
++(same global batch, smaller micro-batches). Checkpoints land in `checkpoints/<config>/<exp_name>/<step>/` (weights,
++optimizer state and `assets/` with the normalization statistics; about 40 GB each, 55 GB with the EMA copy) every
++`SAVE_INTERVAL` steps (default 5000); `RESUME=1` continues a run. The launcher headers list the remaining variables.
  
 -# part b: run evals on server
 -python examples/robocasa/main.py \
@@ -107,7 +137,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +
 +```bash
 +PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 8000 \
-+    policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=<checkpoint>
++    policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
  ```
 +
 +- RoboTwin 2.0: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the 50
@@ -118,8 +148,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +## Tests
 +
 +`python tests/fusion_mask_check.py --skip-integration` runs the mask-construction checks on CPU; with
-+`--ckpt <checkpoint>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and that
-+the N = 18 mask is bit-identical to Dense.
++`--ckpt <pytorch weights dir>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and
++that the N = 18 mask is bit-identical to Dense.
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 03:04:06
@@ -256,13 +286,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +pi0_step: 15   # executed actions per inference out of the 50 predicted (paper protocol); RoboTwin's policy/pi05 uses 50
 diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/eval.sh b/robotwin/policy_pi05_ws/eval.sh
 --- a/robotwin/policy_pi05_ws/eval.sh	1969-12-31 16:00:00
-+++ b/robotwin/policy_pi05_ws/eval.sh	2026-11-29 22:16:50
++++ b/robotwin/policy_pi05_ws/eval.sh	2026-11-30 15:36:14
 @@ -0,0 +1,16 @@
 +#!/bin/bash
 +# usage: bash policy/pi05_ws/eval.sh <task_name> <task_config> <ckpt_setting_tag> <seed> <gpu_id> <port> [host]
 +task_name=${1}; task_config=${2}; ckpt_setting=${3}; seed=${4}; gpu_id=${5}; port=${6}; host=${7:-127.0.0.1}
 +export CUDA_VISIBLE_DEVICES=${gpu_id}
-+unset __EGL_VENDOR_LIBRARY_DIRS
++unset __EGL_VENDOR_LIBRARY_DIRS   # let SAPIEN pick the system EGL vendor (a conda env may point this at Mesa)
 +cd "$(dirname "$0")/../.."   # RoboTwin root
 +PYTHONWARNINGS=ignore::UserWarning \
 +python script/eval_policy.py --config policy/pi05_ws/deploy_policy.yml \
@@ -320,16 +350,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +        print("successfully unset obs and language intruction")
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_libero.sh	2026-11-29 23:18:02
-@@ -0,0 +1,23 @@
++++ b/scripts/less_fusion/train_libero.sh	2026-11-30 15:36:14
+@@ -0,0 +1,26 @@
 +#!/bin/bash
-+# pi0.5 x LIBERO: fine-tune one sparse arm (early-layer / random fusion) from the released pi05_libero checkpoint with the
++# pi0.5 x LIBERO: fine-tune one sparse arm (early-half or random) from the released pi05_libero checkpoint with the
 +# unchanged pi05_libero config = the paper's LIBERO recipe: 30k steps, global batch 256, lr 5e-5 constant after a 10k-step
 +# warm-up, EMA 0.999, fp32 master weights + bf16 autocast. The paper's Dense row is the released checkpoint evaluated as is.
 +#
 +# usage: INIT=<pi05_libero PyTorch weights dir> bash scripts/less_fusion/train_libero.sh <early|random> <exp_name> [steps=30000] [gpus=0,1,2,3,4,5,6,7]
-+# env:   INIT (required), HF_LEROBOT_HOME (holds physical-intelligence/libero), PI05_FUSION_LAYERS (default 9), PI05_RANDOM_SEED (default 42),
-+#        OPENPI_GRAD_ACCUM (batch 256 = 8 x 32 x 1 on B200/H200; 2 on 80 GB H100), OPENPI_NUM_WORKERS (default 16), PYTHON, RESUME=1
++# env:   INIT (required), HF_LEROBOT_HOME (holds physical-intelligence/libero), PI05_FUSION_LAYERS (default 9), PI05_RANDOM_SEED (random: seed of the mask),
++#        OPENPI_GRAD_ACCUM (micro-batches per step: batch 256 = 8 GPUs x 32 x 1 on 141 GB cards; raise it on smaller cards),
++#        OPENPI_RANK8_TWEAKS (default 1: TF32 matmuls, cudnn.benchmark and DDP static_graph at 8 ranks, as in the paper's LIBERO arms),
++#        OPENPI_EMA_DECAY (default: the config's 0.999), SAVE_INTERVAL (default 5000; a checkpoint is ~55 GB with the EMA copy),
++#        WANDB_FLAGS (default --no-wandb-enabled), OPENPI_NUM_WORKERS (default 16), PYTHON, RESUME=1
 +set -euo pipefail
 +FUSION=${1:?early|random}; EXP=${2:?exp_name}; STEPS=${3:-30000}; GPUS=${4:-0,1,2,3,4,5,6,7}
 +: "${INIT:?set INIT=<dir with model.safetensors>}"
@@ -337,7 +370,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l)
 +export PI05_FUSION=$FUSION PI05_FUSION_LAYERS=${PI05_FUSION_LAYERS:-9} PI05_RANDOM_SEED=${PI05_RANDOM_SEED:-42}
 +export CUDA_VISIBLE_DEVICES=$GPUS JAX_PLATFORMS=cpu TOKENIZERS_PARALLELISM=false
-+export OPENPI_AMP=1 OPENPI_EMA=1 OPENPI_ADAMW_FUSED=${OPENPI_ADAMW_FUSED:-1} OPENPI_GRAD_ACCUM=${OPENPI_GRAD_ACCUM:-1}
++export OPENPI_AMP=1 OPENPI_EMA=1 OPENPI_ADAMW_FUSED=${OPENPI_ADAMW_FUSED:-1} OPENPI_GRAD_ACCUM=${OPENPI_GRAD_ACCUM:-1} OPENPI_RANK8_TWEAKS=${OPENPI_RANK8_TWEAKS:-1}
 +[ -f "$INIT/model.safetensors" ] || { echo "init weights missing: $INIT/model.safetensors"; exit 2; }
 +[ $((256 % (NGPU * OPENPI_GRAD_ACCUM))) -eq 0 ] || { echo "batch 256 is not divisible by gpus ($NGPU) x OPENPI_GRAD_ACCUM ($OPENPI_GRAD_ACCUM)"; exit 2; }
 +echo "[$(date -u)] fusion=$PI05_FUSION layers=$PI05_FUSION_LAYERS seed=$PI05_RANDOM_SEED exp=$EXP steps=$STEPS gpus=$GPUS init=$INIT accum=$OPENPI_GRAD_ACCUM"
@@ -347,8 +380,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_robotwin.sh	2026-11-29 23:18:02
-@@ -0,0 +1,33 @@
++++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 15:36:14
+@@ -0,0 +1,36 @@
 +#!/bin/bash
 +# pi0.5 x RoboTwin 2.0: train one arm of the paper with the pi05_robotwin_cotrain config.
 +#
@@ -356,14 +389,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +#   Sparse arms     : FUSION=early|random,  INIT = <dense reference>/200000 (weights only; optimizer and schedule restart)
 +#
 +# Recipe (paper Tables 12/13): 200k steps, global batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95),
-+# weight decay 1e-10, grad clip 1.0, fp32 master weights + bf16 autocast, no EMA, seed 42.
++# weight decay 1e-10, grad clip 1.0, fp32 master weights + bf16 autocast, no EMA. The config's own defaults are the
++# RoboTwin leaderboard protocol; the flags passed below set the paper's recipe.
 +#
 +# usage: INIT=<weights dir> bash scripts/less_fusion/train_robotwin.sh <dense|early|random> <exp_name> [steps=200000] [gpus=0,1,2,3,4,5,6,7]
 +# env:   INIT               (required) directory containing model.safetensors to start from
 +#        HF_LEROBOT_HOME    LeRobot root holding robotwin2.0/ (openpi default: ~/.cache/huggingface/lerobot)
 +#        PI05_FUSION_LAYERS early: number of layers that keep cross-expert attention (default 9 = early-half fusion)
-+#        PI05_RANDOM_SEED   random: seed of the mask (default 42); a different seed is a different mask
-+#        OPENPI_GRAD_ACCUM  micro-batches per optimizer step: batch 128 = 8 GPUs x 16 x 1 on B200/H200, 8 x 8 x 2 on 80 GB H100
++#        PI05_RANDOM_SEED   random: seed of the mask; a different seed is a different mask
++#        OPENPI_GRAD_ACCUM  micro-batches per optimizer step: batch 128 = 8 GPUs x 16 x 1 on 141 GB cards; raise it on smaller cards
++#        OPENPI_RANK8_TWEAKS 0 here: no TF32 / cudnn.benchmark / DDP static_graph at 8 ranks, as in the paper's RoboTwin arms
++#        SAVE_INTERVAL      checkpoint every N steps (default 5000; a checkpoint is ~40 GB); WANDB_FLAGS (default --no-wandb-enabled)
 +#        OPENPI_NUM_WORKERS dataloader workers per rank (default 8); PYTHON (default python); RESUME=1 to continue <exp_name>
 +set -euo pipefail
 +FUSION=${1:?dense|early|random}; EXP=${2:?exp_name}; STEPS=${3:-200000}; GPUS=${4:-0,1,2,3,4,5,6,7}
@@ -382,9 +418,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +  --lr-schedule.warmup-steps $WARMUP --lr-schedule.peak-lr $PEAK_LR --lr-schedule.decay-steps $STEPS --lr-schedule.decay-lr $DECAY_LR \
 +  --num-train-steps $STEPS --save-interval ${SAVE_INTERVAL:-5000} --num-workers ${OPENPI_NUM_WORKERS:-8} \
 +  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
+diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/serve_policy.py b/scripts/serve_policy.py
+--- a/scripts/serve_policy.py	2026-05-12 11:51:34
++++ b/scripts/serve_policy.py	2026-11-30 15:36:14
+@@ -97,6 +97,9 @@
+ 
+ 
+ def main(args: Args) -> None:
++    from openpi.models_pytorch import fusion_mask as _fusion_mask
++
++    _fusion_mask.get_spec()  # fail fast on a mistyped PI05_FUSION* variable; logs the pattern once
+     policy = create_policy(args)
+     policy_metadata = policy.metadata
+ 
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py b/scripts/train_pytorch.py
 --- a/scripts/train_pytorch.py	2026-05-12 11:51:34
-+++ b/scripts/train_pytorch.py	2026-11-29 22:21:58
++++ b/scripts/train_pytorch.py	2026-11-30 15:36:14
 @@ -23,6 +23,8 @@
  
  """
@@ -473,14 +522,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
  
      # Log sample images to wandb on first batch
      if is_main and config.wandb_enabled and not resuming:
-@@ -424,8 +450,13 @@
+@@ -424,8 +450,12 @@
      if is_main and torch.cuda.is_available():
          log_memory_usage(device, 0, "after_model_creation")
  
-+    # OPENPI_RANK8_TWEAKS=0 keeps these OFF at 8+ ranks. They are NOT free: allow_tf32 changes fp32 matmul
-+    # numerics and static_graph changes DDP's backward, so an 8-rank run is otherwise a different recipe from
-+    # a 4-rank one. The RoboTwin baseline ran on 4 ranks (where this block never fires), so the pruned arms
-+    # must run with these off to stay comparable even though they use 8 cards.
++    # OPENPI_RANK8_TWEAKS=0 keeps these OFF at 8+ ranks. They are not free: allow_tf32 changes fp32 matmul
++    # numerics and static_graph changes DDP's backward, so they make an 8-rank run a different recipe from a
++    # smaller one. The paper's RoboTwin arms ran with them off and the LIBERO arms with them on (see the launchers).
 +    rank8_tweaks = os.environ.get("OPENPI_RANK8_TWEAKS", "1") == "1"
      # Enable memory optimizations for large-scale training
 -    if world_size >= 8:
@@ -488,7 +536,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
          torch.backends.cudnn.benchmark = True
          torch.backends.cuda.matmul.allow_tf32 = True
          torch.backends.cudnn.allow_tf32 = True
-@@ -439,7 +470,7 @@
+@@ -439,7 +469,7 @@
              device_ids=[device.index] if device.type == "cuda" else None,
              find_unused_parameters=True,  # Disable for memory efficiency
              gradient_as_bucket_view=True,  # Enable for memory efficiency
@@ -497,7 +545,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
          )
  
      # Load weights from weight_loader if specified (for fine-tuning)
-@@ -465,6 +496,8 @@
+@@ -465,6 +495,8 @@
          betas=(config.optimizer.b1, config.optimizer.b2),
          eps=config.optimizer.eps,
          weight_decay=config.optimizer.weight_decay,
@@ -506,7 +554,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
      )
  
      # Load checkpoint if resuming
-@@ -473,6 +506,29 @@
+@@ -473,6 +505,29 @@
          global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
          logging.info(f"Resumed training from step {global_step}")
  
@@ -536,8 +584,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
      def lr_schedule(step: int):
          if step < warmup_steps:
              # Match JAX behavior: start from peak_lr / (warmup_steps + 1)
-@@ -503,6 +559,18 @@
-         logging.info("EMA is not supported for PyTorch training")
+@@ -500,9 +555,21 @@
+         logging.info(
+             f"Optimizer: {type(config.optimizer).__name__}, weight_decay={config.optimizer.weight_decay}, clip_norm={config.optimizer.clip_gradient_norm}"
+         )
+-        logging.info("EMA is not supported for PyTorch training")
++        logging.info("EMA: %s", "on (OPENPI_EMA=1)" if os.environ.get("OPENPI_EMA", "0") == "1" else "off (OPENPI_EMA=1 enables it)")
          logging.info(f"Training precision: {model_cfg.dtype}")
  
 +    # OPENPI_AMP=1: params + optimizer states stay fp32 (forced in main()), forward/backward run under bf16 autocast.
@@ -555,7 +607,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
      # Training loop - iterate until we reach num_train_steps
      pbar = (
          tqdm.tqdm(total=config.num_train_steps, initial=global_step, desc="Training", disable=not is_main)
-@@ -510,10 +578,12 @@
+@@ -510,10 +577,12 @@
          else None
      )
  
@@ -569,7 +621,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
  
          for observation, actions in loader:
              # Check if we've reached the target number of steps
-@@ -525,32 +595,52 @@
+@@ -525,32 +594,52 @@
              actions = actions.to(torch.float32)  # noqa: PLW2901
              actions = actions.to(device)  # noqa: PLW2901
  
@@ -635,7 +687,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
              optim.zero_grad(set_to_none=True)
  
              # Clear gradients more aggressively
-@@ -563,7 +653,7 @@
+@@ -563,7 +652,7 @@
              if is_main:
                  infos.append(
                      {
@@ -644,7 +696,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
                          "learning_rate": optim.param_groups[0]["lr"],
                          "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
                      }
-@@ -606,13 +696,13 @@
+@@ -606,13 +695,13 @@
  
              global_step += 1
              # Save checkpoint using the new mechanism
@@ -660,14 +712,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
                  )
  
      # Close progress bar
-@@ -629,6 +719,12 @@
+@@ -629,6 +718,16 @@
  def main():
      init_logging()
      config = _config.cli()
++    # Fail fast on a mistyped PI05_FUSION* variable (the mask is otherwise first read at the first forward pass).
++    from openpi.models_pytorch import fusion_mask as _fusion_mask
++
++    _fusion_mask.get_spec()
 +    if os.environ.get("OPENPI_AMP", "0") == "1":
 +        # fp32 master weights + bf16 autocast (see train_loop). The default pure-bf16 params silently freeze every
 +        # element whose bf16 half-ULP exceeds the Adam step: at lr 2.5e-5 that is |w| >~ 0.008, i.e. ~86% of the
-+        # network (measured on the RoboCasa arms, 09-13). The JAX trainer keeps trainable params in fp32.
++        # network (measured on fine-tuning runs). The JAX trainer keeps trainable params in fp32.
 +        config = dataclasses.replace(config, pytorch_training_precision="float32")
 +        logging.info("OPENPI_AMP=1: pytorch_training_precision forced to float32 (fp32 master weights, bf16 autocast)")
      train_loop(config)
@@ -846,7 +902,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
 +    return out
 diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/gemma_pytorch.py b/src/openpi/models_pytorch/gemma_pytorch.py
 --- a/src/openpi/models_pytorch/gemma_pytorch.py	2026-05-12 11:51:34
-+++ b/src/openpi/models_pytorch/gemma_pytorch.py	2026-11-29 23:18:02
++++ b/src/openpi/models_pytorch/gemma_pytorch.py	2026-11-30 15:36:14
 @@ -197,13 +197,18 @@
                  batch_size = query_states.shape[0]
                  scaling = self.paligemma.language_model.layers[layer_idx].self_attn.scaling
@@ -868,6 +924,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
                      scaling,
                  )
                  # Get head_dim from the current layer, not from the model
+@@ -238,6 +243,11 @@
+                 return outputs_embeds
+ 
+             # Process all layers with gradient checkpointing if enabled
++            if attention_mask is not None and attention_mask.dim() == 5 and attention_mask.shape[0] != num_layers:
++                raise ValueError(
++                    f"fusion mask has {attention_mask.shape[0]} layer slices but the model has {num_layers} layers "
++                    "(check PI05_NUM_LAYERS)"
++                )
+             for layer_idx in range(num_layers):
+                 if use_gradient_checkpointing:
+                     inputs_embeds = torch.utils.checkpoint.checkpoint(
 diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
 --- a/src/openpi/models_pytorch/pi0_pytorch.py	2026-05-12 11:51:34
 +++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-11-29 23:18:02
@@ -970,7 +1038,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/serving/webso
              await server.serve_forever()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/config.py b/src/openpi/training/config.py
 --- a/src/openpi/training/config.py	2026-05-12 11:51:34
-+++ b/src/openpi/training/config.py	2026-11-29 23:18:02
++++ b/src/openpi/training/config.py	2026-11-30 15:36:14
 @@ -32,10 +32,25 @@
  import openpi.transforms as _transforms
  import numpy as np
@@ -1048,7 +1116,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/conf
 +    #
 +    # RoboTwin 2.0 co-training (Less Fusion, Same Action). Data = LeRobot v2.1 RoboTwin 2.0 set
 +    # (aloha-agilex, 3 cams 480x640, 14-d state/action, fps 50, task strings as prompts), e.g. the
-+    # 27,500-episode release used by the InternVLA-A1 / LingBot papers (HF: yuanty/robotwin2.0-fastwam)
++    # 27,500-episode LeRobot v2.1 conversion on Hugging Face (yuanty/robotwin2.0-fastwam) used in the paper,
 +    # or a 2,500-clean-demo subset for the RoboTwin leaderboard "cotrain" protocol. Mirrors the official
 +    # RoboTwin policy/pi05 `pi05_aloha_full_base` (full finetune from pi05_base, adapt_to_pi=False,
 +    # prompt_from_task=True, batch 64); steps are set per protocol on the command line.

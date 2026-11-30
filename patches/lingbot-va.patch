@@ -13,8 +13,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-04-28 23:34:14
-+++ b/README.md	2026-11-30 13:40:14
-@@ -1,581 +1,142 @@
++++ b/README.md	2026-11-30 15:42:16
+@@ -1,581 +1,149 @@
 -<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
 +# LingBot-VA with sparsified expert connectivity
  
@@ -31,6 +31,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +video are not included). Installation, the released checkpoints (`lingbot-va-base`, `lingbot-va-posttrain-robotwin`,
 +`lingbot-va-posttrain-libero-long`), the released datasets and the dataset layout follow the upstream README at that
 +commit, kept here as `README_upstream.md`. The exact delta against upstream is `../../patches/lingbot-va.patch`.
++License: Apache 2.0 (upstream `LICENSE.txt`, unchanged; our changes are released under the same license).
  
 -<p align="center">
 -  <img src="assets/teaser_v3.png" width="100%">
@@ -40,11 +41,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Where | What |
 +|---|---|
 +| `wan_va/modules/model.py` | The two fusion patterns in both attention paths: FlexAttention block masks for training (`layer_cutoff` restricts layers ≥ N to their own block; `pruning_mode='random'` builds one mask per layer from the keep table) and additive SDPA masks in the KV-cache inference path. `layer_cutoff`, `pruning_mode` and `random_seed` are model config fields, so they are written to `transformer/config.json` with every checkpoint and restored by `from_pretrained` at evaluation. |
-+| `wan_va/train.py` | Passes the three fields to the model and logs the pattern read back from the loaded model (`[fusion] ...`). Checkpoints additionally save `training_state.pt` (optimizer, learning-rate schedule, step) so an interrupted run resumes (`LINGBOT_RESUME_FROM`); it is kept for the two newest checkpoints only. The action branch's unused text embedder is frozen. |
-+| `wan_va/wan_va_server.py` | Logs the restored pattern (`[fusion] ...`); `save_debug_pt` switch for the per-chunk debug dumps (off in the evaluation configs) |
-+| `wan_va/configs/less_fusion.py` (registered in `configs/__init__.py`) | The paper's configs, driven by environment variables: `robotwin_fusion_train`, `libero_fusion_train`, `robotwin_fusion_eval`, `libero_fusion_eval` |
++| `wan_va/train.py` | Passes the three fields to the model and logs the pattern read back from the loaded model (`[fusion] ...`). Checkpoints additionally save `training_state.pt` (optimizer, learning-rate schedule, step) so an interrupted run resumes (`LINGBOT_RESUME_FROM`, refused under a different pattern than the checkpoint's); it is kept for the two newest checkpoints only. The action branch's unused text embedder is frozen. |
++| `wan_va/wan_va_server.py`, `wan_va/utils/sever_utils.py` | Logs the restored pattern (`[fusion] ...`) and a `[server] listening` line the pools wait for; `save_debug_pt` switch for the per-chunk debug dumps (off in the evaluation configs) |
++| `wan_va/configs/less_fusion.py` (registered in `wan_va/configs/__init__.py`) | The paper's configs, driven by environment variables: `robotwin_fusion_train`, `libero_fusion_train`, `robotwin_fusion_eval`, `libero_fusion_eval` |
 +| `wan_va/dataset/lerobot_latent_dataset.py` | Missing `get_safe_version` import |
-+| `wan_va/dataset/libero_hdf5_to_lerobot.py`, `check_libero_lerobot.py` | Converter from the raw LIBERO HDF5 demonstrations to the LeRobot + latent layout (the paper's Spatial / Object / Goal datasets) and its checker |
++| `wan_va/dataset/libero_hdf5_to_lerobot.py`, `wan_va/dataset/check_libero_lerobot.py` | Converter from the raw LIBERO HDF5 demonstrations to the LeRobot + latent layout (the paper's Spatial / Object / Goal datasets) and its checker |
 +| `evaluation/robotwin/eval_polict_client_openpi.py` | RoboTwin checkout taken from `ROBOTWIN_ROOT` |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms and the two parallel evaluation pools |
 +| `tests/` | CPU checks (mask wiring, random keep table, config persistence) and two GPU regression tests |
@@ -53,16 +54,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 -https://github.com/user-attachments/assets/cec7b7a6-953b-4fa4-8f1a-47efc1fce547
 +LingBot-VA runs its two experts, **video** and **action**, through one shared 30-layer Wan2.2 backbone and tells
-+them apart by an attention mask (expert = chunk parity of the token's frame id). Each layer therefore has four
-+(query expert, key expert) blocks: two within-expert and two cross-expert. The mask is applied at forward time and
-+is not baked into the weights.
++them apart by an attention mask (the expert is the parity of a token's frame id: frame id = 2 × chunk index + expert).
++Each layer therefore has four (query expert, key expert) blocks: two within-expert and two cross-expert, each
++including that key expert's history from earlier chunks. The mask is applied at forward time and is not baked into
++the weights.
  
 +| Paper | `LINGBOT_FUSION` | Parameters | Effect |
 +|---|---|---|---|
 +| Dense | `dense` (default) | – | native attention |
 +| Early-half fusion (N = 15) | `early` | `LINGBOT_FUSION_LAYERS=15` | layers 15–29: a token attends only the tokens of its own expert in its own chunk (no cross-expert attention, no earlier chunks); layers 0–14 are untouched and still carry the history |
 +| Early-layer fusion, N layers | `early` | `LINGBOT_FUSION_LAYERS=N` | layers N–29 likewise |
-+| Random (ρ = 0.5) | `random` | `LINGBOT_RANDOM_SEED` (default 42) | in every layer each query expert keeps exactly one of the two key experts, drawn from the seed (60 of the 120 (layer, query expert, key expert) pairs); a query whose kept expert has no keys yet (first chunk) falls back to its own block |
++| Random (ρ = 0.5) | `random` | `LINGBOT_RANDOM_SEED=<seed>` | in every layer each query expert keeps exactly one of the two key experts, drawn from the seed (60 of the 120 (layer, query expert, key expert) pairs); a query whose kept expert has no keys yet (first chunk) falls back to its own block |
  
 +In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`
 +plus `random_seed` for the random pattern. They are stored in `transformer/config.json`, so **evaluation needs no
@@ -74,10 +76,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +## Training
  
 -## Table of Contents
-+Both launchers wrap the upstream trainer (`python -m torch.distributed.run ... -m wan_va.train`) with the paper's
-+configs. The trainer and the server pass `attn_mode` explicitly (`flex` / `torch`), so the manual `config.json` edit
-+described in the upstream README is not needed here. Set `LINGBOT_WANDB=1` (and the `WANDB_*` variables of the
-+upstream README) to log to Weights & Biases.
++Run every command below from this directory (`models/lingbot-va`) or pass absolute paths. Both launchers wrap the
++upstream trainer (`python -m torch.distributed.run ... -m wan_va.train`) with the paper's configs. The trainer and
++the server pass `attn_mode` explicitly (`flex` / `torch`), so the manual `config.json` edit described in the upstream
++README is not needed here. Set `LINGBOT_WANDB=1` (and the `WANDB_*` variables of the upstream README) to log to
++Weights & Biases.
  
 -- [News](#-news)
 -- [Model Download](#-model-download)
@@ -98,10 +101,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [License](#-license)
 -- [Citation](#citation)
 -- [Acknowledgments](#-acknowledgments)
-+**RoboTwin 2.0** (paper Table 2). Dense is the released `lingbot-va-posttrain-robotwin` checkpoint evaluated as is.
-+The sparse arms start from its weights and run 50k optimizer updates under their mask on
-+`robotwin-clean-and-aug-lerobot` (effective batch 64 = 8 GPUs × batch 1 × 8 accumulation steps; AdamW, lr 1e-5,
-+betas (0.9, 0.95), weight decay 0.1, 10 warm-up steps):
++**Data.** RoboTwin 2.0: the released `robotwin-clean-and-aug-lerobot` dataset (upstream README). LIBERO-Long: the
++released `libero-long-lerobot`. Spatial / Object / Goal: converted from the raw LIBERO demonstrations (HF dataset
++`yifengzhu-hf/LIBERO-datasets`) with `wan_va/dataset/libero_hdf5_to_lerobot.py` into the layout of
++`libero-long-lerobot`: 60 fps 128 × 128 videos (libx264), Wan2.2 VAE latents normalized with the VAE's
++`latents_mean` / `latents_std`, UMT5 embeddings of the task language, the released `empty_emb.pt`. The recipe
++reproduces the released LIBERO-Long dataset from the raw LIBERO-10 files (actions, states and text exactly, latents to
++bf16 precision), which is what `wan_va/dataset/check_libero_lerobot.py --official` verifies; for the other suites it
++checks geometry, NaNs and the latent statistics against the released dataset. All suites use the LIBERO `norm_stat`
++of `wan_va/configs/va_libero_cfg.py` (carried by the config, not by the dataset).
  
 ----
 -
@@ -154,17 +162,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu126
 -pip install websockets einops diffusers==0.36.0 transformers==4.55.2 accelerate msgpack opencv-python matplotlib ftfy easydict
 -pip install flash-attn --no-build-isolation
-+LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
-+  bash scripts/less_fusion/train_robotwin.sh early  runs/robotwin_early15
-+LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
-+  bash scripts/less_fusion/train_robotwin.sh random runs/robotwin_random
++CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial --download \
++    --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot
++python wan_va/dataset/check_libero_lerobot.py --dataset /data/libero_spatial-lerobot --reference /data/libero-long-lerobot
  ```
  
-+**LIBERO** (paper Table 3), one run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GPUs ×
-+batch 1 × 15 accumulation steps, same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long: Dense is
-+the released `lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on
-+`libero-long-lerobot`. Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's
-+data, and the sparse arms start from that run's 4k checkpoint:
++**RoboTwin 2.0 recipe** (paper Table 2). Dense is the released `lingbot-va-posttrain-robotwin` checkpoint evaluated
++as is. The sparse arms start from its weights and run 50k optimizer updates under their mask on
++`robotwin-clean-and-aug-lerobot`: effective batch 64 = 8 GPUs × batch 1 × 8 accumulation steps, AdamW with lr 1e-5
++constant after 10 warm-up steps, betas (0.9, 0.95), weight decay 0.1, gradient clipping 2.0, fp32 master weights
++with bf16 compute (FSDP2 mixed precision).
  
 -## ⚠️ Important: `attn_mode` Configuration
 -
@@ -260,16 +267,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -# multi-GPU
 -bash evaluation/robotwin/launch_server_multigpus.sh
-+# Spatial, Object, Goal: dense reference, then the sparse arms from its 4k checkpoint
-+LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=/ckpt/lingbot-va-base \
-+  bash scripts/less_fusion/train_libero.sh dense  runs/libero_spatial_dense
-+LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
-+  bash scripts/less_fusion/train_libero.sh early  runs/libero_spatial_early15
-+LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
-+  bash scripts/less_fusion/train_libero.sh random runs/libero_spatial_random
-+# LIBERO-Long: the sparse arms from the released checkpoint
-+LINGBOT_DATASET=/data/libero-long-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-libero-long \
-+  bash scripts/less_fusion/train_libero.sh early  runs/libero_long_early15
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh early  runs/robotwin_early15
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh random runs/robotwin_random
  ```
  
 - **Executing the Inference Client**
@@ -278,14 +279,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -task_name="adjust_bottle";
 -save_root="results/";
 -bash evaluation/robotwin/launch_client.sh ${save_root} ${task_name}
-+The Spatial / Object / Goal data were converted from the raw LIBERO demonstrations (HF dataset
-+`yifengzhu-hf/LIBERO-datasets`) with `wan_va/dataset/libero_hdf5_to_lerobot.py` into the layout of
-+`libero-long-lerobot`: 60 fps 128 × 128 videos (libx264), Wan2.2 VAE latents normalized with the VAE's
-+`latents_mean` / `latents_std`, UMT5 embeddings of the task language, the released `empty_emb.pt`. The recipe
-+reproduces the released LIBERO-Long dataset from the raw LIBERO-10 files (actions, states and text exactly, latents to
-+bf16 precision), which is what `wan_va/dataset/check_libero_lerobot.py --official` verifies; for the other suites it
-+checks geometry, NaNs and the latent statistics against the released dataset. All suites use the LIBERO `norm_stat`
-+of `va_libero_cfg.py` (carried by the config, not by the dataset).
++**LIBERO recipe** (paper Table 3), one run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GPUs
++× batch 1 × 15 accumulation steps, the same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long:
++Dense is the released `lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on
++`libero-long-lerobot`. Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's
++data, and the sparse arms start from that run's 4k checkpoint:
  
 -# multi-GPU
 -save_root="results/"
@@ -309,18 +307,29 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -# client
 -bash evaluation/libero/launch_client.sh
-+CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial --download \
-+    --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot
-+python wan_va/dataset/check_libero_lerobot.py --dataset /data/libero_spatial-lerobot --reference /data/libero-long-lerobot
++# Spatial, Object, Goal: dense reference, then the sparse arms from its 4k checkpoint
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=/ckpt/lingbot-va-base \
++  bash scripts/less_fusion/train_libero.sh dense  runs/libero_spatial_dense
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
++  bash scripts/less_fusion/train_libero.sh early  runs/libero_spatial_early15
++LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=runs/libero_spatial_dense/checkpoints/checkpoint_step_4000 \
++  bash scripts/less_fusion/train_libero.sh random runs/libero_spatial_random
++# LIBERO-Long: the sparse arms from the released checkpoint
++LINGBOT_DATASET=/data/libero-long-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-libero-long \
++  bash scripts/less_fusion/train_libero.sh early  runs/libero_long_early15
++LINGBOT_DATASET=/data/libero-long-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-libero-long \
++  bash scripts/less_fusion/train_libero.sh random runs/libero_long_random
  ```
  
 -### Run Image to Video-Action Generation
-+Checkpoints are written to `<save_root>/checkpoints/checkpoint_step_N/transformer/` (diffusers format, with the
-+fusion fields in its `config.json`). The two newest also hold `training_state.pt`; to continue an interrupted run,
-+set `LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N` with the same `save_root` (weights, optimizer,
-+learning-rate schedule and step are restored; the data order is reshuffled). `LINGBOT_FUSION_LAYERS` (early) and
-+`LINGBOT_RANDOM_SEED` (random) select other patterns; `LINGBOT_STEPS`, `LINGBOT_GRAD_ACCUM` and
-+`LINGBOT_SAVE_INTERVAL` override the recipe.
++**Checkpoints and resuming.** Checkpoints are written to `<save_root>/checkpoints/checkpoint_step_N/transformer/`
++(diffusers format, with the fusion fields in its `config.json`). The two newest also hold `training_state.pt`; to
++continue an interrupted run, set `LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N` with the same
++`save_root`, dataset, initial checkpoint and `LINGBOT_FUSION*` variables (the trainer refuses a different pattern).
++The optimizer, learning-rate schedule and step are restored and the saved epoch's data order is replayed from its
++beginning; the master weights are reloaded from the bf16 checkpoint, so a resumed run is not bit-identical to an
++uninterrupted one. `LINGBOT_FUSION_LAYERS` (early) and `LINGBOT_RANDOM_SEED` (random) select other patterns;
++`LINGBOT_STEPS`, `LINGBOT_GRAD_ACCUM` and `LINGBOT_SAVE_INTERVAL` override the recipe.
  
 -We also provide a script for image to video-action generation:
 +## Evaluation
@@ -350,8 +359,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 -### Data Preparation
 +The two pool scripts run the paper's protocol with one resident policy server per GPU and a pool of simulator
-+clients that refills a GPU as soon as its task finishes (upstream's `evaluation/` server and clients underneath). Both
-+are resumable, write `RUN_INFO.txt` (checkpoint and fusion fields) next to the results and aggregate at the end.
++clients that refills a GPU as soon as its task finishes (upstream's `evaluation/` server and clients underneath). The
++pattern comes from the checkpoint (`LINGBOT_FUSION*` is ignored here). Both pools are resumable, write
++`RUN_INFO.txt` (checkpoint and fusion fields) next to the results and aggregate at the end.
  
 -Download the post-training dataset from HuggingFace:
 -
@@ -366,8 +376,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 -### Custom Dataset Preparation
 +The RoboTwin and LIBERO environments are the upstream ones (`README_upstream.md`: RoboTwin 2.0 at `2eeec322` with the
-+listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports and output tags are environment
-+variables (see the script headers); two LIBERO instances can share a host with disjoint GPUs and ports.
++listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports, output tags and the per-task client
++time limit (`CLIENT_TIMEOUT`, RoboTwin) are environment variables (see the script headers); two LIBERO instances can
++share a host with disjoint GPUs and ports.
  
 -If you want to fine-tune LingBot-VA on your own robotic manipulation data, follow these steps:
 +## Tests
@@ -487,14 +498,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -# LIBERO
 -NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
-+python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table, config persistence
++python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table (two pinned reference tables), config persistence
 +python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
 +python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
++                                            #      (run `modified` here and `original` in an upstream checkout, then `compare`; see its header)
  ```
- 
+-
 -For better training performance, use a larger global batch size (e.g., 32, 64). If you have limited GPU resources, you can increase `gradient_accumulation_steps` to achieve a larger effective batch size.
-+## License
- 
+-
 -
 ----
 -
@@ -698,8 +709,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -- **Issues**: Open an [issue](https://github.com/robbyant/lingbot-va/issues) on GitHub
 -- **Email**: Contact Dr. [Qihang Zhang](https://zqh0253.github.io/) (liuhuan.zqh@antgroup.com) or Dr. [Lin Li](https://lilin-hitcrt.github.io/) (fengchang.ll@antgroup.com) 
-+Upstream LingBot-VA is released under the Apache License 2.0 (`LICENSE.txt`); the changes in this directory are
-+released under the same license.
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 01:07:03
@@ -1301,8 +1310,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/robotwin/eval
  
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval_pool_libero.sh b/scripts/less_fusion/eval_pool_libero.sh
 --- a/scripts/less_fusion/eval_pool_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/eval_pool_libero.sh	2026-11-30 01:01:49
-@@ -0,0 +1,160 @@
++++ b/scripts/less_fusion/eval_pool_libero.sh	2026-11-30 15:36:14
+@@ -0,0 +1,176 @@
 +#!/bin/bash
 +# LingBot-VA x LIBERO evaluation pool (the paper's LIBERO numbers): one resident policy server per GPU
 +# (wan_va/wan_va_server.py, config libero_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of LIBERO clients
@@ -1325,6 +1334,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +: "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
 +: "${LIBERO_ROOT:?set LIBERO_ROOT=<LIBERO checkout (added to PYTHONPATH)>}"
 +export LINGBOT_EVAL_CKPT
++for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
++    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
++done
 +REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
 +PY=${PY:-python}
 +TEST_NUM=${1:-50}; BENCHMARK=${2:-libero_10}
@@ -1393,11 +1405,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +# --- 2. wait until every server listens (up to 15 min) ---
 +echo "[2] waiting for the servers to load..."
 +for t in $(seq 1 180); do
-+    READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++    READY=$(grep -hE "\[server\] listening|server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 +    [ "$READY" -ge "$NUM_SERVERS" ] && break
 +    sleep 5
 +done
-+READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++READY=$(grep -hE "\[server\] listening|server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 +if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see $LOGDIR/server_*.log"; stop_servers; exit 1; fi
 +echo "    all $NUM_SERVERS servers listening"
 +
@@ -1428,9 +1440,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +trap cleanup_and_exit INT TERM
 +echo "[3] filling the pool (${#QUEUE[@]} tasks)..."
 +while [ ${#ACTIVE_PIDS[@]} -lt "$POOL_SIZE" ] && [ ${#QUEUE[@]} -gt 0 ]; do launch_next || break; sleep 2; done
-+while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do
-+    DONE_PID=""; if wait -n -p DONE_PID "${ACTIVE_PIDS[@]}"; then RC=0; else RC=$?; fi   # bash >= 5.1
-+    [ -z "$DONE_PID" ] && { echo "[pool] wait returned no pid (rc=$RC)"; break; }
++reap_one() {         # a client exited: record it, free its slot, refill from the queue
++    local DONE_PID=$1 RC=$2 D_TASK D_SLOT NMP4
 +    D_TASK=${PID_TASK[$DONE_PID]:-?}; D_SLOT=${PID_SLOT[$DONE_PID]:-?}
 +    NMP4=$(task_mp4_count "$D_TASK")
 +    if [ "$RC" -eq 0 ] && [ "$NMP4" -ge "$TEST_NUM" ]; then echo "[pool] done task $D_TASK  rollouts=$NMP4/$TEST_NUM"
@@ -1439,9 +1450,23 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +    unset "PID_TASK[$DONE_PID]" "PID_SLOT[$DONE_PID]"
 +    if server_alive "$D_SLOT"; then FREE_SLOTS+=("$D_SLOT"); else echo "[pool] server of slot $D_SLOT died; slot parked"; fi
 +    launch_next && sleep 2
-+done
++}
++if [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; }; then
++    while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do           # bash >= 5.1: wait for ANY client
++        DONE_PID=""; if wait -n -p DONE_PID "${ACTIVE_PIDS[@]}"; then RC=0; else RC=$?; fi
++        if [ -z "$DONE_PID" ]; then                     # wait returned without a pid: look for the client that is gone
++            for p in "${ACTIVE_PIDS[@]}"; do kill -0 "$p" 2>/dev/null || { DONE_PID=$p; wait "$p" 2>/dev/null; RC=$?; break; }; done
++        fi
++        if [ -n "$DONE_PID" ]; then reap_one "$DONE_PID" "$RC"; else sleep 2; fi
++    done
++else
++    while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do           # older bash: poll
++        for p in "${ACTIVE_PIDS[@]}"; do kill -0 "$p" 2>/dev/null || { wait "$p" 2>/dev/null; RC=$?; reap_one "$p" "$RC"; }; done
++        sleep 5
++    done
++fi
 +trap - INT TERM
-+echo "[pool] queue drained; incomplete tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}"
++echo "[pool] finished; incomplete tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}; still queued: ${#QUEUE[@]}"
 +
 +# --- 4. aggregate the per-task json files ---
 +echo "[4] aggregating $BENCHMARK results from $OUT_DIR"
@@ -1465,8 +1490,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +echo "DONE: $OUT_DIR/SUMMARY.txt"
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval_pool_robotwin.sh b/scripts/less_fusion/eval_pool_robotwin.sh
 --- a/scripts/less_fusion/eval_pool_robotwin.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/eval_pool_robotwin.sh	2026-11-30 01:01:49
-@@ -0,0 +1,163 @@
++++ b/scripts/less_fusion/eval_pool_robotwin.sh	2026-11-30 15:36:14
+@@ -0,0 +1,166 @@
 +#!/bin/bash
 +# LingBot-VA x RoboTwin 2.0 evaluation pool (the paper's RoboTwin numbers): one resident policy server per GPU
 +# (wan_va/wan_va_server.py, config robotwin_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of RoboTwin
@@ -1487,6 +1512,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +: "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
 +: "${ROBOTWIN_ROOT:?set ROBOTWIN_ROOT=<RoboTwin 2.0 checkout>}"
 +export LINGBOT_EVAL_CKPT ROBOTWIN_ROOT
++for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
++    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
++done
 +REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
 +PY=${PY:-python}
 +TEST_NUM=${1:-100}; SEED=${2:-0}; RESUME_DIR=${3:-}
@@ -1545,11 +1573,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +# --- 2. wait until every server listens (up to 15 min) ---
 +echo "[2] waiting for the servers to load..."
 +for t in $(seq 1 180); do
-+    READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++    READY=$(grep -hE "\[server\] listening|server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 +    [ "$READY" -ge "$NUM_SERVERS" ] && break
 +    sleep 5
 +done
-+READY=$(grep -h "server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
++READY=$(grep -hE "\[server\] listening|server listening" logs/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 +if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see logs/server_*.log"; stop_servers; exit 1; fi
 +echo "    all $NUM_SERVERS servers listening"
 +
@@ -1585,7 +1613,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +    local slot=$1 task=$2 port=$((START_PORT + slot)) gpu=${GPUS[$slot]}
 +    [ "${PORT_BUSY[$port]:-0}" = 1 ] && { echo "    port $port is busy, refusing to start $task"; return 1; }
 +    CUDA_VISIBLE_DEVICES=$gpu PYTHONWARNINGS=ignore::UserWarning XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 \
-+        "$PY" -m evaluation.robotwin.eval_polict_client_openpi --config policy/ACT/deploy_policy.yml \
++        timeout -k 60 "${CLIENT_TIMEOUT:-14400}" "$PY" -m evaluation.robotwin.eval_polict_client_openpi --config policy/ACT/deploy_policy.yml \
 +        --overrides --task_name "$task" --task_config "$TASK_CONFIG" --train_config_name 0 \
 +        --model_name 0 --ckpt_setting 0 --seed "$SEED" --policy_name ACT --save_root "$SAVE_ROOT" \
 +        --video_guidance_scale 5 --action_guidance_scale 1 --test_num "$TEST_NUM" --port "$port" \
@@ -1632,8 +1660,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/eval
 +echo "DONE: $RESULT_DIR/SUMMARY.txt"
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_libero.sh	2026-11-30 01:01:49
-@@ -0,0 +1,29 @@
++++ b/scripts/less_fusion/train_libero.sh	2026-11-30 15:36:14
+@@ -0,0 +1,32 @@
 +#!/bin/bash
 +# LingBot-VA x LIBERO (paper Table 3): train one arm of the paper with the libero_fusion_train config. Per suite:
 +#   Dense          : LIBERO-Long = the released robbyant/lingbot-va-posttrain-libero-long checkpoint, evaluated as is.
@@ -1655,6 +1683,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +FUSION=${1:?dense|early|random}; SAVE_ROOT=${2:?save_root}; GPUS=${3:-0,1,2,3,4,5,6,7}
 +: "${LINGBOT_DATASET:?set LINGBOT_DATASET=<LeRobot dataset root with latents/ and empty_emb.pt>}"
 +: "${LINGBOT_INIT:?set LINGBOT_INIT=<checkpoint dir whose transformer/ provides the initial weights>}"
++for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
++    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
++done
 +cd "$(dirname "$0")/../.."   # repo root
 +export LINGBOT_FUSION=$FUSION CUDA_VISIBLE_DEVICES=$GPUS TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 +NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l | tr -d ' ')
@@ -1665,14 +1696,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +    -m wan_va.train --config-name libero_fusion_train --save-root "$SAVE_ROOT"
 diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 01:01:49
-@@ -0,0 +1,26 @@
++++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 15:36:14
+@@ -0,0 +1,29 @@
 +#!/bin/bash
 +# LingBot-VA x RoboTwin 2.0 (paper Table 2): train one arm of the paper with the robotwin_fusion_train config.
 +#   Dense          : the released robbyant/lingbot-va-posttrain-robotwin checkpoint, evaluated as is (nothing to train).
 +#   early / random : 50k optimizer updates from that checkpoint's weights under the mask. Effective batch 64 =
 +#                    8 GPUs x batch 1 x 8 accumulation steps; AdamW lr 1e-5, betas (0.9, 0.95), weight decay 0.1,
-+#                    10 warm-up steps (the upstream post-training recipe; see wan_va/configs/less_fusion.py).
++#                    10 warm-up steps (upstream optimizer settings; 8-step accumulation per the paper).
 +# Data: robbyant/robotwin-clean-and-aug-lerobot (upstream README, "Data Preparation").
 +#
 +# usage: LINGBOT_DATASET=<dataset root> LINGBOT_INIT=<checkpoint dir> \
@@ -1685,6 +1716,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +FUSION=${1:?dense|early|random}; SAVE_ROOT=${2:?save_root}; GPUS=${3:-0,1,2,3,4,5,6,7}
 +: "${LINGBOT_DATASET:?set LINGBOT_DATASET=<LeRobot dataset root with latents/ and empty_emb.pt>}"
 +: "${LINGBOT_INIT:?set LINGBOT_INIT=<checkpoint dir whose transformer/ provides the initial weights>}"
++for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
++    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
++done
 +cd "$(dirname "$0")/../.."   # repo root
 +export LINGBOT_FUSION=$FUSION CUDA_VISIBLE_DEVICES=$GPUS TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 +NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l | tr -d ' ')
@@ -2056,8 +2090,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/__init__.
 +}
 diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/less_fusion.py b/wan_va/configs/less_fusion.py
 --- a/wan_va/configs/less_fusion.py	1969-12-31 16:00:00
-+++ b/wan_va/configs/less_fusion.py	2026-11-30 01:01:49
-@@ -0,0 +1,87 @@
++++ b/wan_va/configs/less_fusion.py	2026-11-30 15:36:14
+@@ -0,0 +1,92 @@
 +"""Configs for the paper's LingBot-VA arms ("Less Fusion, Same Action") on RoboTwin 2.0 and LIBERO.
 +
 +Everything that changes between runs comes from environment variables, so one training config and one evaluation
@@ -2094,21 +2128,26 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/less_fusi
 +FUSION_MODES = ("dense", "early", "random")
 +
 +
++def _env_int(name, default):
++    value = os.environ.get(name)
++    if value in (None, ""):
++        return default
++    try:
++        return int(value)
++    except ValueError as e:
++        raise ValueError(f"{name} must be an integer, got {value!r}") from e
++
++
 +def fusion_fields():
 +    """layer_cutoff / pruning_mode / random_seed (the model's config keys) for the pattern named by the environment."""
 +    mode = os.environ.get("LINGBOT_FUSION", "dense").strip().lower()
 +    if mode not in FUSION_MODES:
 +        raise ValueError(f"LINGBOT_FUSION must be one of {FUSION_MODES}, got {mode!r}")
 +    return dict(
-+        layer_cutoff=int(os.environ.get("LINGBOT_FUSION_LAYERS", "15")) if mode == "early" else None,
++        layer_cutoff=_env_int("LINGBOT_FUSION_LAYERS", 15) if mode == "early" else None,
 +        pruning_mode="random" if mode == "random" else "none",
-+        random_seed=int(os.environ.get("LINGBOT_RANDOM_SEED", "42")),
++        random_seed=_env_int("LINGBOT_RANDOM_SEED", 42),
 +    )
-+
-+
-+def _env_int(name, default):
-+    value = os.environ.get(name)
-+    return default if value in (None, "") else int(value)
 +
 +
 +def _train_cfg(base, name, grad_accum, num_steps, save_interval):
@@ -2147,7 +2186,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/configs/less_fusi
 +libero_fusion_eval_cfg = _eval_cfg(va_libero_cfg, 'Config: VA libero eval (less fusion)')
 diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/check_libero_lerobot.py b/wan_va/dataset/check_libero_lerobot.py
 --- a/wan_va/dataset/check_libero_lerobot.py	1969-12-31 16:00:00
-+++ b/wan_va/dataset/check_libero_lerobot.py	2026-11-30 01:55:30
++++ b/wan_va/dataset/check_libero_lerobot.py	2026-11-30 15:36:14
 @@ -0,0 +1,141 @@
 +#!/usr/bin/env python
 +"""Check a LIBERO dataset produced by libero_hdf5_to_lerobot.py.
@@ -2216,7 +2255,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/check_lib
 +            T, V, Fn = d["end_frame"] - d["start_frame"], d["video_num_frames"], d["latent_num_frames"]
 +            if V != ((T - 1) // 4) * 4 + 1 or Fn != (V - 1) // 4 + 1 or len(d["frame_ids"]) != V:
 +                problems.append(f"ep{ep} {cam}: frame geometry T={T} V={V} F={Fn} frame_ids={len(d['frame_ids'])}")
-+            if tuple(lat.shape) != (Fn * d["latent_height"] * d["latent_width"], 48) or lat.dtype != torch.float32:
++            if tuple(lat.shape) != (Fn * d["latent_height"] * d["latent_width"], 48) or d["latent"].dtype != torch.bfloat16:
 +                problems.append(f"ep{ep} {cam}: latent shape {tuple(lat.shape)}")
 +            if not torch.isfinite(lat).all():
 +                problems.append(f"ep{ep} {cam}: NaN/Inf in latent")
@@ -2641,7 +2680,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/dataset/libero_hd
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py b/wan_va/modules/model.py
 --- a/wan_va/modules/model.py	2026-04-28 23:34:14
-+++ b/wan_va/modules/model.py	2026-11-30 01:02:47
++++ b/wan_va/modules/model.py	2026-11-30 15:42:14
 @@ -28,15 +28,25 @@
  
  try:
@@ -2683,7 +2722,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
 +    # AND a (q_expert, kv_expert) keep decision from random_keep[layer]. ALL 30 layers (not just
 +    # back-half), unlike layercut. None/empty when pruning_mode != 'random' -> no-op.
 +    attention_mask_random: ClassVar[dict] = {}
-+    # pruning_mode is shared globally (set once by model __init__): 'none'|'layercut'|'random'.
++    # pruning_mode is shared globally (set once by model __init__): 'none'|'random' (early-layer fusion is the separate layer_cutoff).
 +    # random_keep is the [num_layers, 2, 2] bool table keep[layer, q_expert, kv_expert]
 +    # (expert: 0=video, 1=action); same table used by train (here) and eval (WanAttention).
 +    pruning_mode: ClassVar[str] = 'none'
@@ -2763,8 +2802,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
 +            FlexAttnFunc.attention_mask_cut = block_mask_cut
 +
 +        # random-cutoff: build a per-layer mask for ALL num_layers layers, each = full mask AND that
-+        # layer's (q_expert,kv_expert) keep (random_keep[L]) OR-self. ALL layers (unlike layercut's
-+        # back-half only). Optimization: random_keep[L] is a 2x2 table -> at most 4 distinct patterns
++        # layer's (q_expert,kv_expert) keep (random_keep[L]) OR-self. ALL layers (unlike layer_cutoff's
++        # late layers only). Optimization: random_keep[L] is a 2x2 table -> at most 4 distinct patterns
 +        # across 30 layers, so compile once per distinct 4-bit signature and reuse -> <=4 compiles, not 30.
 +        if build_random and FlexAttnFunc.random_keep is not None:
 +            si = seq_ids.long().to(device)
@@ -2899,7 +2938,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
      def _get_mask_mod(seq_ids, frame_ids, noise_ids, window_size):
          def seq_mask(
              b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
-@@ -297,18 +475,49 @@
+@@ -287,6 +465,7 @@
+ 
+ 
+ class WanAttention(torch.nn.Module):
++    _warned_no_cache = False   # one-time warning, see forward()
+ 
+     def __init__(
+         self,
+@@ -297,18 +476,49 @@
          dropout=0.0,
          cross_attention_dim_head=None,
          attn_mode='torch',
@@ -2909,8 +2956,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          super().__init__()
 +        # layercut (eval): store layer info so WanAttention.forward (the torch/KV-cache eval
 +        # path, NOT FlexAttnFunc) can re-apply the back-half cut mask at inference. The cut mask
-+        # is forward-time (not baked into weights); without re-applying it eval is the noprune
-+        # trap (full attention over pruned weights). See the use_cut branch in forward().
++        # is forward-time (not baked into weights); without re-applying it the checkpoint
++        # runs as dense (full attention over weights trained under the cut). See the use_cut branch in forward().
 +        self.attn_mode = attn_mode
 +        self.layer_idx = layer_idx
 +        self.layer_cutoff = layer_cutoff
@@ -2931,13 +2978,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
              )
 +        # Fool-proof guard: layercut cut mask can only be re-applied on the torch (custom_sdpa)
 +        # path. If someone runs a layercut ckpt under flashattn for self-attn, the mask is
-+        # silently NOT applied -> noprune trap. flex is fine (train path builds attention_mask_cut).
++        # silently not applied. flex is fine (train path builds attention_mask_cut).
 +        if (layer_cutoff is not None) and (attn_mode == 'flashattn') \
 +                and (cross_attention_dim_head is None):
 +            import warnings
 +            warnings.warn(
 +                f"[layercut] layer_cutoff={layer_cutoff} but attn_mode='flashattn' cannot apply "
-+                f"the forward-time cut mask -> eval silently degrades to the noprune trap! "
++                f"the forward-time cut mask -> the checkpoint silently runs as dense! "
 +                f"layercut eval must use attn_mode='torch'.")
 +        # Same fool-proof guard for random-cutoff: only the torch path applies the random additive mask.
 +        if (FlexAttnFunc.pruning_mode == 'random') and (attn_mode == 'flashattn') \
@@ -2945,12 +2992,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
 +            import warnings
 +            warnings.warn(
 +                "[random-cutoff] pruning_mode='random' but attn_mode='flashattn' cannot apply "
-+                "the forward-time random mask -> eval silently degrades to the noprune trap! "
++                "the forward-time random mask -> the checkpoint silently runs as dense! "
 +                "random-cutoff eval must use attn_mode='torch'.")
  
          self.inner_dim = dim_head * heads
          self.heads = heads
-@@ -361,6 +570,10 @@
+@@ -361,6 +571,10 @@
              torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
              "is_pred":
              torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
@@ -2961,7 +3008,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          }
  
      def allocate_slots(self, cache_name, key_size):
-@@ -393,7 +606,7 @@
+@@ -393,7 +607,7 @@
          else:
              return torch.tensor(0, device=ids.device, dtype=ids.dtype)
  
@@ -2970,7 +3017,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          cache = self.attn_caches[cache_name]
  
          key_size = key.shape[1]
-@@ -406,6 +619,7 @@
+@@ -406,6 +620,7 @@
          cache['mask'][slots] = True
          cache['id'][slots] = new_id
          cache['is_pred'][slots] = is_pred
@@ -2978,7 +3025,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          return slots
  
      def restore_cache(self, cache_name, slots):
-@@ -419,6 +633,7 @@
+@@ -419,6 +634,7 @@
          rotary_emb,
          update_cache=0,
          cache_name='pos',
@@ -2986,11 +3033,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
      ):
          kv_cache = self.attn_caches[
              cache_name] if (self.attn_caches is not None) and (cache_name in self.attn_caches) else None
-@@ -440,11 +655,13 @@
+@@ -440,11 +656,18 @@
              query = apply_rotary_emb(query, rotary_emb)
              key = apply_rotary_emb(key, rotary_emb)
          slots = None
 +        attn_mask = None
++        if (kv_cache is None or kv_cache['k'] is None) and self.attn_mode == 'torch' and \
++                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache:
++            WanAttention._warned_no_cache = True
++            warnings.warn("[fusion] attention called without a KV cache: the fusion pattern is applied only in the cached "
++                    "(autoregressive) path, this forward runs as dense")
          if kv_cache is not None and kv_cache['k'] is not None:
              slots = self.update_cache(cache_name,
                                        key,
@@ -3001,7 +3053,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
              key_pool = self.attn_caches[cache_name]['k']
              value_pool = self.attn_caches[cache_name]['v']
              mask = self.attn_caches[cache_name]['mask']
-@@ -452,8 +669,56 @@
+@@ -452,8 +675,56 @@
              key = key_pool[:, valid]
              value = value_pool[:, valid]
  
@@ -3020,7 +3072,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
 +            # allows (the SAME table train used). q_expert = action_mode (this forward), per-slot
 +            # kv_expert from cache. NaN soft-guard: any query row left all-(-inf) (e.g. first chunk,
 +            # the kept kv-expert not yet in cache) falls back to its own block (slots = current chunk),
-+            # which is always present. Mirrors train's expert_keep_or_self (self always allowed).
++            # which is always present. (self is kept only as the fallback described below.)
 +            use_random = (not self.is_cross) and (FlexAttnFunc.pruning_mode == 'random') \
 +                and (FlexAttnFunc.random_keep is not None) and (self.layer_idx is not None) \
 +                and (self.attn_mode == 'torch')
@@ -3059,7 +3111,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          if update_cache == 0:
              if kv_cache is not None and kv_cache['k'] is not None:
                  self.restore_cache(cache_name, slots)
-@@ -475,11 +740,13 @@
+@@ -475,11 +746,13 @@
          cross_attn_norm=False,
          eps=1e-6,
          attn_mode: str = "flashattn",
@@ -3074,7 +3126,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          self.norm1 = FP32LayerNorm(dim, eps, elementwise_affine=False)
          self.attn1 = WanAttention(
              dim=dim,
-@@ -488,6 +755,8 @@
+@@ -488,6 +761,8 @@
              eps=eps,
              cross_attention_dim_head=None,
              attn_mode=attn_mode,
@@ -3083,7 +3135,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          )
  
          # 2. Cross-attention
-@@ -520,6 +789,7 @@
+@@ -520,6 +795,7 @@
          rotary_emb,
          update_cache=0,
          cache_name='pos',
@@ -3091,7 +3143,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
      ) -> torch.Tensor:
          temb_scale_shift_table = self.scale_shift_table[None] + temb.float()
          shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = \
-@@ -539,7 +809,8 @@
+@@ -539,7 +815,8 @@
                                   norm_hidden_states,
                                   rotary_emb,
                                   update_cache=update_cache,
@@ -3101,7 +3153,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          hidden_states = (hidden_states.float() +
                           attn_output * gate_msa).type_as(hidden_states)
  
-@@ -610,12 +881,26 @@
+@@ -610,12 +887,26 @@
                   eps=1e-06,
                   rope_max_seq_len=1024,
                   pos_embed_seq_len=None,
@@ -3129,7 +3181,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          self.num_attention_heads = num_attention_heads
          self.attention_head_dim = attention_head_dim
          inner_dim = num_attention_heads * attention_head_dim
-@@ -640,7 +925,9 @@
+@@ -640,7 +931,9 @@
                                  num_attention_heads,
                                  cross_attn_norm,
                                  eps,
@@ -3140,7 +3192,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
          ])
  
          self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
-@@ -762,13 +1049,16 @@
+@@ -762,13 +1055,16 @@
                        condition_action_hidden_states.shape[1],
                        padded_length]
  
@@ -3161,7 +3213,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
                                 )
  
          for block in self.blocks:
-@@ -863,7 +1153,8 @@
+@@ -863,7 +1159,8 @@
                                           timestep_proj,
                                           rotary_emb,
                                           update_cache=update_cache,
@@ -3173,8 +3225,27 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/modules/model.py 
                                   'b l n c -> b n l c').chunk(2, dim=1)
 diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va/train.py
 --- a/wan_va/train.py	2026-04-28 23:34:14
-+++ b/wan_va/train.py	2026-11-30 01:02:47
-@@ -85,8 +85,23 @@
++++ b/wan_va/train.py	2026-11-30 15:36:14
+@@ -78,6 +78,18 @@
+             transformer_path = os.path.join(config.resume_from, 'transformer')
+             if config.rank == 0:
+                 logger.info(f"Resuming from checkpoint: {transformer_path}")
++            # The fusion pattern comes from the environment (LINGBOT_FUSION*) and would override the checkpoint's
++            # transformer/config.json: refuse to resume under a different pattern than the one the run was trained with.
++            import json
++            with open(os.path.join(transformer_path, 'config.json')) as f:
++                ckpt_cfg = json.load(f)
++            want = {'layer_cutoff': getattr(config, 'layer_cutoff', None), 'pruning_mode': getattr(config, 'pruning_mode', 'none')}
++            have = {'layer_cutoff': ckpt_cfg.get('layer_cutoff'), 'pruning_mode': ckpt_cfg.get('pruning_mode', 'none')}
++            if want['pruning_mode'] == 'random':
++                want['random_seed'], have['random_seed'] = getattr(config, 'random_seed', 42), ckpt_cfg.get('random_seed', 42)
++            if want != have:
++                raise ValueError(f"[fusion] resume mismatch: the checkpoint was trained with {have} but the environment "
++                                 f"(LINGBOT_FUSION / LINGBOT_FUSION_LAYERS / LINGBOT_RANDOM_SEED) gives {want}")
+         else:
+             transformer_path = os.path.join(config.wan22_pretrained_model_name_or_path, 'transformer')
+ 
+@@ -85,8 +97,23 @@
              transformer_path,
              torch_dtype=torch.float32,
              torch_device='cpu',
@@ -3193,13 +3264,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
 +            keep = FlexAttnFunc.random_keep
 +            keep_desc = "None" if keep is None else f"kept {int(keep.sum())}/{keep.numel()} (q_expert, kv_expert) pairs"
 +            logger.info(f"[fusion] layer_cutoff={self.transformer.config.layer_cutoff} "
-+                        f"pruning_mode={FlexAttnFunc.pruning_mode} random_seed={self.transformer.config.random_seed} "
++                        f"pruning_mode={FlexAttnFunc.pruning_mode} random_seed={self.transformer.config.random_seed if FlexAttnFunc.pruning_mode == 'random' else '-'} "
 +                        f"| layers restricted to their own block: {len(cut_layers)}/{len(self.transformer.blocks)} "
 +                        f"| random_keep={keep_desc} | init={transformer_path}")
  
          logger.info("Setting up activation checkpointing ...")
          apply_ac(self.transformer)
-@@ -103,6 +118,16 @@
+@@ -103,6 +130,16 @@
          self.transformer.train()
          self.transformer.requires_grad_(True)
  
@@ -3216,7 +3287,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
          # Optimizer
          self.optimizer = torch.optim.AdamW(
              [p for p in self.transformer.parameters() if p.requires_grad],
-@@ -145,8 +170,11 @@
+@@ -145,8 +182,11 @@
  
          self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
          self.train_loader_iter = None
@@ -3230,7 +3301,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
      
      def _get_next_batch(self):
          """Get next batch from iterator, reset if epoch is finished."""
-@@ -336,11 +364,15 @@
+@@ -336,11 +376,15 @@
                  options=StateDictOptions(full_state_dict=True, cpu_offload=True),
              )
              state_dict_bf16 = {k: v.to(torch.bfloat16) for k, v in state_dict.items()}
@@ -3250,7 +3321,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
              # Only rank 0 saves the checkpoint
              if self.config.rank == 0:
                  checkpoint_dir = self.save_dir / f"checkpoint_step_{self.step}"
-@@ -364,15 +396,21 @@
+@@ -364,15 +408,21 @@
                  with open(config_file, 'w') as f:
                      json.dump(config_dict, f, indent=2)
  
@@ -3280,7 +3351,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
                  logger.info(f"Checkpoint saved successfully at step {self.step}")
  
              # Synchronize all processes after saving
-@@ -388,8 +426,34 @@
+@@ -388,8 +438,34 @@
              if dist.is_initialized():
                  dist.barrier()
  
@@ -3316,7 +3387,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
          checkpoint_dir = Path(checkpoint_path)
          training_state_path = checkpoint_dir / "training_state.pt"
  
-@@ -404,6 +468,23 @@
+@@ -404,6 +480,23 @@
          # All ranks load the training state directly
          training_state = torch.load(training_state_path, map_location='cpu', weights_only=False)
  
@@ -3340,7 +3411,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
          # All ranks load optimizer state (required for FSDP)
          set_optimizer_state_dict(
              self.transformer, self.optimizer,
-@@ -411,6 +492,22 @@
+@@ -411,6 +504,22 @@
              options=StateDictOptions(full_state_dict=True, strict=False)
          )
          self.step = training_state.get('step', 0)
@@ -3363,9 +3434,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/train.py b/wan_va
  
          if self.config.rank == 0:
              logger.info(f"Training state loaded, resuming from step {self.step}")
+diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/utils/sever_utils.py b/wan_va/utils/sever_utils.py
+--- a/wan_va/utils/sever_utils.py	2026-04-28 23:34:14
++++ b/wan_va/utils/sever_utils.py	2026-11-30 15:36:14
+@@ -69,6 +69,7 @@
+     if local_rank == 0:
+         dist_model = DistributedModelWrapper(model, local_rank=local_rank)
+         model_server = WebsocketPolicyServer(dist_model, host=host, port=port)
++        logger.info(f"[server] listening on {host}:{port}")   # the evaluation pools wait for this line
+         model_server.serve_forever()
+ 
+         cmd = torch.tensor(
 diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/wan_va_server.py b/wan_va/wan_va_server.py
 --- a/wan_va/wan_va_server.py	2026-04-28 23:34:14
-+++ b/wan_va/wan_va_server.py	2026-11-30 01:02:47
++++ b/wan_va/wan_va_server.py	2026-11-30 15:36:14
 @@ -47,6 +47,7 @@
          self.dtype = job_config.param_dtype
          self.device = torch.device(f"cuda:{job_config.local_rank}")
@@ -3381,7 +3463,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/wan_va/wan_va_server.py 
 +        # The fusion pattern (layer_cutoff / pruning_mode / random_seed) is restored from transformer/config.json; log it
 +        # from the loaded model: the mask is applied at forward time, so this line is the evidence that it is active.
 +        cfg = self.transformer.config
-+        logger.info(f"[fusion] layer_cutoff={cfg.layer_cutoff} pruning_mode={cfg.pruning_mode} random_seed={cfg.random_seed} "
++        logger.info(f"[fusion] layer_cutoff={cfg.layer_cutoff} pruning_mode={cfg.pruning_mode} random_seed={cfg.random_seed if cfg.pruning_mode == 'random' else '-'} "
 +              f"(from {job_config.wan22_pretrained_model_name_or_path})")
          shard_fn = shard_model
          self.transformer = _configure_model(model=self.transformer,

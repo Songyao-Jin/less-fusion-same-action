@@ -78,6 +78,18 @@ class Trainer:
             transformer_path = os.path.join(config.resume_from, 'transformer')
             if config.rank == 0:
                 logger.info(f"Resuming from checkpoint: {transformer_path}")
+            # The fusion pattern comes from the environment (LINGBOT_FUSION*) and would override the checkpoint's
+            # transformer/config.json: refuse to resume under a different pattern than the one the run was trained with.
+            import json
+            with open(os.path.join(transformer_path, 'config.json')) as f:
+                ckpt_cfg = json.load(f)
+            want = {'layer_cutoff': getattr(config, 'layer_cutoff', None), 'pruning_mode': getattr(config, 'pruning_mode', 'none')}
+            have = {'layer_cutoff': ckpt_cfg.get('layer_cutoff'), 'pruning_mode': ckpt_cfg.get('pruning_mode', 'none')}
+            if want['pruning_mode'] == 'random':
+                want['random_seed'], have['random_seed'] = getattr(config, 'random_seed', 42), ckpt_cfg.get('random_seed', 42)
+            if want != have:
+                raise ValueError(f"[fusion] resume mismatch: the checkpoint was trained with {have} but the environment "
+                                 f"(LINGBOT_FUSION / LINGBOT_FUSION_LAYERS / LINGBOT_RANDOM_SEED) gives {want}")
         else:
             transformer_path = os.path.join(config.wan22_pretrained_model_name_or_path, 'transformer')
 
@@ -99,7 +111,7 @@ class Trainer:
             keep = FlexAttnFunc.random_keep
             keep_desc = "None" if keep is None else f"kept {int(keep.sum())}/{keep.numel()} (q_expert, kv_expert) pairs"
             logger.info(f"[fusion] layer_cutoff={self.transformer.config.layer_cutoff} "
-                        f"pruning_mode={FlexAttnFunc.pruning_mode} random_seed={self.transformer.config.random_seed} "
+                        f"pruning_mode={FlexAttnFunc.pruning_mode} random_seed={self.transformer.config.random_seed if FlexAttnFunc.pruning_mode == 'random' else '-'} "
                         f"| layers restricted to their own block: {len(cut_layers)}/{len(self.transformer.blocks)} "
                         f"| random_keep={keep_desc} | init={transformer_path}")
 

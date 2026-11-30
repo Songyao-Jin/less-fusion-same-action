@@ -5,14 +5,17 @@
 #   Sparse arms     : FUSION=early|random,  INIT = <dense reference>/200000 (weights only; optimizer and schedule restart)
 #
 # Recipe (paper Tables 12/13): 200k steps, global batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95),
-# weight decay 1e-10, grad clip 1.0, fp32 master weights + bf16 autocast, no EMA, seed 42.
+# weight decay 1e-10, grad clip 1.0, fp32 master weights + bf16 autocast, no EMA. The config's own defaults are the
+# RoboTwin leaderboard protocol; the flags passed below set the paper's recipe.
 #
 # usage: INIT=<weights dir> bash scripts/less_fusion/train_robotwin.sh <dense|early|random> <exp_name> [steps=200000] [gpus=0,1,2,3,4,5,6,7]
 # env:   INIT               (required) directory containing model.safetensors to start from
 #        HF_LEROBOT_HOME    LeRobot root holding robotwin2.0/ (openpi default: ~/.cache/huggingface/lerobot)
 #        PI05_FUSION_LAYERS early: number of layers that keep cross-expert attention (default 9 = early-half fusion)
-#        PI05_RANDOM_SEED   random: seed of the mask (default 42); a different seed is a different mask
-#        OPENPI_GRAD_ACCUM  micro-batches per optimizer step: batch 128 = 8 GPUs x 16 x 1 on B200/H200, 8 x 8 x 2 on 80 GB H100
+#        PI05_RANDOM_SEED   random: seed of the mask; a different seed is a different mask
+#        OPENPI_GRAD_ACCUM  micro-batches per optimizer step: batch 128 = 8 GPUs x 16 x 1 on 141 GB cards; raise it on smaller cards
+#        OPENPI_RANK8_TWEAKS 0 here: no TF32 / cudnn.benchmark / DDP static_graph at 8 ranks, as in the paper's RoboTwin arms
+#        SAVE_INTERVAL      checkpoint every N steps (default 5000; a checkpoint is ~40 GB); WANDB_FLAGS (default --no-wandb-enabled)
 #        OPENPI_NUM_WORKERS dataloader workers per rank (default 8); PYTHON (default python); RESUME=1 to continue <exp_name>
 set -euo pipefail
 FUSION=${1:?dense|early|random}; EXP=${2:?exp_name}; STEPS=${3:-200000}; GPUS=${4:-0,1,2,3,4,5,6,7}

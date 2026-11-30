@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""LIBERO evaluation for Motus (in-process; ported from InternVLA-A1's
-evaluation/LIBERO/inference_libero_eval.py so both models share ONE protocol).
+"""LIBERO evaluation for Motus (in-process; the same protocol as the InternVLA-A1 evaluator of this repository).
 
-Protocol (OpenVLA-OFT / A1.5 / our A1 harness):
+Protocol (OpenVLA-OFT / InternVLA-A1.5 parity):
   * suites libero_spatial / libero_object / libero_goal / libero_10,
     max steps 220 / 280 / 300 / 520, 10 dummy steps ([0]*6+[-1]) first,
   * OffScreenRenderEnv 256x256, env.seed(seed) once per task, seed 7,
@@ -14,7 +13,7 @@ Protocol (OpenVLA-OFT / A1.5 / our A1 harness):
   * Motus predicts a 32-action chunk; execute `replan_steps` (default 8) then re-plan,
   * gripper sign-binarized (+1 close / -1 open) -- lerobot/libero stores raw +-1.
 
-Outputs (same schema as the A1 harness so the same aggregator / watcher work):
+Outputs (same schema as the InternVLA-A1 evaluator):
   <output_root>/eval_libero_<timestamp>[_<tag>]/
     results.jsonl, errors.jsonl, summary.json, run_meta*.json, <suite>/NN_<task>/{success,failure}_kk.mp4
 """

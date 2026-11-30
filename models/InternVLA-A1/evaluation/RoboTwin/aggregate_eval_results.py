@@ -23,6 +23,11 @@ def aggregate(results_jsonl: Path) -> dict:
             if not line:
                 continue
             entries.append(json.loads(line))
+    # Entries without rollouts (crashed pairs written by older versions) must not enter the averages.
+    skipped = [e for e in entries if e.get("error") or int(e.get("test_num", 0)) <= 0]
+    if skipped:
+        print(f"WARNING: {len(skipped)} entries without rollouts excluded from the averages", file=sys.stderr)
+        entries = [e for e in entries if not (e.get("error") or int(e.get("test_num", 0)) <= 0)]
 
     # Group by task_config
     per_config: dict[str, list[dict]] = {}
@@ -50,6 +55,7 @@ def aggregate(results_jsonl: Path) -> dict:
 
     return {
         "num_entries": len(entries),
+        "num_skipped": len(skipped),
         "config_means": config_means,
         "overall_mean": overall_mean,
         "per_config": per_config_task_lists,

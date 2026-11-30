@@ -69,6 +69,7 @@ def run_async_server_mode(model, local_rank, host, port):
     if local_rank == 0:
         dist_model = DistributedModelWrapper(model, local_rank=local_rank)
         model_server = WebsocketPolicyServer(dist_model, host=host, port=port)
+        logger.info(f"[server] listening on {host}:{port}")   # the evaluation pools wait for this line
         model_server.serve_forever()
 
         cmd = torch.tensor(

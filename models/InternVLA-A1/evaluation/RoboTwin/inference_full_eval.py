@@ -4,8 +4,8 @@
 Loads the policy once, re-applies the fusion mask the checkpoint was trained with (--args.fusion dense | early |
 random, see lerobot.policies.InternVLA_A1_3B.fusion_mask) and iterates over (task_config, task_idx) pairs with the
 rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
-30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable) and
-summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
+30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
+crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
 """
 import json
 import sys
@@ -25,7 +25,6 @@ import tyro
 # Reuse from the standard inference script (it imports the RoboTwin world: run inside third_party/RoboTwin)
 # ---------------------------------------------------------------------------
 from inference import (
-    ROOT_PATH,
     TASK_NAMES,
     build_task_args,
     class_decorator,
@@ -362,6 +361,8 @@ def main(args: InferenceArgs):
                     except json.JSONDecodeError as e:
                         print(f"WARN: skipping corrupt line {ln_no} in {results_path}: {e}")
                         continue
+                    if entry.get("error") or int(entry.get("test_num", 0)) <= 0:
+                        continue   # a crashed pair recorded by an older version: retry it
                     done_keys.add((entry["task_config"], int(entry["task_idx"])))
         print(f"RESUME: reusing {run_dir} ({len(done_keys)} entries already done)")
     else:
@@ -411,7 +412,8 @@ def main(args: InferenceArgs):
         iter_pairs = [(c, i) for c in args.task_configs for i in args.task_indices]
     total_jobs = len(iter_pairs)
     job_i = 0
-    with open(results_path, "a", buffering=1) as results_f:
+    errors_path = run_dir / "errors.jsonl"
+    with open(results_path, "a", buffering=1) as results_f, open(errors_path, "a", buffering=1) as errors_f:
         for task_config, task_idx in iter_pairs:
             job_i += 1
             task_name = TASK_NAMES[task_idx]
@@ -445,16 +447,17 @@ def main(args: InferenceArgs):
                     "success_rate": (suc / n) if n > 0 else 0.0,
                 }
             except Exception as e:
+                # A crashed pair goes to errors.jsonl, not results.jsonl: it must not count as done (resume retries it)
+                # and must not enter the averages.
                 logging.exception(f"Rollout crashed for {task_config}/{task_name}: {e}")
-                entry = {
+                errors_f.write(json.dumps({
                     "task_config": task_config,
                     "task_idx": task_idx,
                     "task_name": task_name,
-                    "suc": 0,
-                    "test_num": 0,
-                    "success_rate": 0.0,
                     "error": str(e),
-                }
+                    "timestamp": timestamp,
+                }) + "\n")
+                continue
 
             results_f.write(json.dumps(entry) + "\n")
             results_f.flush()

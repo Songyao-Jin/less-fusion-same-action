@@ -137,11 +137,12 @@ The paper's three variants are the same three settings in every code base:
 | Early-half fusion | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `--fusion early --fusion_layers 14` | `--fusion early --fusion_layers 15` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` |
 | Random (ρ = 0.5) | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` | `--fusion random --random_seed <seed>` | `--fusion random --random_seed <seed>` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
-- π0.5 and LingBot-VA read the pattern from environment variables (their upstream training script and policy server
-  are reused unchanged); InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`;
+- π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command
+  lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`;
   a different seed is a different random mask.
-- Training: `models/<policy>/scripts/less_fusion/train_{robotwin,libero}.sh <dense|early|random>` reproduces the
-  paper's arms with the recipe of each policy's README.
+- Training: `models/<policy>/scripts/less_fusion/train_{robotwin,libero}.sh <early|random>` reproduces the paper's
+  sparse arms with the recipe of each policy's README; `dense` is accepted where the paper's dense reference was
+  trained here rather than taken from a released checkpoint.
 - Evaluation: the pools run the benchmarks in parallel over GPUs and resume on restart:
   `evaluation/RoboTwin/eval_pool.sh` and `evaluation/LIBERO/eval_pool_libero.sh` (InternVLA-A1),
   `inference/robotwin/Motus/eval_pool_v2.sh` and `inference/libero/eval_pool_libero.sh` (Motus),

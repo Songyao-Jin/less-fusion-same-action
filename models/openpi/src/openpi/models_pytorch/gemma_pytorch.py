@@ -243,6 +243,11 @@ class PaliGemmaWithExpertModel(nn.Module):
                 return outputs_embeds
 
             # Process all layers with gradient checkpointing if enabled
+            if attention_mask is not None and attention_mask.dim() == 5 and attention_mask.shape[0] != num_layers:
+                raise ValueError(
+                    f"fusion mask has {attention_mask.shape[0]} layer slices but the model has {num_layers} layers "
+                    "(check PI05_NUM_LAYERS)"
+                )
             for layer_idx in range(num_layers):
                 if use_gradient_checkpointing:
                     inputs_embeds = torch.utils.checkpoint.checkpoint(

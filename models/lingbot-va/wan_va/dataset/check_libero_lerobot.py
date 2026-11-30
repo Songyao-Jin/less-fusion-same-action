@@ -65,7 +65,7 @@ def main():
             T, V, Fn = d["end_frame"] - d["start_frame"], d["video_num_frames"], d["latent_num_frames"]
             if V != ((T - 1) // 4) * 4 + 1 or Fn != (V - 1) // 4 + 1 or len(d["frame_ids"]) != V:
                 problems.append(f"ep{ep} {cam}: frame geometry T={T} V={V} F={Fn} frame_ids={len(d['frame_ids'])}")
-            if tuple(lat.shape) != (Fn * d["latent_height"] * d["latent_width"], 48) or lat.dtype != torch.float32:
+            if tuple(lat.shape) != (Fn * d["latent_height"] * d["latent_width"], 48) or d["latent"].dtype != torch.bfloat16:
                 problems.append(f"ep{ep} {cam}: latent shape {tuple(lat.shape)}")
             if not torch.isfinite(lat).all():
                 problems.append(f"ep{ep} {cam}: NaN/Inf in latent")

@@ -10,8 +10,8 @@
 #
 # Usage:
 #   bash eval_pool_v2.sh                          # uses paths_config.yml
-#   bash eval_pool_v2.sh paths_config.l40s.yml    # per-machine config
-#   PATHS_CONFIG=paths_config.l40s.yml bash eval_pool_v2.sh
+#   bash eval_pool_v2.sh paths_config.<machine>.yml    # per-machine config
+#   PATHS_CONFIG=paths_config.<machine>.yml bash eval_pool_v2.sh
 #
 # Config file resolution (first match wins):
 #   1. $1 (first positional arg)
@@ -102,13 +102,14 @@ TEST_NUM=$(yaml_get_from "$RUN_CFG_FILE" test_num)
 TASKS_PER_WORKER=$(yaml_get_from "$RUN_CFG_FILE" tasks_per_worker)
 TAG=$(yaml_get_from "$RUN_CFG_FILE" tag)
 
-# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py).
-FUSION=$(yaml_get_from "$CONFIG_FILE" fusion)
-FUSION_LAYERS=$(yaml_get_from "$CONFIG_FILE" fusion_layers)
-RANDOM_SEED=$(yaml_get_from "$CONFIG_FILE" random_seed)
+# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py). Read from the
+# run snapshot like the other run-level settings, so a resume cannot mix masks inside one results.jsonl.
+FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
+FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
+RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)
 
 # Optional: force T5 encoder to a specific device (cpu) to save ~11GB of GPU
-# memory on tenant-crowded cards. Read into MOTUS_T5_DEVICE env var that
+# memory on shared cards. Read into MOTUS_T5_DEVICE env var that
 # deploy_policy.py picks up. Empty string -> falls through to default (GPU).
 T5_DEVICE=$(yaml_get_from "$CONFIG_FILE" t5_device)
 
@@ -305,7 +306,7 @@ fi
 # tasks_per_worker: "auto" -> ceil(pending / num_gpus), so each GPU runs exactly
 # ONE worker that loads the model once and processes its full slice end-to-end.
 # Avoids the failure mode where a worker dies after its batch and the launcher
-# tries to spawn a fresh worker on a GPU where a tenant has since claimed memory.
+# tries to spawn a fresh worker on a GPU whose free memory another process has since taken.
 if [ "$TASKS_PER_WORKER" = "auto" ]; then
     N_PENDING=${#PENDING_PAIRS[@]}
     N_GPUS=${#GPU_IDS[@]}
@@ -377,14 +378,10 @@ for batch_idx in "${!BATCHES[@]}"; do
         # before a hang are stuck in Python stdout buffer and never written
         # to the task log, making it impossible to tell which seed froze.
         export PYTHONUNBUFFERED=1
-        # Combat GPU fragmentation when a tenant shares the device (l40s scenario):
-        # tenant claims ~6GB; Motus needs ~40GB peak at load time. Free is technically
-        # enough (45GB - 6 = 39GB) but allocator's contiguous-chunk policy fails to
-        # find space for the T5 encoder. expandable_segments=True lets PyTorch grow
-        # segments instead of refusing — recovers some of the wasted-fragmentation
-        # gap. Inherit if caller already set it; otherwise default to True.
+        # expandable_segments=True lets PyTorch grow allocator segments instead of failing on fragmentation when
+        # the GPU is shared with another process (Motus needs ~40 GB peak at load time). Inherit if already set.
         export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
-        # T5 encoder device (cpu saves ~11GB GPU when tenant occupies the card).
+        # T5 encoder device (cpu saves ~11 GB of GPU memory).
         if [ -n "$T5_DEVICE" ]; then
             export MOTUS_T5_DEVICE="$T5_DEVICE"
         fi

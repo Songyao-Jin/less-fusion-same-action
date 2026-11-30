@@ -2,7 +2,7 @@
 """LIBERO evaluation for InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 
 In-process port of the InternVLA-A1.5 LIBERO protocol (evaluation/LIBERO of
-InternRobotics/InternVLA-A-series), driven the same way as
+Sage-PhysicalAI/InternVLA-A-series), driven the same way as
 evaluation/RoboTwin/inference_full_eval.py:
 
   * loads the policy ONCE, iterates over (suite, task_idx) pairs,
@@ -84,7 +84,6 @@ from lerobot.utils.constants import OBS_IMAGES  # noqa: E402
 
 # LIBERO / MuJoCo (headless GL backends; can be overridden before launching).
 # Imported lazily (see _libero()) so the input-construction helpers above can be
-# reused by evaluation/LIBERO/openloop_probe.py on a box without LIBERO.
 os.environ.setdefault("MUJOCO_GL", "egl")
 os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 

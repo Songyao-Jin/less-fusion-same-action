@@ -450,10 +450,9 @@ def train_loop(config: _config.TrainConfig):
     if is_main and torch.cuda.is_available():
         log_memory_usage(device, 0, "after_model_creation")
 
-    # OPENPI_RANK8_TWEAKS=0 keeps these OFF at 8+ ranks. They are NOT free: allow_tf32 changes fp32 matmul
-    # numerics and static_graph changes DDP's backward, so an 8-rank run is otherwise a different recipe from
-    # a 4-rank one. The RoboTwin baseline ran on 4 ranks (where this block never fires), so the pruned arms
-    # must run with these off to stay comparable even though they use 8 cards.
+    # OPENPI_RANK8_TWEAKS=0 keeps these OFF at 8+ ranks. They are not free: allow_tf32 changes fp32 matmul
+    # numerics and static_graph changes DDP's backward, so they make an 8-rank run a different recipe from a
+    # smaller one. The paper's RoboTwin arms ran with them off and the LIBERO arms with them on (see the launchers).
     rank8_tweaks = os.environ.get("OPENPI_RANK8_TWEAKS", "1") == "1"
     # Enable memory optimizations for large-scale training
     if world_size >= 8 and rank8_tweaks:
@@ -556,7 +555,7 @@ def train_loop(config: _config.TrainConfig):
         logging.info(
             f"Optimizer: {type(config.optimizer).__name__}, weight_decay={config.optimizer.weight_decay}, clip_norm={config.optimizer.clip_gradient_norm}"
         )
-        logging.info("EMA is not supported for PyTorch training")
+        logging.info("EMA: %s", "on (OPENPI_EMA=1)" if os.environ.get("OPENPI_EMA", "0") == "1" else "off (OPENPI_EMA=1 enables it)")
         logging.info(f"Training precision: {model_cfg.dtype}")
 
     # OPENPI_AMP=1: params + optimizer states stay fp32 (forced in main()), forward/backward run under bf16 autocast.
@@ -719,10 +718,14 @@ def train_loop(config: _config.TrainConfig):
 def main():
     init_logging()
     config = _config.cli()
+    # Fail fast on a mistyped PI05_FUSION* variable (the mask is otherwise first read at the first forward pass).
+    from openpi.models_pytorch import fusion_mask as _fusion_mask
+
+    _fusion_mask.get_spec()
     if os.environ.get("OPENPI_AMP", "0") == "1":
         # fp32 master weights + bf16 autocast (see train_loop). The default pure-bf16 params silently freeze every
         # element whose bf16 half-ULP exceeds the Adam step: at lr 2.5e-5 that is |w| >~ 0.008, i.e. ~86% of the
-        # network (measured on the RoboCasa arms, 09-13). The JAX trainer keeps trainable params in fp32.
+        # network (measured on fine-tuning runs). The JAX trainer keeps trainable params in fp32.
         config = dataclasses.replace(config, pytorch_training_precision="float32")
         logging.info("OPENPI_AMP=1: pytorch_training_precision forced to float32 (fp32 master weights, bf16 autocast)")
     train_loop(config)

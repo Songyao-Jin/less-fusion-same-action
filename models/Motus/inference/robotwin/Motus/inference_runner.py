@@ -33,7 +33,7 @@ Behaviour:
     redirected to that file via Python; stderr too)
   - Videos (if eval_video_log: true in task yml) land in
     <output_dir>/<task_config>/<task_name>/{success,failure}_{N}.mp4
-    (written by run_motus_rollout via imageio, InternVLA-A1 naming;
+    (written by run_motus_rollout via imageio, the {success,failure}_<k>.mp4 naming;
      RoboTwin's script/eval_policy.py is NOT used — see run_motus_rollout)
 """
 from __future__ import annotations
@@ -161,27 +161,27 @@ def run_motus_rollout(
     """Run `test_num` evaluation episodes for one task and return TASK_ENV.suc.
 
     This is a faithful reimplementation of RoboTwin's `script/eval_policy.py`
-    `eval_policy()` loop (HEAD 7a01414, lines 200-359) so that RoboTwin can
+    `eval_policy()` loop (script/eval_policy.py) so that RoboTwin can
     stay pristine and all Motus eval customisation lives in this repo.
 
-    Differences from RoboTwin eval_policy() — all intentional, see plan:
+    Differences from RoboTwin eval_policy() (all intentional):
       * No TASK_SEED_BLACKLIST (that was a local RoboTwin hack; H100 SAPIEN
         hangs are handled by excluding the task from tasks_all.txt instead).
       * Policy is driven inline (reset_model + set_instruction / update_obs /
         get_action) instead of via RoboTwin's eval_function_decorator +
         deploy_policy.eval wrapper — same call sequence, no decorator.
-      * mp4 is written with imageio.mimwrite using InternVLA-A1 naming
+      * mp4 is written with imageio.mimwrite using the {success,failure}_<k>.mp4 naming
         (`success_{succ_seed}.mp4` / `failure_{succ_seed}.mp4`, fps=10).
         One frame is captured per sub-action (dense cadence, like the old
         RoboTwin ffmpeg path) so playback is smooth, not jumpy.
         We NEVER set args["eval_video_save_dir"], so TASK_ENV.eval_video_path
         stays None and RoboTwin's eval_video_ffmpeg coupling (_base_task.py
         :1484/:1660) is never touched — this is what makes an inline rollout
-        possible (R1 in the plan).
+        possible (by design).
       * Seed scheme is RoboTwin's original: setup_demo(seed=now_seed) with
         now_seed starting at st_seed = 100000*(1+seed), advanced by 1 on
         expert-fail and after each completed episode. (Kept identical so the
-        49-task numbers stay comparable to the runs already on machine 164.)
+        numbers stay comparable across runs.)
 
     The expert_check phase (setup_demo + play_once + check_success, skip the
     seed if the scripted expert can't solve it) is kept exactly as RoboTwin.
@@ -270,7 +270,7 @@ def run_motus_rollout(
             # get an action chunk, then step each sub-action. Kept the inner
             # TASK_ENV.get_obs() before take_action so the env stepping is
             # bit-for-bit the same sequence as the old deploy_policy.eval
-            # path (determinism parity with the 164 runs).
+            # path (determinism parity across runs).
             obs = encode_obs(observation)
             policy_instance.set_instruction(TASK_ENV.get_instruction())
             policy_instance.update_obs(obs)
@@ -296,7 +296,7 @@ def run_motus_rollout(
                 succ = True
                 break
 
-        # Write the mp4 with InternVLA-A1 naming. imageio is used instead of
+        # Write the mp4 with the {success,failure}_<k>.mp4 naming. imageio is used instead of
         # RoboTwin's ffmpeg-subprocess pipe; failures here degrade to "no
         # video" rather than aborting the episode.
         if video_dir is not None and replay_images:
@@ -357,7 +357,7 @@ def run_one_pair(
     # import eval_policy() — Motus owns its own rollout (run_motus_rollout
     # below) so RoboTwin's script/eval_policy.py can stay pristine and all
     # eval customisation travels with the Motus repo (mirrors how
-    # InternVLA-A1's inference_full_eval.py only borrows class_decorator).
+    # only class_decorator is borrowed from RoboTwin's inference script).
     from envs import CONFIGS_PATH
     from envs.utils.create_actor import UnStableError
     from script.eval_policy import get_camera_config, get_embodiment_config  # pristine helpers
@@ -446,7 +446,7 @@ def run_one_pair(
         # we deliberately do NOT set args["eval_video_save_dir"]: that would
         # make TASK_ENV.eval_video_path non-None and RoboTwin's take_action
         # would then dereference self.eval_video_ffmpeg (never created here),
-        # crashing every step (R1 in the plan). video_dir=None => no video.
+        # crashing every step (by design). video_dir=None => no video.
         if args.get("eval_video_log"):
             per_task_video_dir.mkdir(parents=True, exist_ok=True)
             video_dir = per_task_video_dir
@@ -458,7 +458,7 @@ def run_one_pair(
         TASK_ENV = getattr(envs_module, task_name)()
 
         # st_seed mirrors RoboTwin eval_policy.main's formula (kept identical
-        # so seed sequences stay comparable to the runs already on machine 164)
+        # so seed sequences stay comparable across runs)
         st_seed = 100000 * (1 + seed)
 
         # Run Motus's own rollout loop (RoboTwin eval_policy stays pristine)

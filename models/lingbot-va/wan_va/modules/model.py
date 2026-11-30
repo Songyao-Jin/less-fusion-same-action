@@ -63,7 +63,7 @@ class FlexAttnFunc(nn.Module):
     # AND a (q_expert, kv_expert) keep decision from random_keep[layer]. ALL 30 layers (not just
     # back-half), unlike layercut. None/empty when pruning_mode != 'random' -> no-op.
     attention_mask_random: ClassVar[dict] = {}
-    # pruning_mode is shared globally (set once by model __init__): 'none'|'layercut'|'random'.
+    # pruning_mode is shared globally (set once by model __init__): 'none'|'random' (early-layer fusion is the separate layer_cutoff).
     # random_keep is the [num_layers, 2, 2] bool table keep[layer, q_expert, kv_expert]
     # (expert: 0=video, 1=action); same table used by train (here) and eval (WanAttention).
     pruning_mode: ClassVar[str] = 'none'
@@ -189,8 +189,8 @@ class FlexAttnFunc(nn.Module):
             FlexAttnFunc.attention_mask_cut = block_mask_cut
 
         # random-cutoff: build a per-layer mask for ALL num_layers layers, each = full mask AND that
-        # layer's (q_expert,kv_expert) keep (random_keep[L]) OR-self. ALL layers (unlike layercut's
-        # back-half only). Optimization: random_keep[L] is a 2x2 table -> at most 4 distinct patterns
+        # layer's (q_expert,kv_expert) keep (random_keep[L]) OR-self. ALL layers (unlike layer_cutoff's
+        # late layers only). Optimization: random_keep[L] is a 2x2 table -> at most 4 distinct patterns
         # across 30 layers, so compile once per distinct 4-bit signature and reuse -> <=4 compiles, not 30.
         if build_random and FlexAttnFunc.random_keep is not None:
             si = seq_ids.long().to(device)
@@ -465,6 +465,7 @@ class WanRotaryPosEmbed(nn.Module):
 
 
 class WanAttention(torch.nn.Module):
+    _warned_no_cache = False   # one-time warning, see forward()
 
     def __init__(
         self,
@@ -481,8 +482,8 @@ class WanAttention(torch.nn.Module):
         super().__init__()
         # layercut (eval): store layer info so WanAttention.forward (the torch/KV-cache eval
         # path, NOT FlexAttnFunc) can re-apply the back-half cut mask at inference. The cut mask
-        # is forward-time (not baked into weights); without re-applying it eval is the noprune
-        # trap (full attention over pruned weights). See the use_cut branch in forward().
+        # is forward-time (not baked into weights); without re-applying it the checkpoint
+        # runs as dense (full attention over weights trained under the cut). See the use_cut branch in forward().
         self.attn_mode = attn_mode
         self.layer_idx = layer_idx
         self.layer_cutoff = layer_cutoff
@@ -502,13 +503,13 @@ class WanAttention(torch.nn.Module):
             )
         # Fool-proof guard: layercut cut mask can only be re-applied on the torch (custom_sdpa)
         # path. If someone runs a layercut ckpt under flashattn for self-attn, the mask is
-        # silently NOT applied -> noprune trap. flex is fine (train path builds attention_mask_cut).
+        # silently not applied. flex is fine (train path builds attention_mask_cut).
         if (layer_cutoff is not None) and (attn_mode == 'flashattn') \
                 and (cross_attention_dim_head is None):
             import warnings
             warnings.warn(
                 f"[layercut] layer_cutoff={layer_cutoff} but attn_mode='flashattn' cannot apply "
-                f"the forward-time cut mask -> eval silently degrades to the noprune trap! "
+                f"the forward-time cut mask -> the checkpoint silently runs as dense! "
                 f"layercut eval must use attn_mode='torch'.")
         # Same fool-proof guard for random-cutoff: only the torch path applies the random additive mask.
         if (FlexAttnFunc.pruning_mode == 'random') and (attn_mode == 'flashattn') \
@@ -516,7 +517,7 @@ class WanAttention(torch.nn.Module):
             import warnings
             warnings.warn(
                 "[random-cutoff] pruning_mode='random' but attn_mode='flashattn' cannot apply "
-                "the forward-time random mask -> eval silently degrades to the noprune trap! "
+                "the forward-time random mask -> the checkpoint silently runs as dense! "
                 "random-cutoff eval must use attn_mode='torch'.")
 
         self.inner_dim = dim_head * heads
@@ -656,6 +657,11 @@ class WanAttention(torch.nn.Module):
             key = apply_rotary_emb(key, rotary_emb)
         slots = None
         attn_mask = None
+        if (kv_cache is None or kv_cache['k'] is None) and self.attn_mode == 'torch' and \
+                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache:
+            WanAttention._warned_no_cache = True
+            warnings.warn("[fusion] attention called without a KV cache: the fusion pattern is applied only in the cached "
+                    "(autoregressive) path, this forward runs as dense")
         if kv_cache is not None and kv_cache['k'] is not None:
             slots = self.update_cache(cache_name,
                                       key,
@@ -683,7 +689,7 @@ class WanAttention(torch.nn.Module):
             # allows (the SAME table train used). q_expert = action_mode (this forward), per-slot
             # kv_expert from cache. NaN soft-guard: any query row left all-(-inf) (e.g. first chunk,
             # the kept kv-expert not yet in cache) falls back to its own block (slots = current chunk),
-            # which is always present. Mirrors train's expert_keep_or_self (self always allowed).
+            # which is always present. (self is kept only as the fallback described below.)
             use_random = (not self.is_cross) and (FlexAttnFunc.pruning_mode == 'random') \
                 and (FlexAttnFunc.random_keep is not None) and (self.layer_idx is not None) \
                 and (self.attn_mode == 'torch')

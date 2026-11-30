@@ -253,8 +253,13 @@ def make_training_score_modifier(lengths: SequenceLengths, skip: dict[str, list[
 
     def modifier(scores: torch.Tensor, module) -> torch.Tensor:
         layer_idx = module._layer_idx
-        if not (has_act[layer_idx] or has_gen[layer_idx]) or not lengths.ready():
+        if not (has_act[layer_idx] or has_gen[layer_idx]):
             return scores
+        if not lengths.ready():
+            raise RuntimeError(
+                "[fusion] the training mask is installed but the sequence lengths were not captured: "
+                "embed_prefix / embed_middle / embed_suffix did not run before this attention call"
+            )
         L_total = scores.shape[-1]
         if cache["key"] != (lengths.L_und, lengths.L_gen, L_total, scores.device):
             build(lengths.L_und, lengths.L_gen, L_total, scores.device)

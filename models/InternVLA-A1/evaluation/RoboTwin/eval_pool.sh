@@ -247,6 +247,8 @@ for ln in open(sys.argv[1]):
         d = json.loads(ln)
     except Exception:
         continue
+    if d.get("error") or int(d.get("test_num", 0)) <= 0:
+        continue   # crashed pairs are retried
     if "task_config" in d and "task_idx" in d:
         print(f"{d['task_config']}:{d['task_idx']}")
 PY
@@ -429,3 +431,6 @@ echo "[pool] all batches complete, queue drained"
 "${PY}" "${PROJ_ROOT}/evaluation/RoboTwin/aggregate_eval_results.py" "${PARENT}/run/results.jsonl" "${PARENT}/run/summary.json" || true
 echo "PARENT=${PARENT}"
 echo "Results: ${PARENT}/run/results.jsonl   Summary: ${PARENT}/run/summary.json"
+if [[ -s "${PARENT}/run/errors.jsonl" ]]; then
+    echo "WARNING: crashed pairs recorded in ${PARENT}/run/errors.jsonl (run 'resume' to retry)"
+fi

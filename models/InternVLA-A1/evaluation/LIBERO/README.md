@@ -29,6 +29,7 @@ fusion mask (`lerobot.policies.InternVLA_A1_3B.fusion_mask`, shared with the Rob
 | history | each camera slot = `[frame 15 env steps ago, current]` (clamped at episode start) |
 | gripper | sign-binarized (`gripper_rule=auto` reads the stats; A1.5's `<0.5` rule is for {0,1} datasets and would invert it here) |
 | action_dim | from `stats.json["panda"]` (7), NOT `config.output_features` (32 = padded) |
+| actions | clipped to the dataset's min / max (`clip_to_stats=True`) |
 
 ## Running
 
@@ -48,8 +49,10 @@ LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all \
 ```
 
 `--args.fusion` / `--fusion` must be the pattern the checkpoint was trained with: the mask lives in the forward pass,
-not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks and, after the first forward, the
-sequence layout the mask used; `run_meta.json` records both.
+not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks at start-up and, after the first
+forward, the sequence layout the mask used; the pool's `run_meta.json` records the pattern. The pool needs bash ≥ 5.1.
 
-Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run/{results.jsonl, errors.jsonl, summary.json, run_meta.json}`
-and `<suite>/NN_<task>/{success,failure}_<k>.mp4`. `summary.json` has the per-suite means and the overall mean.
+Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run_meta.json` (the pool's settings) and, under `run/`,
+`results.jsonl` (one line per task), `errors.jsonl` (crashed tasks, retried on `resume`), `summary.json` (per-suite
+means and the overall mean), one `run_meta_resume_<ts>.json` per worker and the videos
+`<suite>/NN_<task>/{success,failure}_<k>.mp4`.

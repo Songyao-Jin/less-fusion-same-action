@@ -36,7 +36,7 @@ esac
 JOB_NAME="$(date +'%Y_%m_%d_%H_%M_%S')-qwena1-libero-abs-${TAG}-finetune"
 OUTPUT_DIR=${OUTPUT_ROOT:-outputs}/qwena1/${JOB_NAME}
 echo "[$(date -u)] fusion=$FUSION flags=${FLAGS[*]:-none} gpus=$GPUS (x$BATCH_SIZE = $((NGPU * BATCH_SIZE))) steps=$STEPS init=$PRETRAINED_PATH data=$DATASET_REPO_ID out=$OUTPUT_DIR"
-exec accelerate launch --multi_gpu --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
+exec accelerate launch $( [ "$NGPU" -gt 1 ] && echo --multi_gpu ) --num_processes="$NGPU" --num_machines=1 --machine_rank=0 \
     --main_process_ip=127.0.0.1 --main_process_port="${MASTER_PORT:-6379}" \
     "$SCRIPT" "${FLAGS[@]}" \
     --output_dir="$OUTPUT_DIR" --job_name="$JOB_NAME" --num_workers=12 \

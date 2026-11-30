@@ -122,7 +122,7 @@ training:
   f_min: 0.4            # Minimum learning rate multiplier at end
 
   # Gradient settings
-  grad_clip_norm: 0.5
+  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
 
   # Mixed precision
   use_amp: true          # Use automatic mixed precision

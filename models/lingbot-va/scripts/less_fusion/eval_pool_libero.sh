@@ -20,6 +20,9 @@ set -o pipefail
 : "${LINGBOT_EVAL_CKPT:?set LINGBOT_EVAL_CKPT=<checkpoint dir with transformer/ vae/ text_encoder/ tokenizer/>}"
 : "${LIBERO_ROOT:?set LIBERO_ROOT=<LIBERO checkout (added to PYTHONPATH)>}"
 export LINGBOT_EVAL_CKPT
+for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
+    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
+done
 REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO" || exit 1
 PY=${PY:-python}
 TEST_NUM=${1:-50}; BENCHMARK=${2:-libero_10}
@@ -88,11 +91,11 @@ server_alive() { kill -0 "${SERVER_PGIDS[$1]}" 2>/dev/null; }   # argument: slot
 # --- 2. wait until every server listens (up to 15 min) ---
 echo "[2] waiting for the servers to load..."
 for t in $(seq 1 180); do
-    READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
+    READY=$(grep -hE "\[server\] listening|server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
     [ "$READY" -ge "$NUM_SERVERS" ] && break
     sleep 5
 done
-READY=$(grep -h "server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
+READY=$(grep -hE "\[server\] listening|server listening" "$LOGDIR"/server_*.log 2>/dev/null | wc -l | tr -d ' ')
 if [ "$READY" -lt "$NUM_SERVERS" ]; then echo "only $READY/$NUM_SERVERS servers listening; see $LOGDIR/server_*.log"; stop_servers; exit 1; fi
 echo "    all $NUM_SERVERS servers listening"
 
@@ -123,9 +126,8 @@ cleanup_and_exit() {
 trap cleanup_and_exit INT TERM
 echo "[3] filling the pool (${#QUEUE[@]} tasks)..."
 while [ ${#ACTIVE_PIDS[@]} -lt "$POOL_SIZE" ] && [ ${#QUEUE[@]} -gt 0 ]; do launch_next || break; sleep 2; done
-while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do
-    DONE_PID=""; if wait -n -p DONE_PID "${ACTIVE_PIDS[@]}"; then RC=0; else RC=$?; fi   # bash >= 5.1
-    [ -z "$DONE_PID" ] && { echo "[pool] wait returned no pid (rc=$RC)"; break; }
+reap_one() {         # a client exited: record it, free its slot, refill from the queue
+    local DONE_PID=$1 RC=$2 D_TASK D_SLOT NMP4
     D_TASK=${PID_TASK[$DONE_PID]:-?}; D_SLOT=${PID_SLOT[$DONE_PID]:-?}
     NMP4=$(task_mp4_count "$D_TASK")
     if [ "$RC" -eq 0 ] && [ "$NMP4" -ge "$TEST_NUM" ]; then echo "[pool] done task $D_TASK  rollouts=$NMP4/$TEST_NUM"
@@ -134,9 +136,23 @@ while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do
     unset "PID_TASK[$DONE_PID]" "PID_SLOT[$DONE_PID]"
     if server_alive "$D_SLOT"; then FREE_SLOTS+=("$D_SLOT"); else echo "[pool] server of slot $D_SLOT died; slot parked"; fi
     launch_next && sleep 2
-done
+}
+if [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; }; then
+    while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do           # bash >= 5.1: wait for ANY client
+        DONE_PID=""; if wait -n -p DONE_PID "${ACTIVE_PIDS[@]}"; then RC=0; else RC=$?; fi
+        if [ -z "$DONE_PID" ]; then                     # wait returned without a pid: look for the client that is gone
+            for p in "${ACTIVE_PIDS[@]}"; do kill -0 "$p" 2>/dev/null || { DONE_PID=$p; wait "$p" 2>/dev/null; RC=$?; break; }; done
+        fi
+        if [ -n "$DONE_PID" ]; then reap_one "$DONE_PID" "$RC"; else sleep 2; fi
+    done
+else
+    while [ ${#ACTIVE_PIDS[@]} -gt 0 ]; do           # older bash: poll
+        for p in "${ACTIVE_PIDS[@]}"; do kill -0 "$p" 2>/dev/null || { wait "$p" 2>/dev/null; RC=$?; reap_one "$p" "$RC"; }; done
+        sleep 5
+    done
+fi
 trap - INT TERM
-echo "[pool] queue drained; incomplete tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}"
+echo "[pool] finished; incomplete tasks (${#FAILED_TASKS[@]}): ${FAILED_TASKS[*]:-none}; still queued: ${#QUEUE[@]}"
 
 # --- 4. aggregate the per-task json files ---
 echo "[4] aggregating $BENCHMARK results from $OUT_DIR"

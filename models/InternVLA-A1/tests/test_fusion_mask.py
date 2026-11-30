@@ -1,10 +1,10 @@
-"""Checks for lerobot.policies.InternVLA_A1_3B.fusion_mask (CPU; needs torch and transformers, no checkpoint).
+"""Checks for lerobot.policies.InternVLA_A1_3B.fusion_mask (CPU, run inside the training environment; no checkpoint needed).
 
     python tests/test_fusion_mask.py
 
   1. early: layers >= N remove Act->Und, Act->Gen and Gen->Und and nothing else; N = 14 removes 42 of 140 blocks.
   2. random: 42 of the 84 Act blocks (at most two per layer) and one Gen block per layer, deterministic, seed-dependent;
-     the seed-42 arrays are the mask of the paper's random arms (pinned); seed 7 is a second pinned reference.
+     two pinned reference arrays (seeds 42 and 7) guard the generator.
   3. The pre-softmax training modifier and the post-softmax evaluation modifiers give the same attention probabilities
      on the Act and Gen query rows (one joint matrix vs one forward per expert).
   4. The patched eager attention kernel applies a weight modifier (masked columns get probability 0, rows sum to 1) and
@@ -27,7 +27,7 @@ from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
 )
 
 NL = 28
-# The arrays of the paper's random arms (seed 42) and a second reference (seed 7): 1 = block removed in that layer.
+# Two pinned reference arrays: 1 = block removed in that layer.
 PINNED = {
     42: dict(skip_und="0000110010111111000100101000", skip_gen="1010011100010110110010111011",
              skip_act="1110001110101001101011000010", skip_und_for_gen="0001111100101011101001100111",
@@ -75,7 +75,7 @@ def main():
     ok &= check("random ignores fusion_layers", build_skip_arrays(FusionSpec("random", 3, 42), NL) == r42)
     for seed, want in PINNED.items():
         got = {k: bits(v) for k, v in build_skip_arrays(FusionSpec("random", seed=seed), NL).items()}
-        what = "the paper's arrays" if seed == 42 else "the reference arrays"
+        what = "the pinned reference arrays"
         ok &= check(f"seed {seed} reproduces {what}", got == want)
         if got != want:
             for k in want:

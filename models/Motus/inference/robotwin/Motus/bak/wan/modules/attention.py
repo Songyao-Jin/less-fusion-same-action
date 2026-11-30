@@ -33,7 +33,9 @@ def _eager_attention_with_hook(q, k, v, q_lens, k_lens, softmax_scale, causal, d
 
     NOTE: This is ~5-10x slower than flash_attn (no kernel fusion, materialises the
     [B, Nq, Lq, Lk] attention matrix). Only enabled when the env var is set so the
-    normal (dense) path is unaffected.
+    normal (dense) path is unaffected. Numerics: QK^T is formed in the input dtype
+    (bf16) and only the softmax runs in fp32, so this path is not bit-identical to
+    flash attention; the sparse arms are trained and evaluated through this same path.
     """
     # Input shapes:  q [B, Lq, Nq, C1], k [B, Lk, Nk, C1], v [B, Lk, Nk, C2]
     half_dtypes = (torch.float16, torch.bfloat16)

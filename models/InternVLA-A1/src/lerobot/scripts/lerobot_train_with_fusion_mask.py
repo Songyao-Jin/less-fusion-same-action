@@ -19,7 +19,7 @@ Usage: the arguments of lerobot_train.py, preceded by
     --fusion {dense,early,random} [--fusion_layers N] [--random_seed S]
 which are consumed here before draccus parses the rest. The mask is installed on the policy right after it is
 created and before DDP wrapping (lerobot.policies.InternVLA_A1_3B.fusion_mask.install_training_mask); everything
-else is lerobot_train.py. --fusion dense trains exactly like lerobot_train.py.
+else is lerobot_train.py. --fusion dense trains like lerobot_train.py (the only other difference is the PYTORCH_CUDA_ALLOC_CONF default set below).
 """
 import argparse
 import logging

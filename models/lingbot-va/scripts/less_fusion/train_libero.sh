@@ -19,6 +19,9 @@ set -euo pipefail
 FUSION=${1:?dense|early|random}; SAVE_ROOT=${2:?save_root}; GPUS=${3:-0,1,2,3,4,5,6,7}
 : "${LINGBOT_DATASET:?set LINGBOT_DATASET=<LeRobot dataset root with latents/ and empty_emb.pt>}"
 : "${LINGBOT_INIT:?set LINGBOT_INIT=<checkpoint dir whose transformer/ provides the initial weights>}"
+for v in LINGBOT_DATASET LINGBOT_INIT LINGBOT_EVAL_CKPT LINGBOT_RESUME_FROM ROBOTWIN_ROOT LIBERO_ROOT; do   # absolute paths survive the cd below
+    [ -n "${!v:-}" ] && [ -d "${!v}" ] && printf -v "$v" '%s' "$(cd "${!v}" && pwd)" && export "$v"
+done
 cd "$(dirname "$0")/../.."   # repo root
 export LINGBOT_FUSION=$FUSION CUDA_VISIBLE_DEVICES=$GPUS TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l | tr -d ' ')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Aggregate a results.jsonl produced by inference_full_eval.py into a summary.
+"""Aggregate a results.jsonl produced by inference_libero_eval.py into a summary.
 
 Reports:
   - Per-task success rate (grouped by task_config)

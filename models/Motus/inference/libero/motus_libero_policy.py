@@ -123,7 +123,7 @@ class MotusLiberoPolicy:
             action_dim=int(common["action_dim"]),
             action_expert_dim=int(model_cfg["action_expert"]["hidden_size"]),
             action_expert_ffn_dim_multiplier=int(model_cfg["action_expert"]["ffn_dim_multiplier"]),
-            action_expert_norm_eps=1e-6,
+            action_expert_norm_eps=1e-6,   # as upstream's deploy_policy.py (the training configs use 1e-5; numerically negligible)
             global_downsample_rate=int(common["global_downsample_rate"]),
             video_action_freq_ratio=int(common["video_action_freq_ratio"]),
             num_video_frames=int(common["num_video_frames"]),

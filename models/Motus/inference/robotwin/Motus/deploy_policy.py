@@ -53,11 +53,9 @@ class MotusPolicy:
         self.model = self._load_model()
 
         # Initialize T5 encoder for language embeddings (WAN text encoder).
-        # MOTUS_T5_DEVICE env var lets eval scripts force T5 to CPU (l40s tenant
-        # scenario where Motus needs ~40GB peak on a card with ~6GB tenant; T5
-        # alone is ~11GB, so moving it to CPU drops worker footprint to ~29GB
-        # and fits in the remaining 39-40GB free). T5 forward is called once
-        # per episode (text -> embedding), so CPU overhead is ~1-3s/episode total.
+        # MOTUS_T5_DEVICE lets the evaluation scripts keep T5 on the CPU when GPU memory is short (Motus needs
+        # ~40 GB peak at load time, T5 alone is ~11 GB, so this drops the worker footprint to ~29 GB). T5 runs
+        # once per unique instruction (cached below), so the CPU overhead is a few seconds per episode.
         t5_device = os.environ.get("MOTUS_T5_DEVICE", device)
         self.t5_device = t5_device
         self.t5_encoder = T5EncoderModel(
@@ -249,9 +247,8 @@ class MotusPolicy:
 
         # Encode instruction with T5, with per-instruction caching so we only
         # pay the encoder forward once per unique text. The eval loop calls
-        # this ~75x per episode with the same instruction; on CPU (l40s tenant
-        # workaround) forward is ~20-30s, so caching takes the per-episode T5
-        # cost from ~30 minutes to ~30 seconds.
+        # this ~75x per episode with the same instruction; on the CPU one forward
+        # is ~20-30 s, so caching takes the per-episode T5 cost from ~30 minutes to ~30 seconds.
         scene_prefix = ("The whole scene is in a realistic, industrial art style with three views: "
                         "a fixed rear camera, a movable left arm camera, and a movable right arm camera. "
                         "The aloha robot is currently performing the following task: ")

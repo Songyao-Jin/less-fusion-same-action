@@ -74,7 +74,7 @@ training:
   cycle_length: 5000000               # near-constant learning rate over the run
   f_max: 0.99
   f_min: 0.4
-  grad_clip_norm: 0.5
+  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
   use_amp: true
   find_unused_parameters: false
 

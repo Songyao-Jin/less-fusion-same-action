@@ -9,7 +9,7 @@
   3. The wrong L_a (RoboTwin's 21 on a LIBERO sequence) produces a DIFFERENT mask, i.e. the test can see
      the bug it guards against.
   4. random: 45/90 blocks per expert, <= 2 per (layer, expert) row, deterministic, seed-dependent; the seed-42
-     mask is the one the paper's random arms used, the seed-7 mask is a second pinned reference (pinned by hash).
+     and seed-7 masks are pinned by hash as generator references.
   5. No query row is entirely -inf and softmax has no NaN, in either mode, on all 30 layers.
   6. The hook records the observed sequence length on the module it ran on.
   7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
@@ -35,7 +35,7 @@ ROBOTWIN_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 2, "video_h
 LIBERO_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 4, "video_height": 384, "video_width": 320}
 L_U = 210          # a plausible Qwen3-VL token count; the exact value does not matter
 FUSION_LAYERS, SEED = 15, 42
-# sha256 over the sorted "layer:q:k" list of removed blocks. 42 = the paper's random arms; 7 = a second reference.
+# sha256 over the sorted "layer:q:k" list of removed blocks: two pinned generator references.
 REFERENCE_HASHES = {
     42: "dc444ea37538d4df80272378641e8384751a87edf6a0e24d55b1c4d7a3f8616f",
     7: "2445ff4d82c74121da851a600ab3eb5b28dcfb9e52032f2a29f5956c131beb0f",
@@ -113,7 +113,7 @@ def main() -> None:
     ok &= check("same seed -> identical mask", m1 == m2)
     ok &= check("different seed -> different mask", m1 != m3)
     for seed, ref in REFERENCE_HASHES.items():
-        ok &= check(f"seed {seed} reproduces the {'paper' if seed == 42 else 'reference'} mask (hash {ref[:12]}...)",
+        ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
                     mask_hash(build_random_cell_mask(seed)) == ref)
 
     print("5. NaN safety (every query row keeps >= 1 finite key)")
