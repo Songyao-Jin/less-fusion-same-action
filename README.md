@@ -12,21 +12,29 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://TODO-project-page)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/TODO)
 
+<a href="#abstract">Abstract</a> · <a href="#rollouts">Rollouts</a> · <a href="#models">Models</a> · <a href="#checkpoints">Checkpoints</a> · <a href="#quick-start">Quick Start</a> · <a href="#training-and-evaluation">Training &amp; Evaluation</a> · <a href="#results">Results</a> · <a href="#deployment">Deployment</a> · <a href="#citation">Citation</a>
+
 </div>
 
 <div align="center">
   <img src="assets/figure1.png" alt="Overview" width="100%">
 </div>
 
+<a id="news"></a>
+
 ## 📰 News
 
 - **2026.11** Paper on [arXiv](https://arxiv.org/abs/2611.37247); code for π0.5, InternVLA-A1, Motus and LingBot-VA released.
 
-## Abstract
+<a id="abstract"></a>
+
+## 🧭 Abstract
 
 > Mixture-of-Transformers (MoT) robot policies typically maintain dense expert connectivity across network depth, yet it remains unclear how much of this connectivity is actually necessary for downstream adaptation. We conduct a systematic empirical study of expert connectivity redundancy by sparsifying pretrained MoT policies during fine-tuning across multiple architectures and robot manipulation benchmarks. We find that substantial portions of dense expert connectivity can be removed while largely preserving downstream performance, and that different sparse masks with matched budgets achieve similar results, suggesting that no particular subset of expert connections is uniquely indispensable. Motivated by this flexibility, we introduce a structured pruning pattern that concentrates cross-expert connectivity in the early layers of the network. Using early-half fusion as a representative configuration, this design maintains comparable task success while enabling practical deployment simplifications, including truncation of unused conditioning layers and reduction of historical KV-cache storage in autoregressive policies. Deployment measurements further show reductions in loaded parameters, GPU memory, and per-chunk latency. Together, our results suggest that dense expert connectivity in pretrained MoT robot policies is substantially redundant, and that structured pruning provides a simple path toward more efficient deployment without training a new model from scratch.
 
-## Rollouts
+<a id="rollouts"></a>
+
+## 🎬 Rollouts
 
 InternVLA-A1 on RoboTwin 2.0, three policies from the same initial scene: dense, fine-tuned with a random mask that
 keeps half of the attention blocks, and early-half fusion.
@@ -36,7 +44,9 @@ keeps half of the attention blocks, and early-half fusion.
 <tr><td align="center"><img src="assets/rollout_stack_blocks_three.gif" width="100%"><br><em>stack_blocks_three</em></td></tr>
 </table>
 
-## Supported Models
+<a id="models"></a>
+
+## 🤖 Supported Models
 
 | Policy | Code | Upstream | Benchmarks |
 |---|---|---|---|
@@ -54,7 +64,9 @@ the same delta as a unified diff.
   <br><em>The four policies and their expert streams (Und = vision-language understanding, Gen / Video = visual generation, Action), fused by joint attention in every layer.</em>
 </div>
 
-## Checkpoints
+<a id="checkpoints"></a>
+
+## 📦 Checkpoints
 
 | Policy | Benchmark | Variant | Checkpoint |
 |---|---|---|---|
@@ -64,7 +76,9 @@ the same delta as a unified diff.
 Evaluate a checkpoint under the pattern it was trained with (see below); the mask is applied inside attention at
 forward time and is not stored in the weights.
 
-## Quick Start
+<a id="quick-start"></a>
+
+## 🚀 Quick Start
 
 ```bash
 git clone --recursive https://github.com/Songyao-Jin/less-fusion-same-action.git
@@ -79,7 +93,18 @@ preparation docs are kept next to ours (`README_upstream.md`).
 - LingBot-VA: [`models/lingbot-va/README.md`](models/lingbot-va/README.md)
 
 <details>
-<summary>Submodules and patches</summary>
+<summary>Repository layout, submodules and patches</summary>
+
+```
+less-fusion-same-action/
+├── models/
+│   ├── openpi/           π0.5 (the PyTorch path of openpi) + the paper's changes
+│   ├── InternVLA-A1/
+│   ├── Motus/
+│   └── lingbot-va/
+├── patches/              one unified diff per policy against its upstream commit
+└── assets/               figures and rollout videos
+```
 
 The submodules are those of the upstream repositories at their pinned commits. Without `--recursive`, fetch only the
 benchmark a policy needs:
@@ -99,7 +124,9 @@ patch -p1 < ../patches/InternVLA-A1.patch
 
 </details>
 
-## Training and Evaluation
+<a id="training-and-evaluation"></a>
+
+## 🛠️ Training and Evaluation
 
 The paper's three variants are the same three settings in every code base:
 
@@ -121,7 +148,9 @@ The paper's three variants are the same three settings in every code base:
   `scripts/less_fusion/eval_pool_{robotwin,libero}.sh` (LingBot-VA); π0.5 serves `scripts/serve_policy.py` with the
   fusion variables and runs the upstream RoboTwin / LIBERO clients.
 
-## Main Results
+<a id="results"></a>
+
+## 📊 Main Results
 
 Task-averaged success rates (%). RoboTwin 2.0: 50 tasks × 100 episodes, averaged over the clean and
 domain-randomized settings; Random is the mean of three sampled masks. LIBERO: 4 suites × 10 tasks × 50 episodes.
@@ -145,7 +174,9 @@ Per-setting and per-suite numbers are in the paper.
 
 </div>
 
-## Efficient Deployment
+<a id="deployment"></a>
+
+## ⚡ Efficient Deployment
 
 <div align="center">
   <img src="assets/early_fusion_overview.png" alt="Early-half fusion at deployment" width="100%">
@@ -174,7 +205,9 @@ late layers no longer need the historical KV cache. Measured on one NVIDIA L40S,
 Params = parameters loaded for inference; latency = median time per action chunk; historical KV = persistent
 cross-chunk cache at a matched history length.
 
-## Citation
+<a id="citation"></a>
+
+## 📝 Citation
 
 ```bibtex
 @article{jin2026lessfusion,
@@ -185,7 +218,7 @@ cross-chunk cache at a matched history length.
 }
 ```
 
-## Acknowledgments
+## 🙏 Acknowledgments
 
 This repository builds on [openpi](https://github.com/Physical-Intelligence/openpi),
 [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series), [Motus](https://github.com/thu-ml/Motus) and
@@ -193,7 +226,7 @@ This repository builds on [openpi](https://github.com/Physical-Intelligence/open
 [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) and [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO).
 We thank their authors for releasing their code, checkpoints and benchmarks.
 
-## License
+## ⚖️ License
 
 Each directory keeps the license of its upstream repository: Apache 2.0 for openpi, Motus and LingBot-VA, and
 CC BY-NC-SA 4.0 for InternVLA-A1. The changes in a directory are released under that directory's license.
