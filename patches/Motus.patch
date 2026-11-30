@@ -19,7 +19,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-11-30 03:04:43
++++ b/README.md	2026-11-30 14:57:41
 @@ -1,201 +1,83 @@
 +# Motus with sparsified expert connectivity
  
@@ -27,7 +27,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -<!-- markdownlint-disable html -->
 -<!-- markdownlint-disable no-duplicate-header -->
 +This directory holds the Motus code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/motus-robotics/Motus) at
++Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/thu-ml/Motus) at
 +commit `f771216` plus the changes listed below; everything else is upstream code. Installation, the pretrained
 +checkpoints (`Motus`, `Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline
 +follow the upstream documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as

@@ -456,14 +456,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 13:40:14
++++ b/README.md	2026-11-30 14:57:41
 @@ -1,153 +1,108 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
 -# InternVLA-A1: Unifying Understanding, Generation, and Action for Robotic Manipulation​
 +This directory holds the InternVLA-A1 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/InternRobotics/InternVLA-A1)
++Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series)
 +at commit `a370759` plus the changes listed below; everything else is upstream code, kept with its documentation
 +(`README_upstream.md`, `tutorials/`, `evaluation/RoboTwin/README.md`). The exact delta against upstream is
 +`../../patches/InternVLA-A1.patch`.

@@ -1,7 +1,7 @@
 # InternVLA-A1 with sparsified expert connectivity
 
 This directory holds the InternVLA-A1 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/InternRobotics/InternVLA-A1)
+Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series)
 at commit `a370759` plus the changes listed below; everything else is upstream code, kept with its documentation
 (`README_upstream.md`, `tutorials/`, `evaluation/RoboTwin/README.md`). The exact delta against upstream is
 `../../patches/InternVLA-A1.patch`.

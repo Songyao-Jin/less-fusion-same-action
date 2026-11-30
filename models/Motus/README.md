@@ -1,7 +1,7 @@
 # Motus with sparsified expert connectivity
 
 This directory holds the Motus code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/motus-robotics/Motus) at
+Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/thu-ml/Motus) at
 commit `f771216` plus the changes listed below; everything else is upstream code. Installation, the pretrained
 checkpoints (`Motus`, `Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline
 follow the upstream documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as
