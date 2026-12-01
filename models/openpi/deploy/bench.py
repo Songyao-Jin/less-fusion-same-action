@@ -2,7 +2,8 @@
 """Deployment bench and equivalence gates for pi0.5 (openpi PyTorch) under early-layer fusion.
 
 Builds the policy the way scripts/serve_policy.py does (policy_config.create_trained_policy on a training config),
-feeds an observation shaped like the RoboTwin client (3 cameras, uint8 CHW, 14-dim state, prompt) and reports
+feeds an observation shaped like the RoboTwin client (3 cameras, uint8 CHW, 14-dim state, prompt; --obs libero for the
+LIBERO client's two 256x256 cameras and 8-dim state, the default with a LIBERO config) and reports
 accounting / memory / KV cache / latency split into the conditioning stage (SigLIP + language embedding + prefix pass)
 and the denoising stage. The PaliGemma text depth comes from the checkpoint (structural_prune.json, written by
 deploy/truncate_checkpoint.py) or from --prefix-layers on a full checkpoint.
@@ -122,12 +123,21 @@ def accounting(model, ckpt: str) -> dict:
 
 
 # ----------------------------------------------------------------------------- inputs / hooks
-def make_obs(seed: int, height: int, width: int, state_dim: int = 14):
-    rng = np.random.RandomState(seed)
+def obs_kind(args) -> str:
+    return args.obs or ("libero" if "libero" in args.config else "robotwin")
 
-    def cam():
+
+def make_obs(seed: int, height: int, width: int, kind: str = "robotwin"):
+    rng = np.random.RandomState(seed)
+    if kind == "libero":   # examples/libero/main.py: HWC uint8 base and wrist images, 8-dim state
+        def cam():
+            return rng.randint(0, 256, (height, width, 3), dtype=np.uint8)
+        return {"observation/image": cam(), "observation/wrist_image": cam(), "observation/state": np.zeros(8, dtype=np.float32),
+                "prompt": INSTRUCTION}
+
+    def cam():   # robotwin/policy_pi05_ws: CHW uint8 cameras, 14-dim state
         return np.transpose(rng.randint(0, 256, (height, width, 3), dtype=np.uint8), (2, 0, 1))
-    return {"state": np.zeros(state_dim, dtype=np.float32),
+    return {"state": np.zeros(14, dtype=np.float32),
             "images": {"cam_high": cam(), "cam_left_wrist": cam(), "cam_right_wrist": cam()}, "prompt": INSTRUCTION}
 
 
@@ -296,7 +306,7 @@ def run_bench(args):
     log(f"[mem  ] resident after load ({args.dtype}): {mib(resident):.0f} MiB")
 
     hooks = Hooks(model)
-    obs = make_obs(args.seed, args.height, args.width)
+    obs = make_obs(args.seed, args.height, args.width, obs_kind(args))
     noise = np.random.RandomState(args.seed).randn(cfg.model.action_horizon, cfg.model.action_dim).astype(np.float32)
     actions = infer(policy, obs, noise)
     log(f"[len  ] {hooks.lengths}  (prefix = 3 x 256 image tokens + prompt / state tokens, suffix = {cfg.model.action_horizon})")
@@ -403,7 +413,7 @@ def run_equiv(args):
     det_flags()
     N = args.layers
     report = {"dtype": args.dtype, "layers": N}
-    obs = make_obs(args.seed, args.height, args.width)
+    obs = make_obs(args.seed, args.height, args.width, obs_kind(args))
     cpu = lambda ts: tuple(t.detach().cpu() for t in ts)  # noqa: E731
 
     def side_gate_a(ck):
@@ -491,6 +501,7 @@ def main():
     ap.add_argument("--compile-mode", default="max-autotune")
     ap.add_argument("--matmul-precision", default="", choices=["", "highest", "high"])
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    ap.add_argument("--obs", default="", choices=["", "robotwin", "libero"], help="observation layout (default: from --config)")
     ap.add_argument("--height", type=int, default=360)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--seed", type=int, default=0)

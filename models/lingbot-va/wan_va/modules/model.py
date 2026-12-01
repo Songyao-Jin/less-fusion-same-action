@@ -903,8 +903,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         # WanAttention.forward), so nothing ever reads those layers' KV pools across forwards. With this flag
         # create_empty_cache allocates no pool for them: no writes, no history, and the layer attends its own K/V, the
         # identical key set the mask left visible. A cache-writing pass over observed frames (update_cache == 2) stops
-        # before those layers (see forward). Not a config key of the checkpoint: it is passed by the server
-        # (LINGBOT_STRUCTURAL_CUT=1) and the same checkpoint serves both paths.
+        # before those layers (see forward). Registered like the other constructor arguments, but set by the server
+        # (LINGBOT_STRUCTURAL_CUT=1) rather than by the checkpoint: the same checkpoint serves both paths.
         self.structural_cut = bool(structural_cut)
         if self.structural_cut:
             if layer_cutoff is None:
