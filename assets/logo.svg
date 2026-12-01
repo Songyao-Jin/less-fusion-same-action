@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Less Fusion, Same Action">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FBFCFE"/>
+      <stop offset="1" stop-color="#EDF1F7"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="url(#bg)" stroke="#D5DDE8" stroke-width="2"/>
+  <line x1="92" y1="187.0" x2="108" y2="187.0" stroke="#7F8EA3" stroke-width="4" stroke-linecap="round"/>
+  <line x1="148" y1="187.0" x2="164" y2="187.0" stroke="#7F8EA3" stroke-width="4" stroke-linecap="round"/>
+  <line x1="92" y1="155.0" x2="108" y2="155.0" stroke="#7F8EA3" stroke-width="4" stroke-linecap="round"/>
+  <line x1="148" y1="155.0" x2="164" y2="155.0" stroke="#7F8EA3" stroke-width="4" stroke-linecap="round"/>
+  <rect x="52" y="176" width="40" height="22" rx="6" fill="#BCD6EE" stroke="#6FA3D1" stroke-width="2.5"/>
+  <rect x="52" y="144" width="40" height="22" rx="6" fill="#BCD6EE" stroke="#6FA3D1" stroke-width="2.5"/>
+  <rect x="52" y="112" width="40" height="22" rx="6" fill="#EEF1F5" stroke="#C3CBD6" stroke-width="2.5" stroke-dasharray="4 3"/>
+  <rect x="52" y="80" width="40" height="22" rx="6" fill="#EEF1F5" stroke="#C3CBD6" stroke-width="2.5" stroke-dasharray="4 3"/>
+  <rect x="108" y="176" width="40" height="22" rx="6" fill="#F7D4B8" stroke="#E2A878" stroke-width="2.5"/>
+  <rect x="108" y="144" width="40" height="22" rx="6" fill="#F7D4B8" stroke="#E2A878" stroke-width="2.5"/>
+  <rect x="108" y="112" width="40" height="22" rx="6" fill="#EEF1F5" stroke="#C3CBD6" stroke-width="2.5" stroke-dasharray="4 3"/>
+  <rect x="108" y="80" width="40" height="22" rx="6" fill="#EEF1F5" stroke="#C3CBD6" stroke-width="2.5" stroke-dasharray="4 3"/>
+  <rect x="164" y="176" width="40" height="22" rx="6" fill="#BFE3CD" stroke="#6DB88F" stroke-width="2.5"/>
+  <rect x="164" y="144" width="40" height="22" rx="6" fill="#BFE3CD" stroke="#6DB88F" stroke-width="2.5"/>
+  <rect x="164" y="112" width="40" height="22" rx="6" fill="#BFE3CD" stroke="#6DB88F" stroke-width="2.5"/>
+  <rect x="164" y="80" width="40" height="22" rx="6" fill="#BFE3CD" stroke="#6DB88F" stroke-width="2.5"/>
+  <path d="M184 74 V46" stroke="#2F9C69" stroke-width="6" stroke-linecap="round" fill="none"/>
+  <path d="M170 58 L184 44 L198 58" stroke="#2F9C69" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M60 212 H196" stroke="#C3CBD6" stroke-width="3" stroke-linecap="round"/>
+</svg>
