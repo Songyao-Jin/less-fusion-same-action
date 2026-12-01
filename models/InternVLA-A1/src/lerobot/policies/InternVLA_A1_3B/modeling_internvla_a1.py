@@ -202,6 +202,15 @@ def compute_layer_complete(
     return outputs_embeds
 
 
+def cache_layer_kv(past_key_values, layer_idx):
+    """One layer's (key, value) out of an HF cache. transformers 4.56 moved DynamicCache from parallel
+    key_cache / value_cache lists to a list of per-layer objects; both spellings are probed."""
+    layers = getattr(past_key_values, "layers", None)
+    if layers is not None:
+        return layers[layer_idx].keys, layers[layer_idx].values
+    return past_key_values.key_cache[layer_idx], past_key_values.value_cache[layer_idx]
+
+
 class QwenConfig:  
     """Configuration for Qwen model variants."""
 
@@ -249,7 +258,12 @@ class Qwen3VLWithExpertModel(
         vlm_config,
         action_expert_config,
         precision: Literal["bfloat16", "float32"] = "bfloat16",
+        act_num_layers: int | None = None,
+        structural_prune: bool = False,
     ):
+        """`act_num_layers` pins the Act expert's depth when `action_expert_config` (shared with Gen) was shortened;
+        `structural_prune` allows Und and Gen to be shallower than Act (deployment under early-layer fusion, see
+        QwenA1Config.backbone_num_layers). Both default to the original behaviour: three towers of equal depth."""
         super().__init__()
 
         vlm_config_hf = CONFIG_MAPPING["qwen3_vl"]()
@@ -298,7 +312,7 @@ class Qwen3VLWithExpertModel(
         action_expert_config_hf.hidden_size=action_expert_config.hidden_size
         action_expert_config_hf.intermediate_size=action_expert_config.intermediate_size
         action_expert_config_hf.num_attention_heads=action_expert_config.num_attention_heads
-        action_expert_config_hf.num_hidden_layers=action_expert_config.num_hidden_layers
+        action_expert_config_hf.num_hidden_layers = act_num_layers or action_expert_config.num_hidden_layers
         action_expert_config_hf.num_key_value_heads=action_expert_config.num_key_value_heads
         action_expert_config_hf.max_position_embeddings = self.und_expert.config.text_config.max_position_embeddings
         action_expert_config_hf.rope_scaling = self.und_expert.config.text_config.rope_scaling
@@ -306,7 +320,15 @@ class Qwen3VLWithExpertModel(
         self.act_expert.embed_tokens = None
         self.act_expert.lm_head = None
 
-        assert self.und_expert.config.text_config.num_hidden_layers == self.act_expert.config.num_hidden_layers
+        _und_nl = self.und_expert.config.text_config.num_hidden_layers
+        assert self.gen_expert.config.num_hidden_layers == _und_nl, (self.gen_expert.config.num_hidden_layers, _und_nl)
+        self.structural_prune = bool(structural_prune)
+        if self.structural_prune:
+            # Und and Gen were built shallower than Act on purpose (QwenA1Config.backbone_num_layers): Act layers
+            # >= _und_nl run plain self-attention in QwenA1.denoise_step. Inference only.
+            assert self.act_expert.config.num_hidden_layers >= _und_nl, (self.act_expert.config.num_hidden_layers, _und_nl)
+        else:
+            assert _und_nl == self.act_expert.config.num_hidden_layers, (_und_nl, self.act_expert.config.num_hidden_layers)
 
         self.to_bfloat16_for_selected_params(precision)
 
@@ -381,6 +403,11 @@ class Qwen3VLWithExpertModel(
         else:
             models = [self.und_expert.language_model, self.gen_expert, self.act_expert]
             num_layers = self.und_expert.config.text_config.num_hidden_layers
+            if len(self.act_expert.layers) != num_layers:
+                raise NotImplementedError(
+                    "a model built with backbone_num_layers (deployment under early-layer fusion) is inference-only: the "
+                    f"joint forward pairs Und/Gen layer i with Act layer i and has no Und/Gen layer for Act layers >= {num_layers}"
+                )
 
             # Check if gradient checkpointing is enabled for any of the models
             use_gradient_checkpointing = (
@@ -452,10 +479,27 @@ class QwenA1(nn.Module):
         vlm_config = get_qwen_config(config.qwen3_vl_variant)
         action_expert_config = get_qwen_config(config.action_expert_variant)
 
+        # Deployment under early-layer fusion (QwenA1Config.backbone_num_layers): shorten Und and Gen BEFORE they are
+        # built, so the dropped layers are never instantiated or loaded. Gen shares action_expert_config with Act, so
+        # Act's depth is pinned explicitly to keep it at full depth.
+        backbone_layers = int(getattr(config, "backbone_num_layers", 0) or 0)
+        act_num_layers = None
+        if backbone_layers > 0:
+            if backbone_layers > vlm_config.num_hidden_layers:
+                raise ValueError(
+                    f"backbone_num_layers={backbone_layers} exceeds the {config.qwen3_vl_variant} depth "
+                    f"{vlm_config.num_hidden_layers}"
+                )
+            act_num_layers = action_expert_config.num_hidden_layers
+            vlm_config.num_hidden_layers = backbone_layers
+            action_expert_config.num_hidden_layers = backbone_layers
+
         self.qwen3_vl_with_expert = Qwen3VLWithExpertModel(
             vlm_config,
             action_expert_config,
             precision=config.dtype,
+            act_num_layers=act_num_layers,
+            structural_prune=backbone_layers > 0,
         )
 
         if not os.path.exists(f"{HF_HOME}/hub/Cosmos-Tokenizer-CI8x8/encoder.jit"):
@@ -826,6 +870,27 @@ class QwenA1(nn.Module):
             )  # Use config max_action_dim for internal processing
             noise = self.sample_noise(actions_shape, device)
 
+        curr_pad_masks, past_key_values, max_position_ids, middle_out = self._sample_condition(
+            images, img_masks, pixel_values, image_grid_thw, lang_tokens, lang_masks
+        )
+        x_t = self._sample_denoise(state, noise, num_steps, curr_pad_masks, past_key_values, max_position_ids)
+
+        if decode_image:
+            def cosmos_out_func(middle_out):
+                return self.decode_cosmos(middle_out)
+            pred_cosmos_features = self._apply_checkpoint(cosmos_out_func, middle_out.to(dtype=torch.bfloat16))
+            pred_cosmos_features = pred_cosmos_features.squeeze(0)
+            recon_images = self.cosmos.decode(pred_cosmos_features.squeeze(0))
+        else:
+            recon_images = None
+
+        return x_t, recon_images
+
+    @torch.no_grad()
+    def _sample_condition(self, images, img_masks, pixel_values, image_grid_thw, lang_tokens, lang_masks):
+        """Conditioning stage of sample_actions: the Qwen3-VL vision tower and the Und prefill, then Cosmos and the Gen
+        prefill, which together fill the KV cache the Act expert reads. Split out of sample_actions without changing
+        any op so that the two stages can be timed separately (deploy/bench.py)."""
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             pixel_values, image_grid_thw, lang_tokens, lang_masks
         )
@@ -883,6 +948,14 @@ class QwenA1(nn.Module):
 
         max_position_ids = middle_position_ids.max(dim=-1, keepdim=True).values
         curr_pad_masks = torch.cat([prefix_pad_masks, middle_pad_masks], dim=1)
+        return curr_pad_masks, past_key_values, max_position_ids, middle_out
+
+    @torch.no_grad()
+    def _sample_denoise(self, state, noise, num_steps, curr_pad_masks, past_key_values, max_position_ids):
+        """Denoising stage of sample_actions: num_steps Euler steps of the Act expert over the Und/Gen KV cache."""
+        bsize = state.shape[0]
+        device = state.device
+        dtype = state.dtype
 
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
@@ -901,17 +974,56 @@ class QwenA1(nn.Module):
             )
             x_t = x_t + dt * v_t
             time += dt
+        return x_t
 
-        if decode_image:
-            def cosmos_out_func(middle_out):
-                return self.decode_cosmos(middle_out)
-            pred_cosmos_features = self._apply_checkpoint(cosmos_out_func, middle_out.to(dtype=torch.bfloat16))
-            pred_cosmos_features = pred_cosmos_features.squeeze(0)
-            recon_images = self.cosmos.decode(pred_cosmos_features.squeeze(0))
-        else:
-            recon_images = None
+    def _act_tower_structural(self, suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values):
+        """Act expert over a KV cache that holds fewer layers than the Act tower (QwenA1Config.backbone_num_layers).
 
-        return x_t, recon_images
+        Act layer i < n_backbone reads its index-aligned cache entry exactly as act_expert.forward would (post-RoPE
+        keys, same concatenation order, same mask); layers >= n_backbone attend nothing but the action tokens (the
+        Act block of the mask), which is precisely what early-layer fusion left them. act_expert.forward cannot take
+        this path: the HF attention indexes past_key_values by layer_idx and would run past the cache. Same op
+        sequence as the HF decoder layer, with the RoPE tables built once per step instead of once per layer; a
+        full-depth model sent through this loop (`_force_act_layer_loop = True`, deploy/check_equivalence.py)
+        reproduces act_expert.forward.
+        """
+        act_expert = self.qwen3_vl_with_expert.act_expert
+        n_backbone = len(self.qwen3_vl_with_expert.gen_expert.layers)
+        layers = act_expert.layers
+        head_dim = layers[0].self_attn.head_dim
+        n_heads = layers[0].self_attn.config.num_attention_heads
+        bsz, act_len = suffix_embs.shape[0], suffix_embs.shape[1]
+        act_mask = full_att_2d_masks_4d[:, :, :, -act_len:]
+        dummy = torch.zeros(bsz, act_len, head_dim, device=suffix_embs.device, dtype=suffix_embs.dtype)
+        cos, sin = act_expert.rotary_emb(dummy, position_ids)
+        hidden = suffix_embs
+        for act_idx, layer in enumerate(layers):
+            attn = layer.self_attn
+            x = layer.input_layernorm(hidden)
+            if attn.q_proj.weight.dtype == torch.bfloat16:
+                x = x.to(dtype=torch.bfloat16)
+            shp = (*x.shape[:-1], -1, head_dim)
+            q = attn.q_norm(attn.q_proj(x).view(shp)).transpose(1, 2)
+            k = attn.k_norm(attn.k_proj(x).view(shp)).transpose(1, 2)
+            v = attn.v_proj(x).view(shp).transpose(1, 2)
+            q, k = modeling_qwen3_vl.apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
+            if act_idx < n_backbone:
+                ck, cv = cache_layer_kv(past_key_values, act_idx)
+                k = torch.cat([ck.to(k.dtype), k], dim=2)
+                v = torch.cat([cv.to(v.dtype), v], dim=2)
+                mask_i = full_att_2d_masks_4d
+            else:
+                mask_i = act_mask
+            att, _ = modeling_qwen3_vl.eager_attention_forward(attn, q, k, v, mask_i, attn.scaling)
+            att = att.reshape(bsz, -1, n_heads * head_dim)
+            if att.dtype != attn.o_proj.weight.dtype:
+                att = att.to(attn.o_proj.weight.dtype)
+            res = attn.o_proj(att) + hidden
+            y = layer.post_attention_layernorm(res)
+            if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
+                y = y.to(dtype=torch.bfloat16)
+            hidden = layer.mlp(y) + res
+        return act_expert.norm(hidden)
 
     def denoise_step(
         self,
@@ -938,15 +1050,19 @@ class QwenA1(nn.Module):
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.qwen3_vl_with_expert.act_expert.config._attn_implementation = "eager"  # noqa: SLF001
 
-        outputs_embeds, _ = self.qwen3_vl_with_expert.forward(
-            attention_mask=full_att_2d_masks_4d,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=[None, None, suffix_embs],
-            use_cache=False,
-        )
-
-        suffix_out = outputs_embeds[2]
+        experts = self.qwen3_vl_with_expert
+        if len(experts.act_expert.layers) > len(experts.gen_expert.layers) or getattr(self, "_force_act_layer_loop", False):
+            # Deployment under early-layer fusion: the cache holds Und/Gen layers 0..backbone_num_layers-1 only.
+            suffix_out = self._act_tower_structural(suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values)
+        else:
+            outputs_embeds, _ = experts.forward(
+                attention_mask=full_att_2d_masks_4d,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=[None, None, suffix_embs],
+                use_cache=False,
+            )
+            suffix_out = outputs_embeds[2]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)
@@ -979,6 +1095,38 @@ class QwenA1Policy(PreTrainedPolicy):
         self.model.to(config.device)
 
         self.reset()
+
+    @classmethod
+    def _load_as_safetensor(cls, model, model_file, map_location, strict):
+        backbone_layers = int(getattr(model.config, "backbone_num_layers", 0) or 0)
+        if backbone_layers > 0 and not strict:
+            # Deployment build (Und/Gen shallower than Act). The lerobot loader is non-strict and only logs missing
+            # keys, which would leave a layer at its random initialisation: every parameter of this model has to be
+            # in the file. Tied parameters are stored once (safetensors), so a key is covered when a parameter
+            # sharing its storage is in the file.
+            from safetensors import safe_open
+
+            with safe_open(str(model_file), framework="pt") as f:
+                in_file = set(f.keys())
+            state = model.state_dict()
+            by_storage: dict[int, list[str]] = {}
+            for key, tensor in state.items():
+                by_storage.setdefault(tensor.data_ptr(), []).append(key)
+            missing = sorted(
+                key for key, tensor in state.items()
+                if not any(alias in in_file for alias in by_storage[tensor.data_ptr()])
+            )
+            if missing:
+                raise RuntimeError(
+                    f"backbone_num_layers={backbone_layers}: {len(missing)} parameters of the model are not in "
+                    f"{model_file}, e.g. {missing[:3]}"
+                )
+            not_loaded = sorted(in_file - set(state))
+            logging.info(
+                "[deploy] Und/Gen built with %d layers: %d tensors of the checkpoint are not part of this model "
+                "(dropped layers)", backbone_layers, len(not_loaded),
+            )
+        return super()._load_as_safetensor(model, model_file, map_location, strict)
 
     def __str__(self) -> str:
         lines = []

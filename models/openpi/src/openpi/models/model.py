@@ -243,7 +243,22 @@ class BaseModelConfig(abc.ABC):
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
-        safetensors.torch.load_model(model, weight_path)
+        if int(getattr(train_config.model, "prefix_num_layers", 0) or 0) > 0:
+            # Deployment build (Pi0Config.prefix_num_layers): a full checkpoint still carries the dropped PaliGemma
+            # layers. Load non-strictly, refuse anything MISSING (that would be a layer left at its random
+            # initialisation) and log what stayed on disk.
+            missing, unexpected = safetensors.torch.load_model(model, weight_path, strict=False)
+            if missing:
+                raise RuntimeError(
+                    f"prefix_num_layers={train_config.model.prefix_num_layers}: {len(missing)} parameters of the model "
+                    f"are not in {weight_path}, e.g. {sorted(missing)[:3]}"
+                )
+            logger.info(
+                "[deploy] PaliGemma text stack built with %d layers: %d tensors of the checkpoint are not part of this "
+                "model (dropped layers), e.g. %s", train_config.model.prefix_num_layers, len(unexpected), sorted(unexpected)[:2],
+            )
+        else:
+            safetensors.torch.load_model(model, weight_path)
         return model
 
     @abc.abstractmethod

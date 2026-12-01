@@ -1,4 +1,4 @@
-diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.gitignore b/.gitignore
 --- a/.gitignore	2026-01-05 08:43:59
 +++ b/.gitignore	2026-11-29 23:46:36
 @@ -230,4 +230,13 @@
@@ -17,7 +17,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 +inference/robotwin/Motus/logs_*/
 +inference/robotwin/Motus/logs_single_*/
 +eval_result/
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
 +++ b/README.md	2026-11-30 16:54:20
 @@ -1,201 +1,120 @@
@@ -307,7 +307,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 +`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
 +mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 03:04:06
 @@ -0,0 +1,201 @@
@@ -512,7 +512,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/REA
 +
 +Thank you!
 +
-diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attention.py b/bak/wan/modules/attention.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/bak/wan/modules/attention.py b/bak/wan/modules/attention.py
 --- a/bak/wan/modules/attention.py	2026-01-05 08:43:59
 +++ b/bak/wan/modules/attention.py	2026-11-30 15:36:14
 @@ -1,4 +1,6 @@
@@ -635,7 +635,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/attentio
      half_dtypes = (torch.float16, torch.bfloat16)
      assert dtype in half_dtypes
      assert q.device.type == 'cuda' and q.size(-1) <= 256
-diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/model.py b/bak/wan/modules/model.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/bak/wan/modules/model.py b/bak/wan/modules/model.py
 --- a/bak/wan/modules/model.py	2026-01-05 08:43:59
 +++ b/bak/wan/modules/model.py	2026-11-29 23:46:36
 @@ -234,7 +234,9 @@
@@ -649,7 +649,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/bak/wan/modules/model.py
  
              # Split outputs back to respective modalities
              x_out = attn_out[:, :L_x, :, :]
-diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero.yaml b/configs/libero.yaml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero.yaml b/configs/libero.yaml
 --- a/configs/libero.yaml	1969-12-31 16:00:00
 +++ b/configs/libero.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,101 @@
@@ -754,7 +754,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero.yaml b/co
 +
 +finetune:
 +  checkpoint_path: "pretrained_models/Motus"   # released Stage-2 Motus checkpoint; the action input encoder / decoder are re-initialised for LIBERO
-diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_early.yaml b/configs/libero_early.yaml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_early.yaml b/configs/libero_early.yaml
 --- a/configs/libero_early.yaml	1969-12-31 16:00:00
 +++ b/configs/libero_early.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,104 @@
@@ -862,7 +862,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_early.yam
 +finetune:
 +  checkpoint_path: "checkpoints/libero/<dense run>/checkpoint_step_15000/pytorch_model"
 +  filter_action_io: false
-diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_random.yaml b/configs/libero_random.yaml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_random.yaml b/configs/libero_random.yaml
 --- a/configs/libero_random.yaml	1969-12-31 16:00:00
 +++ b/configs/libero_random.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,104 @@
@@ -970,7 +970,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/libero_random.ya
 +finetune:
 +  checkpoint_path: "checkpoints/libero/<dense run>/checkpoint_step_15000/pytorch_model"
 +  filter_action_io: false
-diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_early.yaml b/configs/robotwin_early.yaml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/robotwin_early.yaml b/configs/robotwin_early.yaml
 --- a/configs/robotwin_early.yaml	1969-12-31 16:00:00
 +++ b/configs/robotwin_early.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,174 @@
@@ -1148,7 +1148,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_early.y
 +finetune:
 +  checkpoint_path: "pretrained_models/Motus_robotwin2"
 +  filter_action_io: false
-diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_random.yaml b/configs/robotwin_random.yaml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/robotwin_random.yaml b/configs/robotwin_random.yaml
 --- a/configs/robotwin_random.yaml	1969-12-31 16:00:00
 +++ b/configs/robotwin_random.yaml	2026-11-30 15:36:14
 @@ -0,0 +1,174 @@
@@ -1326,7 +1326,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/configs/robotwin_random.
 +finetune:
 +  checkpoint_path: "pretrained_models/Motus_robotwin2"
 +  filter_action_io: false
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_common.py b/data/libero/libero_common.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/libero/libero_common.py b/data/libero/libero_common.py
 --- a/data/libero/libero_common.py	1969-12-31 16:00:00
 +++ b/data/libero/libero_common.py	2026-11-29 23:40:35
 @@ -0,0 +1,137 @@
@@ -1467,7 +1467,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_commo
 +    a = np.asarray(actions, dtype=np.float32).copy()
 +    a[..., 6] = np.where(a[..., 6] > 0.0, 1.0, -1.0)
 +    return a
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_converter.py b/data/libero/libero_converter.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/libero/libero_converter.py b/data/libero/libero_converter.py
 --- a/data/libero/libero_converter.py	1969-12-31 16:00:00
 +++ b/data/libero/libero_converter.py	2026-11-29 23:50:49
 @@ -0,0 +1,384 @@
@@ -1855,7 +1855,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_conve
 +
 +if __name__ == "__main__":
 +    main()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_task_map.json b/data/libero/libero_task_map.json
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/libero/libero_task_map.json b/data/libero/libero_task_map.json
 --- a/data/libero/libero_task_map.json	1969-12-31 16:00:00
 +++ b/data/libero/libero_task_map.json	2026-11-29 23:40:35
 @@ -0,0 +1,282 @@
@@ -2142,7 +2142,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/libero/libero_task_
 + }
 +}
 \ No newline at end of file
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_agilex_dataset.py b/data/robotwin2/robotwin_agilex_dataset.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/robotwin2/robotwin_agilex_dataset.py b/data/robotwin2/robotwin_agilex_dataset.py
 --- a/data/robotwin2/robotwin_agilex_dataset.py	2026-01-05 08:43:59
 +++ b/data/robotwin2/robotwin_agilex_dataset.py	2026-11-29 23:40:35
 @@ -70,6 +70,9 @@
@@ -2190,7 +2190,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_
          # Normalize actions and initial state
          # action_sequence = self._normalize_actions(action_sequence)
          # initial_state = self._normalize_actions(initial_state.unsqueeze(0)).squeeze(0)  # Normalize state same way as actions
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_data_convert/config.yml b/data/robotwin2/robotwin_data_convert/config.yml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/robotwin2/robotwin_data_convert/config.yml b/data/robotwin2/robotwin_data_convert/config.yml
 --- a/data/robotwin2/robotwin_data_convert/config.yml	2026-01-05 08:43:59
 +++ b/data/robotwin2/robotwin_data_convert/config.yml	2026-11-29 23:46:36
 @@ -56,7 +56,7 @@
@@ -2202,7 +2202,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_
  wan_repo_path: "path/to/Wan2.2-TI2V-5B"  # WAN model directory (contains T5 models)
  t5_max_length: 512
  
-diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_data_convert/robotwin_converter.py b/data/robotwin2/robotwin_data_convert/robotwin_converter.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/data/robotwin2/robotwin_data_convert/robotwin_converter.py b/data/robotwin2/robotwin_data_convert/robotwin_converter.py
 --- a/data/robotwin2/robotwin_data_convert/robotwin_converter.py	2026-01-05 08:43:59
 +++ b/data/robotwin2/robotwin_data_convert/robotwin_converter.py	2026-11-29 23:46:36
 @@ -135,11 +135,16 @@
@@ -2250,7 +2250,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/data/robotwin2/robotwin_
      try:
          converter = RobotWinConverter(args.config)
          converter.convert_dataset()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/aggregate_eval_results.py b/inference/libero/aggregate_eval_results.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/aggregate_eval_results.py b/inference/libero/aggregate_eval_results.py
 --- a/inference/libero/aggregate_eval_results.py	1969-12-31 16:00:00
 +++ b/inference/libero/aggregate_eval_results.py	2026-11-30 15:36:14
 @@ -0,0 +1,97 @@
@@ -2351,7 +2351,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/aggrega
 +
 +if __name__ == "__main__":
 +    main()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/eval_pool_libero.sh b/inference/libero/eval_pool_libero.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/eval_pool_libero.sh b/inference/libero/eval_pool_libero.sh
 --- a/inference/libero/eval_pool_libero.sh	1969-12-31 16:00:00
 +++ b/inference/libero/eval_pool_libero.sh	2026-11-29 23:50:49
 @@ -0,0 +1,136 @@
@@ -2491,7 +2491,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/eval_po
 +n=$(grep -c '"success_rate"' "${RUN_DIR}/run/results.jsonl" 2>/dev/null || echo 0)
 +echo "done pairs: ${n}; errors: $( [[ -f ${RUN_DIR}/run/errors.jsonl ]] && wc -l < "${RUN_DIR}/run/errors.jsonl" || echo 0 )"
 +echo "PARENT=${RUN_DIR}"
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/inference_libero_eval.py b/inference/libero/inference_libero_eval.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/inference_libero_eval.py b/inference/libero/inference_libero_eval.py
 --- a/inference/libero/inference_libero_eval.py	1969-12-31 16:00:00
 +++ b/inference/libero/inference_libero_eval.py	2026-11-30 15:36:14
 @@ -0,0 +1,422 @@
@@ -2917,7 +2917,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/inferen
 +    import tyro
 +
 +    tyro.cli(main)
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/motus_libero_policy.py b/inference/libero/motus_libero_policy.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/motus_libero_policy.py b/inference/libero/motus_libero_policy.py
 --- a/inference/libero/motus_libero_policy.py	1969-12-31 16:00:00
 +++ b/inference/libero/motus_libero_policy.py	2026-11-30 15:36:14
 @@ -0,0 +1,202 @@
@@ -3123,7 +3123,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/libero/motus_l
 +        if actions.shape != (self.chunk_size, ACTION_DIM):
 +            raise RuntimeError(f"unexpected action chunk shape {actions.shape}, expected {(self.chunk_size, ACTION_DIM)}")
 +        return actions, canvas, predicted_frames
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/aggregate_results.py b/inference/robotwin/Motus/aggregate_results.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/aggregate_results.py b/inference/robotwin/Motus/aggregate_results.py
 --- a/inference/robotwin/Motus/aggregate_results.py	1969-12-31 16:00:00
 +++ b/inference/robotwin/Motus/aggregate_results.py	2026-11-29 23:50:49
 @@ -0,0 +1,129 @@
@@ -3256,7 +3256,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +if __name__ == "__main__":
 +    import sys
 +    sys.exit(main())
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/bak/wan/modules/attention.py b/inference/robotwin/Motus/bak/wan/modules/attention.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/bak/wan/modules/attention.py b/inference/robotwin/Motus/bak/wan/modules/attention.py
 --- a/inference/robotwin/Motus/bak/wan/modules/attention.py	2026-01-05 08:43:59
 +++ b/inference/robotwin/Motus/bak/wan/modules/attention.py	2026-11-30 15:36:14
 @@ -1,4 +1,6 @@
@@ -3379,7 +3379,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
      half_dtypes = (torch.float16, torch.bfloat16)
      assert dtype in half_dtypes
      assert q.device.type == 'cuda' and q.size(-1) <= 256
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/bak/wan/modules/model.py b/inference/robotwin/Motus/bak/wan/modules/model.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/bak/wan/modules/model.py b/inference/robotwin/Motus/bak/wan/modules/model.py
 --- a/inference/robotwin/Motus/bak/wan/modules/model.py	2026-01-05 08:43:59
 +++ b/inference/robotwin/Motus/bak/wan/modules/model.py	2026-11-29 23:46:36
 @@ -234,7 +234,9 @@
@@ -3393,7 +3393,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
  
              # Split outputs back to respective modalities
              x_out = attn_out[:, :L_x, :, :]
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/deploy_policy.py b/inference/robotwin/Motus/deploy_policy.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/deploy_policy.py b/inference/robotwin/Motus/deploy_policy.py
 --- a/inference/robotwin/Motus/deploy_policy.py	2026-01-05 08:43:59
 +++ b/inference/robotwin/Motus/deploy_policy.py	2026-11-30 15:36:14
 @@ -52,11 +52,16 @@
@@ -3465,7 +3465,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
  
          # Build VLM inputs
          first_frame_pil = self._tensor_to_pil_image(current_frame.squeeze(0).cpu())
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/eval_pool_v2.sh b/inference/robotwin/Motus/eval_pool_v2.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/eval_pool_v2.sh b/inference/robotwin/Motus/eval_pool_v2.sh
 --- a/inference/robotwin/Motus/eval_pool_v2.sh	1969-12-31 16:00:00
 +++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-11-30 15:36:14
 @@ -0,0 +1,449 @@
@@ -3918,7 +3918,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +
 +echo ""
 +echo "[eval_pool_v2] DONE. Output at: $OUT_DIR"
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/fusion_mask.py b/inference/robotwin/Motus/fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/fusion_mask.py b/inference/robotwin/Motus/fusion_mask.py
 --- a/inference/robotwin/Motus/fusion_mask.py	1969-12-31 16:00:00
 +++ b/inference/robotwin/Motus/fusion_mask.py	2026-11-29 23:46:36
 @@ -0,0 +1,292 @@
@@ -4214,7 +4214,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +        ]
 +        if any(cell_mask[(L, q, k)] for q in Q_EXPERTS for k in K_MODES):
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
 --- a/inference/robotwin/Motus/inference_runner.py	1969-12-31 16:00:00
 +++ b/inference/robotwin/Motus/inference_runner.py	2026-11-30 15:36:14
 @@ -0,0 +1,607 @@
@@ -4825,7 +4825,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
-diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus/paths_config.yml b/inference/robotwin/Motus/paths_config.yml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/paths_config.yml b/inference/robotwin/Motus/paths_config.yml
 --- a/inference/robotwin/Motus/paths_config.yml	2026-01-05 08:43:59
 +++ b/inference/robotwin/Motus/paths_config.yml	2026-11-29 23:50:49
 @@ -21,4 +21,24 @@
@@ -4855,7 +4855,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/inference/robotwin/Motus
 +output_root: ""           # "" = <this directory>/output
 +resume_dir: ""            # an existing run directory to resume
 +t5_device: ""             # "cpu" keeps the T5 text encoder off the GPU (~11 GB)
-diff -ruN --exclude=__pycache__ --exclude=third_party a/models/motus.py b/models/motus.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/models/motus.py b/models/motus.py
 --- a/models/motus.py	2026-01-05 08:43:59
 +++ b/models/motus.py	2026-11-29 23:46:36
 @@ -710,32 +710,40 @@
@@ -4951,7 +4951,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/models/motus.py b/models
  
      def training_step(
          self,
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_libero.sh	2026-11-29 23:52:27
 @@ -0,0 +1,26 @@
@@ -4981,7 +4981,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +echo "[$(date -u)] fusion=$FUSION run=$RUN config=$CONFIG gpus=$GPUS flags=$FLAGS"
 +exec torchrun --nnodes=1 --nproc_per_node="$NGPU" --node_rank=0 --master_addr=127.0.0.1 --master_port="${MASTER_PORT:-29500}" \
 +    train/train.py --deepspeed configs/zero1.json --config "$CONFIG" --run_name "$RUN" --report_to "${REPORT_TO:-tensorboard}" $FLAGS
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_robotwin.sh	2026-11-29 23:52:27
 @@ -0,0 +1,25 @@
@@ -5010,7 +5010,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +echo "[$(date -u)] fusion=$FUSION run=$RUN config=$CONFIG gpus=$GPUS flags=$FLAGS"
 +exec torchrun --nnodes=1 --nproc_per_node="$NGPU" --node_rank=0 --master_addr=127.0.0.1 --master_port="${MASTER_PORT:-29500}" \
 +    train/train.py --deepspeed configs/zero1.json --config "$CONFIG" --run_name "$RUN" --report_to "${REPORT_TO:-tensorboard}" $FLAGS
-diff -ruN --exclude=__pycache__ --exclude=third_party a/train/fusion_mask.py b/train/fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/fusion_mask.py b/train/fusion_mask.py
 --- a/train/fusion_mask.py	1969-12-31 16:00:00
 +++ b/train/fusion_mask.py	2026-11-29 23:42:00
 @@ -0,0 +1,292 @@
@@ -5306,7 +5306,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/fusion_mask.py b/t
 +        ]
 +        if any(cell_mask[(L, q, k)] for q in Q_EXPERTS for k in K_MODES):
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
-diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.py b/train/test_fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/test_fusion_mask.py b/train/test_fusion_mask.py
 --- a/train/test_fusion_mask.py	1969-12-31 16:00:00
 +++ b/train/test_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,144 @@
@@ -5454,7 +5454,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/train/test_fusion_mask.p
 +
 +if __name__ == "__main__":
 +    main()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/train/train.py b/train/train.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/train.py b/train/train.py
 --- a/train/train.py	2026-01-05 08:43:59
 +++ b/train/train.py	2026-11-30 15:37:42
 @@ -23,7 +23,7 @@

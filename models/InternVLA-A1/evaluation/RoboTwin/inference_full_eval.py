@@ -6,6 +6,8 @@ random, see lerobot.policies.InternVLA_A1_3B.fusion_mask) and iterates over (tas
 rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
 30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
 crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
+A deployment checkpoint (deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) is evaluated with the default
+--args.fusion dense: the early-layer fusion is built into the model and no mask is installed.
 """
 import json
 import sys

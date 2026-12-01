@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
+import logging
 import math
 from copy import deepcopy
 
@@ -541,7 +542,7 @@ class WanAttention(torch.nn.Module):
         self.attn_caches = {} if cross_attention_dim_head is None else None
 
     def clear_pred_cache(self, cache_name):
-        if self.attn_caches is None:
+        if self.attn_caches is None or self.attn_caches.get(cache_name) is None:
             return
         cache = self.attn_caches[cache_name]
         is_pred = cache['is_pred']
@@ -890,12 +891,29 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                  attn_mode="torch",
                  layer_cutoff=None,
                  pruning_mode="none",
-                 random_seed=42):
+                 random_seed=42,
+                 structural_cut=False):
         r"""
         TODO
         """
         super().__init__()
         self.patch_size = patch_size
+        # structural_cut (evaluation, attn_mode='torch'): deployment counterpart of early-layer fusion. Under layer_cutoff
+        # the self-attention layers >= cutoff attend ONLY the slots the current forward just wrote (use_cut in
+        # WanAttention.forward), so nothing ever reads those layers' KV pools across forwards. With this flag
+        # create_empty_cache allocates no pool for them: no writes, no history, and the layer attends its own K/V, the
+        # identical key set the mask left visible. A cache-writing pass over observed frames (update_cache == 2) stops
+        # before those layers (see forward). Not a config key of the checkpoint: it is passed by the server
+        # (LINGBOT_STRUCTURAL_CUT=1) and the same checkpoint serves both paths.
+        self.structural_cut = bool(structural_cut)
+        if self.structural_cut:
+            if layer_cutoff is None:
+                raise ValueError("structural_cut=True requires layer_cutoff (it removes the KV pools of layers >= cutoff)")
+            if attn_mode != "torch":
+                raise ValueError("structural_cut is an evaluation (attn_mode='torch') feature")
+        # Runtime switch: under structural_cut, stop cache-writing passes at layer_cutoff (see forward). deploy/bench.py
+        # turns it off to measure that saving on its own.
+        self.structural_skip_cache_write = self.structural_cut
         # random-cutoff control (vs layercut): build the [num_layers,2,2] keep table once from
         # random_seed and publish it (+ pruning_mode) to FlexAttnFunc ClassVars so BOTH train
         # (FlexAttnFunc.forward) and eval (WanAttention.forward) read the SAME table. @register_to_config
@@ -956,10 +974,24 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                            device, dtype, batch_size):
         total_tolen = (attn_window // 2) * latent_token_per_chunk + (
             attn_window // 2) * action_token_per_chunk
+        n_alloc = 0
         for block in self.blocks:
-            block.attn1.init_kv_cache(cache_name, total_tolen,
-                                      self.num_attention_heads,
-                                      self.attention_head_dim, device, dtype, batch_size)
+            a = block.attn1
+            cut = (self.structural_cut and a.layer_cutoff is not None
+                   and a.layer_idx is not None and a.layer_idx >= a.layer_cutoff)
+            if cut:
+                # No pool: WanAttention.forward then sees no cache for this layer and attends its own K/V only, the
+                # same key set use_cut would have left unmasked.
+                a.attn_caches.pop(cache_name, None)
+                continue
+            n_alloc += 1
+            a.init_kv_cache(cache_name, total_tolen,
+                            self.num_attention_heads,
+                            self.attention_head_dim, device, dtype, batch_size)
+        if self.structural_cut:
+            logging.getLogger(__name__).info(
+                "[structural_cut] KV pools allocated for %d/%d blocks (layers >= %s have none)",
+                n_alloc, len(self.blocks), self.blocks[0].attn1.layer_cutoff)
     
     def _input_embed(self, latents, input_type='latent'):
         if input_type == 'latent':
@@ -1153,7 +1185,21 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             latent_time_steps, dtype=latent_hidden_states.dtype)
         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
 
-        for block in self.blocks:
+        # structural_cut: a pass over OBSERVED frames (update_cache == 2, from VA_Server._compute_kv_cache) runs only
+        # for its K/V writes (the caller discards the output) and blocks >= layer_cutoff own no KV pool. From there on
+        # the pass changes nothing, so it stops before them: the caches, and therefore every later prediction, are the
+        # same as running all blocks.
+        stop_at = (self.config.layer_cutoff
+                   if (update_cache == 2 and self.structural_cut and self.structural_skip_cache_write)
+                   else None)
+        for i, block in enumerate(self.blocks):
+            if stop_at is not None and i >= stop_at:
+                if not getattr(self, "_structural_stop_logged", False):
+                    self._structural_stop_logged = True
+                    logging.getLogger(__name__).info(
+                        "[structural_cut] cache-writing passes stop before block %d (blocks >= %d own no pool)",
+                        stop_at, stop_at)
+                return None
             latent_hidden_states = block(latent_hidden_states,
                                          text_hidden_states,
                                          timestep_proj,

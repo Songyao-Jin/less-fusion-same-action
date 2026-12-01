@@ -26,6 +26,8 @@ commit, kept here as `README_upstream.md`.
 | `evaluation/robotwin/eval_polict_client_openpi.py` | RoboTwin checkout taken from `ROBOTWIN_ROOT` |
 | `scripts/less_fusion/` | Training launchers for the paper's arms and the two parallel evaluation pools |
 | `tests/` | CPU checks (mask wiring, random keep table, config persistence) and two GPU regression tests |
+| `wan_va/modules/model.py` (`structural_cut`), `wan_va/wan_va_server.py`, `wan_va/configs/less_fusion.py` (`LINGBOT_STRUCTURAL_CUT`) | Deployment under early-layer fusion: no KV-cache pools for layers ≥ `layer_cutoff` and cache-writing passes stopped there; a server option, the weights are unchanged |
+| `deploy/bench.py` | In-process bench of the fusion mask against the structural cut: per-chunk latency, pool bytes, key lengths, action / latent differences |
 
 ## Fusion patterns: paper ↔ code
 
@@ -154,6 +156,25 @@ The RoboTwin and LIBERO environments are the upstream ones (`README_upstream.md`
 listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports, output tags and the per-task client
 time limit (`CLIENT_TIMEOUT`, RoboTwin) are environment variables (see the script headers); two LIBERO instances can
 share a host with disjoint GPUs and ports.
+
+## Deployment under early-layer fusion
+
+Under early-layer fusion with N layers (`layer_cutoff = N`) the self-attention layers ≥ N attend only the current
+chunk's own tokens, so their KV-cache pools, which hold the history of observed and generated frames and actions, are
+never read. With `structural_cut` the server allocates no pool for those layers and stops the cache-writing passes
+over observed frames before them; the layers attend their own keys and values, the same key set the mask leaves
+visible, so the actions are the same (up to one bf16 ulp of accumulation order once the history exceeds 2048 keys)
+with half the historical KV cache and shorter cache-writing passes. The weights are unchanged: the released early-half
+checkpoint serves both paths.
+
+```bash
+# the evaluation pools with the structural cut (an early checkpoint; refused for dense and random ones)
+LINGBOT_STRUCTURAL_CUT=1 LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
+
+# in-process bench: the mask against the structural cut on the same checkpoint (one GPU, no simulator, 40 chunks)
+python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15
+python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_equiv --sides mask,struct --math-sdpa --chunks 8
+```
 
 ## Tests
 

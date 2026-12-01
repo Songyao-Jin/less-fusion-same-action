@@ -126,6 +126,11 @@ class PaliGemmaWithExpertModel(nn.Module):
         else:
             models = [self.paligemma.language_model, self.gemma_expert.model]
             num_layers = self.paligemma.config.text_config.num_hidden_layers
+            if len(self.gemma_expert.model.layers) != num_layers:
+                raise NotImplementedError(
+                    "a model built with prefix_num_layers (deployment under early-layer fusion) is inference-only: the "
+                    f"joint forward pairs prefix layer i with expert layer i and has no prefix layer for expert layers >= {num_layers}"
+                )
 
             # Check if gradient checkpointing is enabled for any of the models
             use_gradient_checkpointing = (

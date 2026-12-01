@@ -31,12 +31,24 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = False
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
+    # Deployment under early-layer fusion ("Less Fusion, Same Action", Sec. 5; PyTorch inference only): build the
+    # PaliGemma text stack with only this many layers (0 = full depth, the default). Under early fusion with N layers
+    # (PI05_FUSION=early PI05_FUSION_LAYERS=N) the Action expert stops reading the Und expert at layers >= N, and the
+    # Und expert carries no loss of its own, so its text layers >= N are dead at inference. With prefix_num_layers = N
+    # they are never instantiated, never loaded (deploy/truncate_checkpoint.py removes them from the checkpoint;
+    # load_pytorch drops them from a full one) and their KV cache is never allocated. SigLIP, the language embedding
+    # and the full-depth Action expert are untouched: expert layers >= N run plain self-attention over the action
+    # tokens in PI0Pytorch.denoise_step, which is exactly what the fusion mask reduced them to, so a truncated
+    # checkpoint is served WITHOUT the fusion variables. The joint training forward raises.
+    prefix_num_layers: int = 0
 
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.prefix_num_layers < 0:
+            raise ValueError(f"prefix_num_layers must be >= 0, got {self.prefix_num_layers}")
 
     @property
     @override

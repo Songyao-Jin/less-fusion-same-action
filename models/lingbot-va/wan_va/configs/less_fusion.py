@@ -20,6 +20,9 @@ Training:
     LINGBOT_WANDB=1       enable wandb (then WANDB_API_KEY / WANDB_BASE_URL / WANDB_TEAM_NAME / WANDB_PROJECT as upstream)
 Evaluation:
     LINGBOT_EVAL_CKPT     checkpoint dir with transformer/ + vae/ + text_encoder/ + tokenizer/                (required)
+    LINGBOT_STRUCTURAL_CUT=1  deployment under early-layer fusion: an early (layer_cutoff) checkpoint is served without
+                          the KV pools of layers >= layer_cutoff and with cache-writing passes stopped there (the same
+                          actions as the mask, see deploy/README.md); refused for dense and random checkpoints
 """
 import copy
 import os
@@ -79,6 +82,7 @@ def _eval_cfg(base, name):
     if ckpt:
         cfg.wan22_pretrained_model_name_or_path = ckpt
     cfg.save_debug_pt = False   # no per-chunk latent / action / observation .pt dumps (tens of GB over a full evaluation)
+    cfg.structural_cut = os.environ.get("LINGBOT_STRUCTURAL_CUT", "0") == "1"
     return cfg
 
 

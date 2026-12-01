@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 import math
 
@@ -7,6 +8,7 @@ from torch import nn
 import torch.nn.functional as F  # noqa: N812
 
 from openpi.models_pytorch import fusion_mask
+from transformers.models.gemma import modeling_gemma
 
 import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
@@ -91,6 +93,25 @@ class PI0Pytorch(nn.Module):
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
+
+        # Deployment under early-layer fusion (Pi0Config.prefix_num_layers): shorten the PaliGemma text stack BEFORE it
+        # is built, so the dropped layers are never instantiated or loaded. The Action expert keeps its depth and
+        # denoise_step runs it past the shorter prefix cache. The fusion variables, if set, must describe the same
+        # pattern: a random mask or a different N would let a late expert layer read a prefix layer that no longer exists.
+        prefix_layers = int(getattr(config, "prefix_num_layers", 0) or 0)
+        if prefix_layers > 0:
+            if prefix_layers > paligemma_config.depth:
+                raise ValueError(
+                    f"prefix_num_layers={prefix_layers} exceeds the {config.paligemma_variant} depth {paligemma_config.depth}"
+                )
+            spec = fusion_mask.get_spec()
+            if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != prefix_layers):
+                raise ValueError(
+                    f"prefix_num_layers={prefix_layers} builds early-layer fusion with N = {prefix_layers} into the model; "
+                    f"it cannot be combined with {spec.describe()}: unset PI05_FUSION or use early with "
+                    f"PI05_FUSION_LAYERS={prefix_layers}"
+                )
+            paligemma_config = dataclasses.replace(paligemma_config, depth=prefix_layers)
 
         self.paligemma_with_expert = PaliGemmaWithExpertModel(
             paligemma_config,
@@ -386,6 +407,14 @@ class PI0Pytorch(nn.Module):
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
             noise = self.sample_noise(actions_shape, device)
 
+        state, prefix_pad_masks, past_key_values = self._sample_condition(observation)
+        return self._sample_denoise(device, state, prefix_pad_masks, past_key_values, noise, num_steps)
+
+    @torch.no_grad()
+    def _sample_condition(self, observation):
+        """Conditioning stage of sample_actions: SigLIP + language embedding and the prefix pass that fills the KV
+        cache. Split out of sample_actions without changing any op so that the two stages can be timed separately
+        (deploy/bench.py)."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
@@ -404,6 +433,12 @@ class PI0Pytorch(nn.Module):
             use_cache=True,
         )
 
+        return state, prefix_pad_masks, past_key_values
+
+    @torch.no_grad()
+    def _sample_denoise(self, device, state, prefix_pad_masks, past_key_values, noise, num_steps):
+        """Denoising stage of sample_actions: num_steps Euler steps of the Action expert over the prefix KV cache."""
+        bsize = state.shape[0]
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
@@ -423,6 +458,58 @@ class PI0Pytorch(nn.Module):
             x_t = x_t + dt * v_t
             time += dt
         return x_t
+
+    def _expert_tower_structural(self, suffix_embs, mask4d, position_ids, past_key_values, adarms_cond, n_prefix):
+        """Action expert over a prefix KV cache that holds fewer layers than the expert (Pi0Config.prefix_num_layers).
+
+        Same op sequence as the patched GemmaModel.forward of the HF path (entry bf16 cast, RoPE tables once per step
+        from the expert's own rotary_emb, AdaRMS gates from the input / post norms, _gated_residual, final norm), so a
+        full-depth model sent through this loop (`_force_expert_layer_loop = True`, deploy/bench.py --mode equiv)
+        reproduces gemma_expert.model.forward. Expert layer i < n_prefix reads its index-aligned cache entry exactly as
+        the HF path would (post-RoPE keys, same concatenation order, same mask); layers >= n_prefix attend nothing but
+        the action tokens (the suffix block of the mask), which is precisely what early-layer fusion left them. The
+        mask is [B, 1, Q, K] or, from fusion_mask.apply_fusion_mask, [L, B, 1, Q, K] with one slice per layer.
+        """
+        expert = self.paligemma_with_expert.gemma_expert.model
+        layers = expert.layers
+        attn0 = layers[0].self_attn
+        head_dim = attn0.head_dim
+        n_heads = attn0.config.num_attention_heads
+        bsz, suf_len = suffix_embs.shape[0], suffix_embs.shape[1]
+        per_layer = mask4d.dim() == 5
+        full_mask = mask4d[0] if per_layer else mask4d
+        self_mask = full_mask[:, :, :, -suf_len:]
+
+        hidden = suffix_embs
+        if attn0.q_proj.weight.dtype == torch.bfloat16:
+            hidden = hidden.to(torch.bfloat16)
+        cos, sin = expert.rotary_emb(hidden, position_ids)
+        for idx, layer in enumerate(layers):
+            attn = layer.self_attn
+            x, gate = layer.input_layernorm(hidden, cond=adarms_cond)
+            shp = (*x.shape[:-1], -1, head_dim)
+            q = attn.q_proj(x).view(shp).transpose(1, 2)
+            k = attn.k_proj(x).view(shp).transpose(1, 2)
+            v = attn.v_proj(x).view(shp).transpose(1, 2)
+            q, k = modeling_gemma.apply_rotary_pos_emb(q, k, cos, sin)
+            if idx < n_prefix:
+                ck, cv = past_key_values[idx][0], past_key_values[idx][1]
+                k = torch.cat([ck.to(k.dtype), k], dim=2)
+                v = torch.cat([cv.to(v.dtype), v], dim=2)
+                mask_i = mask4d[idx] if per_layer else full_mask
+            else:
+                mask_i = mask4d[idx][:, :, :, -suf_len:] if per_layer else self_mask
+            att, _ = modeling_gemma.eager_attention_forward(attn, q, k, v, mask_i, attn.scaling)
+            att = att.reshape(bsz, -1, n_heads * head_dim)
+            if att.dtype != attn.o_proj.weight.dtype:
+                att = att.to(attn.o_proj.weight.dtype)
+            res = modeling_gemma._gated_residual(hidden, attn.o_proj(att), gate)  # noqa: SLF001
+            y, gate2 = layer.post_attention_layernorm(res, cond=adarms_cond)
+            if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
+                y = y.to(torch.bfloat16)
+            hidden = modeling_gemma._gated_residual(res, layer.mlp(y), gate2)  # noqa: SLF001
+        out, _ = expert.norm(hidden, cond=adarms_cond)
+        return out
 
     def denoise_step(
         self,
@@ -454,16 +541,25 @@ class PI0Pytorch(nn.Module):
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        outputs_embeds, _ = self.paligemma_with_expert.forward(
-            attention_mask=full_att_2d_masks_4d,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=[None, suffix_embs],
-            use_cache=False,
-            adarms_cond=[None, adarms_cond],
-        )
-
-        suffix_out = outputs_embeds[1]
+        pwe = self.paligemma_with_expert
+        n_prefix = len(pwe.paligemma.language_model.layers)
+        if len(pwe.gemma_expert.model.layers) > n_prefix or getattr(self, "_force_expert_layer_loop", False):
+            # Deployment under early-layer fusion: the cache holds prefix layers 0..prefix_num_layers-1 only. The
+            # patched GemmaModel indexes past_key_values by layer_idx and would run past the cache, so the expert
+            # tower runs here as an explicit loop.
+            suffix_out = self._expert_tower_structural(
+                suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values, adarms_cond, n_prefix
+            )
+        else:
+            outputs_embeds, _ = pwe.forward(
+                attention_mask=full_att_2d_masks_4d,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=[None, suffix_embs],
+                use_cache=False,
+                adarms_cond=[None, adarms_cond],
+            )
+            suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.action_horizon :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)

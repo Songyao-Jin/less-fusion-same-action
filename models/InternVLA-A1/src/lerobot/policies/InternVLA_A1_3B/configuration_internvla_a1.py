@@ -138,6 +138,16 @@ class QwenA1Config(PreTrainedConfig):
     scale_factor: int = 8  # param for pixel shuffle / unshuffle
     lambda_gen: float = 0.01
 
+    # Deployment under early-layer fusion ("Less Fusion, Same Action", Sec. 5): build the Und and Gen experts with only
+    # this many layers (0 = full depth, the default). Under early fusion with N layers, Act layers >= N read no Und or
+    # Gen keys and Gen layers >= N read no Und keys; Und has no loss of its own and the Gen output is only used to
+    # decode images, so Und and Gen layers >= N are dead at action inference. With backbone_num_layers = N they are
+    # never instantiated, never loaded (deploy/truncate_checkpoint.py removes them from the checkpoint) and their KV
+    # cache is never allocated. The Act expert keeps its full depth: its layers >= N run plain self-attention over the
+    # action tokens in QwenA1.denoise_step, which is exactly what the fusion mask reduced them to, so a truncated
+    # checkpoint is evaluated WITHOUT a fusion mask. Inference only: the joint training forward raises.
+    backbone_num_layers: int = 0
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -149,6 +159,9 @@ class QwenA1Config(PreTrainedConfig):
 
         if self.dtype not in ["bfloat16", "float32"]:
             raise ValueError(f"Invalid dtype: {self.dtype}")
+
+        if self.backbone_num_layers < 0:
+            raise ValueError(f"backbone_num_layers must be >= 0, got {self.backbone_num_layers}")
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""

@@ -21,6 +21,11 @@ Masking a key block before the softmax and zeroing it after the softmax with ren
 training uses the former (no clone of the attention matrix), evaluation the latter. Nothing is written into the
 checkpoint: a checkpoint has to be evaluated under the pattern it was trained with. The sequence layout (L_und, L_gen,
 L_act) is read from the model's own embedding calls (`SequenceLengths`), so no external metadata is needed.
+
+Deployment checkpoints (deploy/truncate_checkpoint.py) keep only the first N Und and Gen layers and carry
+`backbone_num_layers = N` in their config.json: early-layer fusion with N layers is then built into the model
+(QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a checkpoint is evaluated with the default
+`dense` flag or, equivalently, with `early` and fusion_layers = N; any other pattern is refused.
 """
 
 from __future__ import annotations
@@ -339,6 +344,7 @@ class EvalInstall:
     skip: Optional[dict] = None
     act_modifier: Optional[Callable] = None
     gen_modifier: Optional[Callable] = None
+    structural_layers: Optional[int] = None   # deployment checkpoint: Und/Gen depth, the fusion is in the model
 
 
 def install_training_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> TrainingInstall:
@@ -365,6 +371,22 @@ def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = prin
     the Act and Gen experts' attention modules."""
     experts = policy.model.qwen3_vl_with_expert
     num_layers = len(experts.act_expert.layers)
+    n_backbone = len(experts.gen_expert.layers)
+    if n_backbone < num_layers:
+        # Deployment checkpoint (QwenA1Config.backbone_num_layers): Und/Gen keep layers 0..n_backbone-1 and Act layers
+        # >= n_backbone attend only the action tokens, i.e. early-layer fusion with N = n_backbone is structural.
+        if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
+            raise ValueError(
+                f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
+                f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
+                f"default dense flag, or early with fusion_layers = {n_backbone}"
+            )
+        install = EvalInstall(spec=FusionSpec("early", n_backbone), num_layers=num_layers, lengths=SequenceLengths(),
+                              structural_layers=n_backbone)
+        capture_sequence_lengths(policy.model, install.lengths)   # recorded for run_meta.json only
+        log(f"[fusion] deployment checkpoint: Und/Gen keep {n_backbone} of {num_layers} layers, Act layers >= "
+            f"{n_backbone} attend only the action tokens; early-layer fusion with N = {n_backbone} is structural, no mask installed")
+        return install
     install = EvalInstall(spec=spec, num_layers=num_layers, lengths=SequenceLengths())
     if not spec.active:
         log("[fusion] dense: native attention, no mask installed")
@@ -386,7 +408,7 @@ def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = prin
 
 
 def uninstall_eval_mask(policy, install: EvalInstall) -> None:
-    if not install.spec.active:
+    if not install.spec.active or install.structural_layers is not None:
         return
     experts = policy.model.qwen3_vl_with_expert
     for layer in list(experts.act_expert.layers) + list(experts.gen_expert.layers):
@@ -411,6 +433,8 @@ def fusion_meta_fields(install) -> dict:
         "random_seed": spec.seed if spec.mode == "random" else None,
         "num_layers": install.num_layers,
     }
+    if getattr(install, "structural_layers", None) is not None:
+        fields["structural_backbone_layers"] = install.structural_layers   # deployment checkpoint, no mask installed
     if spec.active and install.skip is not None:
         fields["removed_blocks"] = removed_blocks(install.skip)
         fields.update({k: [int(b) for b in v] for k, v in install.skip.items()})

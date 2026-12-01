@@ -83,13 +83,15 @@ class VA_Server:
                          'transformer'),
             torch_dtype=self.dtype,
             torch_device=self.device,
-            attn_mode="torch"
+            attn_mode="torch",
+            # deployment under early-layer fusion: no KV pools for layers >= layer_cutoff (LINGBOT_STRUCTURAL_CUT=1)
+            structural_cut=bool(getattr(job_config, "structural_cut", False)),
         )
         # The fusion pattern (layer_cutoff / pruning_mode / random_seed) is restored from transformer/config.json; log it
         # from the loaded model: the mask is applied at forward time, so this line is the evidence that it is active.
         cfg = self.transformer.config
         logger.info(f"[fusion] layer_cutoff={cfg.layer_cutoff} pruning_mode={cfg.pruning_mode} random_seed={cfg.random_seed if cfg.pruning_mode == 'random' else '-'} "
-              f"(from {job_config.wan22_pretrained_model_name_or_path})")
+              f"structural_cut={self.transformer.structural_cut} (from {job_config.wan22_pretrained_model_name_or_path})")
         shard_fn = shard_model
         self.transformer = _configure_model(model=self.transformer,
                                             shard_fn=shard_fn,

@@ -7,7 +7,8 @@ evaluation/RoboTwin/inference_full_eval.py:
 
   * loads the policy ONCE, iterates over (suite, task_idx) pairs,
   * re-applies the fusion pattern the checkpoint was trained with (--args.fusion dense | early | random)
-    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask,
+    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask (a deployment checkpoint with
+    backbone_num_layers in its config.json takes the default dense flag: the fusion is built into the model),
   * writes results.jsonl / errors.jsonl / summary.json / run_meta*.json.
 
 Protocol (A1.5 parity unless noted):

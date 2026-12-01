@@ -75,11 +75,13 @@ the same delta as a unified diff.
 
 | Policy | Benchmark | Variant | Checkpoint |
 |---|---|---|---|
-| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14 (early-half) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
+| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14 (early-half), full | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
+| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14, deployment (Und / Gen truncated to 14 layers) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
 | LingBot-VA | RoboTwin 2.0 | Early-layer fusion, N = 15 (early-half) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
 
 Evaluate a checkpoint under the pattern it was trained with (see below); the mask is applied inside attention at
-forward time and is not stored in the weights.
+forward time and is not stored in the weights. A deployment checkpoint is the exception: its depth is recorded in its
+own metadata and it is evaluated without any fusion flag (see [Efficient Deployment](#deployment)).
 
 <a id="quick-start"></a>
 
@@ -103,10 +105,10 @@ preparation docs are kept next to ours (`README_upstream.md`).
 ```
 less-fusion-same-action/
 ├── models/
-│   ├── openpi/           π0.5 (the PyTorch path of openpi) + the paper's changes
-│   ├── InternVLA-A1/
+│   ├── openpi/           π0.5 (the PyTorch path of openpi) + the paper's changes; deploy/ = deployment code (Section 5)
+│   ├── InternVLA-A1/     idem
 │   ├── Motus/
-│   └── lingbot-va/
+│   └── lingbot-va/       idem
 ├── patches/              one unified diff per policy against its upstream commit
 └── assets/               figures and rollout videos
 ```
@@ -222,6 +224,18 @@ PyTorch, batch size 1:
 
 Params = parameters loaded for inference; latency = median time per action chunk; historical KV = persistent
 cross-chunk cache at a matched history length.
+
+The deployment code is in each policy's `deploy/` directory (Motus is not part of this table):
+
+| Policy | Removed at deployment | Code |
+|---|---|---|
+| π0.5 | PaliGemma text layers ≥ N (`Pi0Config.prefix_num_layers`) | [`models/openpi/deploy/`](models/openpi/deploy/): `truncate_checkpoint.py` writes the deployment checkpoint, `bench.py` measures it and runs the equivalence gates |
+| InternVLA-A1 | Und and Gen layers ≥ N (`QwenA1Config.backbone_num_layers`) | [`models/InternVLA-A1/deploy/`](models/InternVLA-A1/deploy/): `truncate_checkpoint.py`, `check_equivalence.py`, `bench.py` |
+| LingBot-VA | The historical KV cache of layers ≥ N (`structural_cut`, `LINGBOT_STRUCTURAL_CUT=1` at the server; the weights are unchanged) | [`models/lingbot-va/deploy/`](models/lingbot-va/deploy/): `bench.py` |
+
+A deployment checkpoint carries its depth in its own metadata and is evaluated or served without any fusion flag; the
+equivalence gates check that it produces the same actions as the full checkpoint under the mask (details in the
+policy READMEs).
 
 <a id="citation"></a>
 

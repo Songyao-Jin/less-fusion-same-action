@@ -1,7 +1,7 @@
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-05-12 11:51:34
-+++ b/README.md	2026-11-30 16:54:20
-@@ -1,46 +1,127 @@
++++ b/README.md	2026-11-30 21:30:30
+@@ -1,46 +1,160 @@
 -# openpi
 -This is the openpi fork repo for running RoboCasa benchmark experiments. This fork is based on the original [openpi code](https://github.com/Physical-Intelligence/openpi) from the Physical Intelligence team.
 +# π0.5 (openpi) with sparsified expert connectivity
@@ -33,6 +33,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| `robotwin/` | RoboTwin 2.0 evaluation adapter (`policy_pi05_ws`, a websocket client policy for RoboTwin's harness) |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
 +| `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
++| `src/openpi/models/pi0_config.py` (`prefix_num_layers`), `src/openpi/models/model.py`, `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/policies/policy_config.py` | Deployment under early-layer fusion: the PaliGemma text stack built with N layers, the action expert at full depth with its layers ≥ N attending only the action tokens (`PI0Pytorch._expert_tower_structural`); the depth is read from the checkpoint's `structural_prune.json` or `PI05_PREFIX_LAYERS`; `sample_actions` split into a conditioning and a denoising stage |
++| `deploy/truncate_checkpoint.py`, `deploy/bench.py`, `tests/truncate_checkpoint_check.py` | Deployment checkpoint (pure Python), latency / memory bench and the equivalence gates against the masked full model |
 +
 +## Fusion patterns: paper ↔ code
 +
@@ -100,15 +102,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -cd openpi
 -pip install -e .
 -pip install -e packages/openpi-client/
--```
- 
--## Key files
--- Training: [scripts/train.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/train.py)
--- Evaluation: [scripts/serve_policy.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/serve_policy.py) and [examples/robocasa/main.py](https://github.com/robocasa-benchmark/openpi/blob/main/examples/robocasa/main.py)
--- Setting up configs: [src/openpi/training/config.py](https://github.com/robocasa-benchmark/openpi/blob/main/src/openpi/training/config.py)
++
 +### LIBERO
- 
--## Experiment workflow
++
 +Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from it and run 30k steps of the
 +unchanged `pi05_libero` config: global batch 256, lr 5e-5 constant after a 10k-step warm-up, EMA 0.999, fp32 master
 +weights + bf16 autocast, 8 GPUs with `OPENPI_RANK8_TWEAKS=1`.
@@ -116,6 +112,27 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +```bash
 +INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh early  pi05_libero_early9
 +INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh random pi05_libero_random
+ ```
+ 
+-## Key files
+-- Training: [scripts/train.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/train.py)
+-- Evaluation: [scripts/serve_policy.py](https://github.com/robocasa-benchmark/openpi/blob/main/scripts/serve_policy.py) and [examples/robocasa/main.py](https://github.com/robocasa-benchmark/openpi/blob/main/examples/robocasa/main.py)
+-- Setting up configs: [src/openpi/training/config.py](https://github.com/robocasa-benchmark/openpi/blob/main/src/openpi/training/config.py)
++### Checkpoints
+ 
+-## Experiment workflow
++Both launchers take 8 GPUs and one micro-batch per step on 141 GB cards; on smaller cards raise `OPENPI_GRAD_ACCUM`
++(same global batch, smaller micro-batches). Checkpoints land in `checkpoints/<config>/<exp_name>/<step>/` (weights,
++optimizer state and `assets/` with the normalization statistics; about 40 GB each, 55 GB with the EMA copy) every
++`SAVE_INTERVAL` steps (default 5000); `RESUME=1` continues a run. The launcher headers list the remaining variables.
++
++## Evaluation
++
++Start a policy server with the arm's variables, then run the benchmark client against it:
++
++```bash
++PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 8000 \
++    policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
  ```
 -# train model
 -XLA_PYTHON_CLIENT_MEM_FRACTION=1.0 python scripts/train.py \
@@ -128,7 +145,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 ---port=8000 policy:checkpoint \
 ---policy.config=<dataset-soup> \
 ---policy.dir=<checkpoint-path>
-+### Checkpoints
++- **RoboTwin 2.0**: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the
++  50 predicted actions executed per inference).
++- **LIBERO**: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server
++  started with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see
++  `examples/libero/README.md`).
  
 -# part b: run evals on server
 -python examples/robocasa/main.py \
@@ -136,35 +157,46 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 ---args.task_set <task-set> \
 ---args.split <split> \
 ---args.log_dir <checkpoint-path>
-+Both launchers take 8 GPUs and one micro-batch per step on 141 GB cards; on smaller cards raise `OPENPI_GRAD_ACCUM`
-+(same global batch, smaller micro-batches). Checkpoints land in `checkpoints/<config>/<exp_name>/<step>/` (weights,
-+optimizer state and `assets/` with the normalization statistics; about 40 GB each, 55 GB with the EMA copy) every
-+`SAVE_INTERVAL` steps (default 5000); `RESUME=1` continues a run. The launcher headers list the remaining variables.
++## Deployment under early-layer fusion
  
 -# report evaluation results
 -python examples/robocasa/get_eval_stats.py \
 ---dir <checkpoint-path>
-+## Evaluation
-+
-+Start a policy server with the arm's variables, then run the benchmark client against it:
++Under early-layer fusion with N layers the action expert stops reading the Und expert at layers ≥ N, and the Und
++expert carries no loss of its own, so the PaliGemma text layers ≥ N are never used at inference. A deployment
++checkpoint drops them: `Pi0Config.prefix_num_layers = N` builds the text stack with N layers and keeps the action
++expert at full depth, whose layers ≥ N attend only the action tokens (`PI0Pytorch._expert_tower_structural`). SigLIP,
++the language embedding and the expert are untouched. Such a checkpoint is served without the fusion variables: its
++depth is read from `structural_prune.json` next to `model.safetensors` (`PI05_PREFIX_LAYERS=N` requests the same build
++from a full checkpoint).
 +
 +```bash
-+PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 8000 \
-+    policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
++# write the deployment checkpoint: PaliGemma text layers >= 9 removed, structural_prune.json written (pure Python)
++python deploy/truncate_checkpoint.py checkpoints/pi05_robotwin_cotrain/<exp_name>/200000 ckpts/early9_deploy --layers 9
++
++# serve it like any checkpoint, without PI05_FUSION*
++python scripts/serve_policy.py --port 8000 policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=ckpts/early9_deploy
++
++# equivalence gates on one GPU: the structural expert loop against the HF expert path, the truncated build against the
++# full build under the mask (cache layers 0..N-1 and actions), the truncated file against the in-memory truncation
++python deploy/bench.py --mode equiv --ckpt <full early-half checkpoint> --config pi05_robotwin_cotrain --layers 9 \
++    --truncated ckpts/early9_deploy --dtype float32
++
++# latency, memory and KV cache (the setting of the paper's deployment table: one GPU, eager PyTorch, batch size 1)
++python deploy/bench.py --ckpt <full checkpoint> --config pi05_robotwin_cotrain                  # dense
++python deploy/bench.py --ckpt ckpts/early9_deploy --config pi05_robotwin_cotrain                # early-half, deployed
  ```
 +
-+- **RoboTwin 2.0**: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the
-+  50 predicted actions executed per inference).
-+- **LIBERO**: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server
-+  started with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see
-+  `examples/libero/README.md`).
++The full checkpoint stays the one to fine-tune or to serve under the mask; the deployment checkpoint is inference only
++(the joint training forward refuses it). `--config` is `pi05_libero` for the LIBERO arms.
 +
 +## Tests
 +
++`python tests/truncate_checkpoint_check.py` checks the checkpoint truncation on CPU (no torch needed).
 +`python tests/fusion_mask_check.py --skip-integration` runs the mask-construction checks on CPU; with
 +`--ckpt <pytorch weights dir>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and
 +that the N = 18 mask is bit-identical to Dense.
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 03:04:06
 @@ -0,0 +1,46 @@
@@ -214,7 +246,691 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/REA
 +python examples/robocasa/get_eval_stats.py \
 +--dir <checkpoint-path>
 +```
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/README.md b/robotwin/README.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
+--- a/deploy/bench.py	1969-12-31 16:00:00
++++ b/deploy/bench.py	2026-11-30 21:32:20
+@@ -0,0 +1,512 @@
++#!/usr/bin/env python
++"""Deployment bench and equivalence gates for pi0.5 (openpi PyTorch) under early-layer fusion.
++
++Builds the policy the way scripts/serve_policy.py does (policy_config.create_trained_policy on a training config),
++feeds an observation shaped like the RoboTwin client (3 cameras, uint8 CHW, 14-dim state, prompt) and reports
++accounting / memory / KV cache / latency split into the conditioning stage (SigLIP + language embedding + prefix pass)
++and the denoising stage. The PaliGemma text depth comes from the checkpoint (structural_prune.json, written by
++deploy/truncate_checkpoint.py) or from --prefix-layers on a full checkpoint.
++
++    python deploy/bench.py --ckpt <full ckpt>                                        # dense
++    python deploy/bench.py --ckpt <full ckpt> --prefix-layers 9                      # early-half, deployed
++    python deploy/bench.py --ckpt <truncated ckpt>                                   # same, from the truncated file
++    python deploy/bench.py --mode equiv --ckpt <full ckpt> --layers 9 [--truncated <truncated ckpt>] --dtype float32
++
++--mode equiv runs the gates in one process, with the prefix embedding (SigLIP + language) recorded on one side and
++REPLAYED into the other so that only the transformer stacks are compared:
++  gate A  full-depth build: the HF expert path vs the structural expert loop of PI0Pytorch.denoise_step (bit-identical)
++  gate B  full-depth build under the early-fusion mask (N layers) vs prefix_num_layers = N (cache layers 0..N-1, actions)
++  gate C  the truncated checkpoint directory vs the in-memory truncation of gate B (bit-identical)
++The config is --config (pi05_robotwin_cotrain for the RoboTwin arms, pi05_libero for LIBERO).
++"""
++from __future__ import annotations
++
++import argparse
++import dataclasses
++import gc
++import json
++import os
++import statistics
++import sys
++import time
++from pathlib import Path
++
++os.environ.setdefault("JAX_PLATFORMS", "cpu")
++os.environ.setdefault("HF_HUB_OFFLINE", "1")
++
++import numpy as np
++import torch
++
++from openpi.models_pytorch import fusion_mask
++from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
++from openpi.policies import policy_config as _policy_config
++from openpi.training import config as _config
++
++_ST_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I8": 1, "U8": 1, "BOOL": 1, "F64": 8}
++INSTRUCTION = "Use the left arm to open the medium-sized rectangular microwave with textured top."
++
++
++def log(*a):
++    print(*a, flush=True)
++
++
++def mib(x):
++    return x / 2**20
++
++
++def det_flags():
++    torch.backends.cudnn.benchmark = False
++    torch.backends.cudnn.deterministic = True
++    torch.backends.cuda.matmul.allow_tf32 = False
++    torch.backends.cudnn.allow_tf32 = False
++    torch.set_float32_matmul_precision("highest")
++
++
++# ----------------------------------------------------------------------------- build
++def build_policy(ckpt: str, prefix_layers: int, dtype: str, config_name: str):
++    cfg = _config.get_config(config_name)
++    if prefix_layers > 0:
++        cfg = dataclasses.replace(cfg, model=dataclasses.replace(cfg.model, prefix_num_layers=int(prefix_layers)))
++    t0 = time.time()
++    policy = _policy_config.create_trained_policy(cfg, ckpt, pytorch_device="cuda")
++    t_load = time.time() - t0
++    model = policy._model  # noqa: SLF001
++    # eager: the serve path wraps sample_actions in torch.compile; the gates and the main timing rows run eager
++    model.sample_actions = PI0Pytorch.sample_actions.__get__(model)
++    policy._sample_actions = model.sample_actions  # noqa: SLF001
++    if dtype == "float32":
++        model.float()
++    else:
++        model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")   # the serve precision (mixed)
++    model.eval()
++    torch.set_float32_matmul_precision("highest" if dtype == "float32" else "high")
++    return policy, model, cfg, t_load
++
++
++def accounting(model, ckpt: str) -> dict:
++    """Checkpoint header vs the model's state_dict. Tied parameters (embed_tokens <-> lm_head) are stored once, so a
++    model key is covered when a key sharing its storage is in the file."""
++    from safetensors import safe_open
++
++    sd = model.state_dict()
++    model_keys = set(sd)
++    ckpt_t = {}
++    with safe_open(str(Path(ckpt) / "model.safetensors"), framework="pt") as f:
++        for k in f.keys():
++            sl = f.get_slice(k)
++            shape = tuple(sl.get_shape())
++            n = int(np.prod(shape)) if shape else 1
++            ckpt_t[k] = (n, n * _ST_BYTES[sl.get_dtype()])
++    dropped = sorted(set(ckpt_t) - model_keys)
++    ptr: dict[int, list[str]] = {}
++    for k, t in sd.items():
++        ptr.setdefault(t.data_ptr(), []).append(k)
++    missing = sorted(k for k in model_keys - set(ckpt_t) if not any(o in ckpt_t for o in ptr[sd[k].data_ptr()]))
++    layers = sorted({int(k.split(".language_model.layers.")[1].split(".")[0]) for k in dropped if ".language_model.layers." in k})
++    other = [k for k in dropped if ".language_model.layers." not in k]
++    pwe = model.paligemma_with_expert
++    params = {
++        "paligemma_text": sum(p.numel() for p in pwe.paligemma.language_model.parameters()),
++        "siglip+proj": sum(p.numel() for n, p in pwe.paligemma.named_parameters() if "language_model" not in n),
++        "expert": sum(p.numel() for p in pwe.gemma_expert.parameters()),
++        "total": sum(p.numel() for p in model.parameters()),
++    }
++    return {
++        "depth": {"prefix": len(pwe.paligemma.language_model.layers), "expert": len(pwe.gemma_expert.model.layers)},
++        "params": params,
++        "ckpt_tensors": len(ckpt_t), "ckpt_bytes_total": sum(b for _, b in ckpt_t.values()),
++        "dropped_tensors": len(dropped), "dropped_numel": sum(ckpt_t[k][0] for k in dropped),
++        "dropped_bytes_on_disk": sum(ckpt_t[k][1] for k in dropped),
++        "dropped_prefix_layers": layers, "dropped_other_keys": other, "missing_keys": missing,
++    }
++
++
++# ----------------------------------------------------------------------------- inputs / hooks
++def make_obs(seed: int, height: int, width: int, state_dim: int = 14):
++    rng = np.random.RandomState(seed)
++
++    def cam():
++        return np.transpose(rng.randint(0, 256, (height, width, 3), dtype=np.uint8), (2, 0, 1))
++    return {"state": np.zeros(state_dim, dtype=np.float32),
++            "images": {"cam_high": cam(), "cam_left_wrist": cam(), "cam_right_wrist": cam()}, "prompt": INSTRUCTION}
++
++
++class Hooks:
++    """Prefill timing + cache capture (paligemma_with_expert.forward) and embed_prefix record / replay."""
++
++    def __init__(self, model):
++        self.model = model
++        self.pkv = None
++        self.prefill_events = []
++        self.rec = []
++        self.record = True
++        self.play = None
++        self.lengths = {}
++        pwe = model.paligemma_with_expert
++        orig_fwd = pwe.forward
++
++        def fwd(*a, **kw):
++            ie = kw.get("inputs_embeds")
++            is_prefill = ie is not None and ie[1] is None
++            if is_prefill:
++                e0 = torch.cuda.Event(enable_timing=True); e0.record()
++            out = orig_fwd(*a, **kw)
++            if is_prefill:
++                e1 = torch.cuda.Event(enable_timing=True); e1.record()
++                self.prefill_events.append((e0, e1))
++                self.pkv = out[1]
++            return out
++        pwe.forward = fwd
++
++        orig_ep = model.embed_prefix
++
++        def embed_prefix(*a, **kw):
++            if self.play is not None:
++                out = self.play
++            else:
++                out = orig_ep(*a, **kw)
++                if self.record:
++                    self.rec.append(tuple(t.detach().clone() for t in out))
++            self.lengths["L_prefix"] = int(out[1].shape[1])
++            return out
++        model.embed_prefix = embed_prefix
++
++        orig_es = model.embed_suffix
++
++        def embed_suffix(*a, **kw):
++            out = orig_es(*a, **kw)
++            self.lengths["L_suffix"] = int(out[1].shape[1])
++            return out
++        model.embed_suffix = embed_suffix
++        self._orig = (pwe, orig_fwd, orig_ep, orig_es)
++
++    def restore(self):
++        pwe, orig_fwd, orig_ep, orig_es = self._orig
++        pwe.forward = orig_fwd
++        self.model.embed_prefix = orig_ep
++        self.model.embed_suffix = orig_es
++
++    def reset(self):
++        self.pkv = None
++        self.prefill_events.clear()
++        self.rec.clear()
++
++    def prefill_ms(self):
++        return sum(a.elapsed_time(b) for a, b in self.prefill_events)
++
++
++def clone_outputs(obj):
++    if isinstance(obj, torch.Tensor):
++        return obj.clone()
++    if isinstance(obj, tuple):
++        return tuple(clone_outputs(x) for x in obj)
++    if isinstance(obj, list):
++        return [clone_outputs(x) for x in obj]
++    return obj
++
++
++class StageTimer:
++    """CUDA-event timing of PI0Pytorch._sample_condition (SigLIP + language embedding + prefix pass) and
++    PI0Pytorch._sample_denoise (the Euler loop)."""
++
++    def __init__(self, model, clone_cond_outputs=False):
++        self.events = []
++        cond_fn, den_fn = model._sample_condition, model._sample_denoise  # noqa: SLF001
++
++        def timed(name, fn):
++            def w(*a, **kw):
++                e0 = torch.cuda.Event(enable_timing=True); e0.record()
++                out = fn(*a, **kw)
++                e1 = torch.cuda.Event(enable_timing=True); e1.record()
++                self.events.append((name, e0, e1))
++                if name == "cond" and clone_cond_outputs:
++                    out = clone_outputs(out)
++                return out
++            return w
++        model._sample_condition = timed("cond", cond_fn)  # noqa: SLF001
++        model._sample_denoise = timed("den", den_fn)  # noqa: SLF001
++
++    def reset(self):
++        self.events.clear()
++
++    def ms(self, name):
++        return sum(e0.elapsed_time(e1) for n, e0, e1 in self.events if n == name)
++
++
++def cache_kv(pkv, i):
++    return pkv[i][0], pkv[i][1]
++
++
++def cache_stats(pkv):
++    n = len(pkv)
++    tot = 0
++    lens = []
++    for i in range(n):
++        k, v = cache_kv(pkv, i)
++        tot += k.numel() * k.element_size() + v.numel() * v.element_size()
++        lens.append(int(k.shape[-2]))
++    k0, _ = cache_kv(pkv, 0)
++    return {"layers": n, "tokens_per_layer": lens[0], "tokens_all_same": len(set(lens)) <= 1, "bytes": tot,
++            "shape_per_layer_k": list(k0.shape), "dtype": str(k0.dtype)}
++
++
++def cache_tensors(pkv, n):
++    return [(cache_kv(pkv, i)[0].detach().float().cpu(), cache_kv(pkv, i)[1].detach().float().cpu()) for i in range(n)]
++
++
++def infer(policy, obs, noise):
++    with torch.no_grad():
++        out = policy.infer(obs, noise=noise)
++    torch.cuda.synchronize()
++    return torch.as_tensor(np.asarray(out["actions"], dtype=np.float32))
++
++
++def maxdiff(a, b):
++    return float((a.float() - b.float()).abs().max())
++
++
++def cmp_cache(ca, cb, n):
++    worst, exact = 0.0, True
++    for i in range(n):
++        worst = max(worst, maxdiff(ca[i][0], cb[i][0]), maxdiff(ca[i][1], cb[i][1]))
++        exact = exact and torch.equal(ca[i][0], cb[i][0]) and torch.equal(ca[i][1], cb[i][1])
++    return worst, exact
++
++
++# ----------------------------------------------------------------------------- bench
++def run_bench(args):
++    torch.cuda.reset_peak_memory_stats()
++    base_alloc = torch.cuda.memory_allocated()
++    fusion_mask.set_spec(fusion_mask.FusionSpec(mode="early", fusion_layers=args.reference_cutoff) if args.reference_cutoff
++                         else fusion_mask.FusionSpec())
++    policy, model, cfg, t_load = build_policy(args.ckpt, args.prefix_layers, args.dtype, args.config)
++    if args.matmul_precision:
++        torch.set_float32_matmul_precision(args.matmul_precision)
++    if args.force_loop:
++        model._force_expert_layer_loop = True  # noqa: SLF001
++    acc = accounting(model, args.ckpt)
++    torch.cuda.synchronize()
++    resident = torch.cuda.memory_allocated() - base_alloc
++    log(f"[build] depth prefix/expert = {acc['depth']}  load {t_load:.1f}s  {fusion_mask.get_spec().describe()}")
++    log(f"[acct ] params text={acc['params']['paligemma_text']/1e6:.1f}M siglip+proj={acc['params']['siglip+proj']/1e6:.1f}M "
++        f"expert={acc['params']['expert']/1e6:.1f}M total={acc['params']['total']/1e6:.1f}M")
++    log(f"[acct ] ckpt tensors={acc['ckpt_tensors']} ({mib(acc['ckpt_bytes_total']):.0f} MiB); not loaded: {acc['dropped_tensors']} tensors, "
++        f"{acc['dropped_numel']/1e6:.1f}M params, {mib(acc['dropped_bytes_on_disk']):.0f} MiB; prefix layers={acc['dropped_prefix_layers']} "
++        f"other={acc['dropped_other_keys'][:3]} missing={acc['missing_keys'][:3]}")
++    log(f"[mem  ] resident after load ({args.dtype}): {mib(resident):.0f} MiB")
++
++    hooks = Hooks(model)
++    obs = make_obs(args.seed, args.height, args.width)
++    noise = np.random.RandomState(args.seed).randn(cfg.model.action_horizon, cfg.model.action_dim).astype(np.float32)
++    actions = infer(policy, obs, noise)
++    log(f"[len  ] {hooks.lengths}  (prefix = 3 x 256 image tokens + prompt / state tokens, suffix = {cfg.model.action_horizon})")
++    cs = cache_stats(hooks.pkv)
++    log(f"[cache] layers={cs['layers']} tokens/layer={cs['tokens_per_layer']} K shape={cs['shape_per_layer_k']} dtype={cs['dtype']} bytes={mib(cs['bytes']):.1f} MiB")
++    log(f"[act  ] shape={tuple(actions.shape)} mean={actions.mean():.5f} std={actions.std():.5f}")
++
++    equiv = {}
++    if args.save_actions:
++        torch.save({"actions": actions, "cache": cache_tensors(hooks.pkv, cs["layers"]), "meta": vars(args)}, args.save_actions)
++        log(f"[save ] -> {args.save_actions}")
++    if args.compare_actions:
++        ref = torch.load(args.compare_actions)
++        d = maxdiff(actions, ref["actions"])
++        n = min(len(ref["cache"]), cs["layers"])
++        cw, cex = cmp_cache(cache_tensors(hooks.pkv, n), ref["cache"], n)
++        equiv = {"actions_max_abs": d, "cache_layers": n, "cache_max_abs": cw, "cache_exact": cex}
++        log(f"[equiv] vs {args.compare_actions}: actions max|d|={d:.3e}  cache[0:{n}] max|d|={cw:.3e} exact={cex}")
++
++    import torch._dynamo.utils as _dyn  # noqa: PLC0415
++    stage = None
++    comp = {"mode": args.compile, "compile_mode": None if args.compile == "none" else args.compile_mode}
++    if args.compile == "none":
++        stage = StageTimer(model)
++    else:
++        ref_actions = infer(policy, obs, noise)
++        hooks.restore()
++        _dyn.counters.clear()
++        if args.compile == "whole":
++            model.sample_actions = torch.compile(PI0Pytorch.sample_actions.__get__(model), mode=args.compile_mode)
++            policy._sample_actions = model.sample_actions  # noqa: SLF001
++        else:
++            model._sample_condition = torch.compile(PI0Pytorch._sample_condition.__get__(model), mode=args.compile_mode)  # noqa: SLF001
++            model._sample_denoise = torch.compile(PI0Pytorch._sample_denoise.__get__(model), mode=args.compile_mode)  # noqa: SLF001
++            stage = StageTimer(model, clone_cond_outputs=True)
++        t0 = time.time()
++        comp_actions = infer(policy, obs, noise)
++        comp["first_call_s"] = time.time() - t0
++        comp["actions_vs_eager_max_abs"] = maxdiff(comp_actions, ref_actions)
++        comp["graph_breaks"] = int(sum(_dyn.counters["graph_break"].values()))
++        comp["unique_graphs"] = int(_dyn.counters["stats"]["unique_graphs"])
++        log(f"[compile] {args.compile}: first call {comp['first_call_s']:.0f}s | graphs {comp['unique_graphs']} | "
++            f"graph breaks {comp['graph_breaks']} | actions vs eager max|d|={comp['actions_vs_eager_max_abs']:.3e}")
++    mode_str = "eager" if args.compile == "none" else f"compiled {args.compile} {args.compile_mode}"
++    hooks.record = False
++    with torch.no_grad():
++        for _ in range(args.warmup):
++            hooks.reset(); stage and stage.reset(); policy.infer(obs, noise=noise)
++        torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
++        graphs_before = int(_dyn.counters["stats"]["unique_graphs"])
++        totals, prefills, conds, dens = [], [], [], []
++        for _ in range(args.iters):
++            hooks.reset(); stage and stage.reset()
++            e0 = torch.cuda.Event(enable_timing=True); e1 = torch.cuda.Event(enable_timing=True)
++            torch.cuda.synchronize(); e0.record()
++            policy.infer(obs, noise=noise)
++            e1.record(); torch.cuda.synchronize()
++            totals.append(e0.elapsed_time(e1)); prefills.append(hooks.prefill_ms())
++            if stage is not None:
++                conds.append(stage.ms("cond")); dens.append(stage.ms("den"))
++        peak = torch.cuda.max_memory_allocated() - base_alloc
++        comp["recompiles_during_timing"] = int(_dyn.counters["stats"]["unique_graphs"]) - graphs_before
++
++    def q(xs, p):
++        xs = sorted(xs)
++        return xs[min(len(xs) - 1, int(round(p * (len(xs) - 1))))]
++    lat = {"total_ms": {"p50": q(totals, .5), "p90": q(totals, .9), "mean": statistics.mean(totals), "std": statistics.pstdev(totals)},
++           "iters": args.iters, "warmup": args.warmup}
++    if args.compile == "none":
++        lat["backbone_prefill_ms"] = {"p50": q(prefills, .5), "p90": q(prefills, .9)}
++    if conds:
++        lat["cond_ms"] = {"p50": q(conds, .5), "p90": q(conds, .9), "mean": statistics.mean(conds)}
++        lat["denoise_stage_ms"] = {"p50": q(dens, .5), "p90": q(dens, .9), "mean": statistics.mean(dens)}
++    cond_s = f"cond {lat['cond_ms']['p50']:.1f} + denoise {lat['denoise_stage_ms']['p50']:.1f}" if conds else "stages n/a"
++    bb_s = f" | prefix pass {lat['backbone_prefill_ms']['p50']:.1f}" if "backbone_prefill_ms" in lat else ""
++    log(f"[lat  ] total p50={lat['total_ms']['p50']:.1f} p90={lat['total_ms']['p90']:.1f} (std {lat['total_ms']['std']:.1f}) ms | "
++        f"{cond_s}{bb_s} | steps=10 ({mode_str}, matmul {torch.get_float32_matmul_precision()}) | recompiles {comp['recompiles_during_timing']}")
++    log(f"[mem  ] peak allocated during inference: {mib(peak):.0f} MiB")
++    a = acc["params"]
++    row = "| " + " | ".join([args.tag or f"N={acc['depth']['prefix']}", args.dtype, args.compile,
++                             f"{a['paligemma_text']/1e6:.0f}/{a['siglip+proj']/1e6:.0f}/{a['expert']/1e6:.0f}/{a['total']/1e6:.0f}M",
++                             f"{mib(resident):.0f}", f"{mib(peak):.0f}", f"{cs['layers']}x{cs['tokens_per_layer']} = {mib(cs['bytes']):.1f}",
++                             f"{lat['cond_ms']['p50']:.1f}" if conds else "-", f"{lat['denoise_stage_ms']['p50']:.1f}" if conds else "-",
++                             f"{lat['total_ms']['p50']:.1f} / {lat['total_ms']['p90']:.1f}"]) + " |"
++    log(row)
++    if args.out:
++        Path(args.out).write_text(json.dumps({"tag": args.tag, "args": vars(args), "gpu": torch.cuda.get_device_name(0),
++                                              "torch": torch.__version__, "matmul_precision": torch.get_float32_matmul_precision(),
++                                              "lengths": hooks.lengths, "accounting": {k: v for k, v in acc.items() if k != "dropped_other_keys"},
++                                              "memory": {"resident": resident, "peak": peak}, "cache": cs, "latency": lat, "compile": comp,
++                                              "equivalence": equiv, "row": row}, indent=1))
++        log(f"[out  ] {args.out}")
++
++
++# ----------------------------------------------------------------------------- equivalence gates
++def _cuda_free():
++    gc.collect()
++    torch.cuda.empty_cache()
++
++
++def run_equiv(args):
++    """Each side lives in its own function so the model is released on return (two fp32 pi0.5 models do not fit
++    next to a tenant on a 44 GB card)."""
++    det_flags()
++    N = args.layers
++    report = {"dtype": args.dtype, "layers": N}
++    obs = make_obs(args.seed, args.height, args.width)
++    cpu = lambda ts: tuple(t.detach().cpu() for t in ts)  # noqa: E731
++
++    def side_gate_a(ck):
++        fusion_mask.set_spec(fusion_mask.FusionSpec())
++        policy, model, cfg, _ = build_policy(ck, 0, args.dtype, args.config)
++        noise = np.random.RandomState(args.seed).randn(cfg.model.action_horizon, cfg.model.action_dim).astype(np.float32)
++        h = Hooks(model)
++        a1 = infer(policy, obs, noise); c1 = cache_tensors(h.pkv, len(h.pkv)); e1 = h.rec[0]
++        h.reset(); a2 = infer(policy, obs, noise); c2 = cache_tensors(h.pkv, len(h.pkv)); e2 = h.rec[0]
++        emb_d = max(maxdiff(x, y) for x, y in zip(e1, e2)); cw, cex = cmp_cache(c1, c2, len(c1))
++        log(f"[repeat] same build twice: embed_prefix d={emb_d:.2e} cache d={cw:.2e} exact={cex} actions d={maxdiff(a1, a2):.2e}  lengths={h.lengths}")
++        h.play = e1; h.reset(); model._force_expert_layer_loop = True  # noqa: SLF001
++        a3 = infer(policy, obs, noise); c3 = cache_tensors(h.pkv, len(h.pkv))
++        cw2, cex2 = cmp_cache(c1, c3, len(c1)); ad = maxdiff(a1, a3); aok = ad <= args.atol
++        log(f"[gate A] structural expert loop vs HF expert path (same prefill): cache d={cw2:.2e} exact={cex2} | "
++            f"actions max|d|={ad:.3e} exact={torch.equal(a1, a3)} -> {'OK' if aok else 'FAIL'}")
++        return {"repeat": {"embed": emb_d, "cache": cw, "cache_exact": cex, "actions": maxdiff(a1, a2)},
++                "gateA": {"cache_exact": cex2, "actions_maxdiff": ad, "actions_exact": bool(torch.equal(a1, a3)), "ok": bool(aok)}}, noise
++
++    def side_ref(ck, noise):
++        fusion_mask.set_spec(fusion_mask.FusionSpec(mode="early", fusion_layers=N))
++        A, mA, _, _ = build_policy(ck, 0, args.dtype, args.config)
++        hA = Hooks(mA)
++        a_ref = infer(A, obs, noise); c_ref = cache_tensors(hA.pkv, len(hA.pkv)); e_ref = cpu(hA.rec[0]); csA = cache_stats(hA.pkv)
++        log(f"[ref   ] masked full-depth ({fusion_mask.get_spec().describe()[:60]}...): cache layers={csA['layers']} bytes={mib(csA['bytes']):.1f} MiB")
++        return a_ref, c_ref, e_ref, csA
++
++    def side_struct(ck, noise, a_ref, c_ref, e_ref, csA, prefix_layers, label):
++        fusion_mask.set_spec(fusion_mask.FusionSpec())
++        S, mS, _, _ = build_policy(ck, prefix_layers, args.dtype, args.config)
++        accS = accounting(mS, ck)
++        hS = Hooks(mS)
++        b_own = infer(S, obs, noise); e_own = cpu(hS.rec[0])
++        emb_d = max(maxdiff(x, y) for x, y in zip(e_own, e_ref))
++        hS.play = tuple(t.cuda() for t in e_ref); hS.reset()
++        a_st = infer(S, obs, noise); c_st = cache_tensors(hS.pkv, len(hS.pkv)); hS.play = None
++        csS = cache_stats(hS.pkv)
++        cw, cex = cmp_cache(c_ref, c_st, N); ad = maxdiff(a_ref, a_st); aok = ad <= args.atol
++        log(f"[emb   ] {label}: own embed_prefix vs the reference's: d={emb_d:.2e}")
++        log(f"[{label}] prefix_num_layers={N} vs mask(N={N}), replayed prefix: cache[0:{N}] d={cw:.2e} exact={cex} | "
++            f"actions max|d|={ad:.3e} <= {args.atol} -> {'OK' if aok else 'FAIL'} | (own embedder: {maxdiff(a_ref, b_own):.3e}) | "
++            f"cache layers {csA['layers']}->{csS['layers']} bytes {mib(csA['bytes']):.1f}->{mib(csS['bytes']):.1f} MiB")
++        log(f"[{label}] depth={accS['depth']} dropped prefix layers={accS['dropped_prefix_layers']} tensors={accS['dropped_tensors']} "
++            f"params={accS['dropped_numel']/1e6:.1f}M other_dropped={accS['dropped_other_keys']} missing={accS['missing_keys']}")
++        depth_ok = csS["layers"] == N and accS["depth"]["prefix"] == N and not accS["dropped_other_keys"] and not accS["missing_keys"]
++        return ({"cache_exact": cex, "cache_maxdiff": cw, "actions_maxdiff": ad, "depth": accS["depth"],
++                 "dropped_prefix_layers": accS["dropped_prefix_layers"], "dropped_tensors": accS["dropped_tensors"],
++                 "missing_keys": accS["missing_keys"], "cache_layers": [csA["layers"], csS["layers"]], "cache_bytes": [csA["bytes"], csS["bytes"]],
++                 "ok": bool(aok and depth_ok)}, a_st)
++
++    r, noise = side_gate_a(args.ckpt); report.update(r); _cuda_free()
++    ok_all = report["gateA"]["ok"]
++    a_ref, c_ref, e_ref, csA = side_ref(args.ckpt, noise); _cuda_free()
++    rB, a_mem = side_struct(args.ckpt, noise, a_ref, c_ref, e_ref, csA, N, "gate B"); report["gateB"] = rB; _cuda_free()
++    ok_all = ok_all and rB["ok"]
++    if args.truncated:
++        rC, a_file = side_struct(args.truncated, noise, a_ref, c_ref, e_ref, csA, 0, "gate C"); _cuda_free()
++        exact = bool(torch.equal(a_mem, a_file))
++        rC["actions_vs_in_memory_maxdiff"] = maxdiff(a_mem, a_file)
++        rC["actions_vs_in_memory_exact"] = exact
++        rC["ok"] = bool(rC["ok"] and exact and rC["dropped_tensors"] == 0)
++        log(f"[gate C] truncated checkpoint vs in-memory truncation: actions max|d|={maxdiff(a_mem, a_file):.3e} exact={exact}; "
++            f"tensors not loaded from the truncated file: {rC['dropped_tensors']} -> {'OK' if rC['ok'] else 'FAIL'}")
++        report["gateC"] = rC
++        ok_all = ok_all and rC["ok"]
++    report["ALL_OK"] = bool(ok_all)
++    log(f"[done  ] ALL_OK={bool(ok_all)}")
++    if args.out:
++        Path(args.out).write_text(json.dumps(report, indent=1))
++    sys.exit(0 if ok_all else 1)
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--mode", choices=["bench", "equiv"], default="bench")
++    ap.add_argument("--ckpt", required=True, help="PyTorch checkpoint directory (full, or truncated by deploy/truncate_checkpoint.py)")
++    ap.add_argument("--config", default="pi05_robotwin_cotrain", help="training config name (pi05_robotwin_cotrain | pi05_libero)")
++    ap.add_argument("--prefix-layers", type=int, default=0, help="bench: build a full checkpoint with this PaliGemma text depth")
++    ap.add_argument("--layers", type=int, default=9, help="equiv: N of early-layer fusion (9 = early-half)")
++    ap.add_argument("--truncated", default="", help="equiv: directory written by deploy/truncate_checkpoint.py --layers N (gate C)")
++    ap.add_argument("--reference-cutoff", type=int, default=0, help="bench: serve a full-depth build under the early-fusion mask with N layers")
++    ap.add_argument("--force-loop", action="store_true", help="bench: route a full-depth build through the structural expert loop")
++    ap.add_argument("--compile", default="none", choices=["none", "whole", "stages"],
++                    help="whole = torch.compile(sample_actions) as the serve path does; stages = the two stages compiled separately")
++    ap.add_argument("--compile-mode", default="max-autotune")
++    ap.add_argument("--matmul-precision", default="", choices=["", "highest", "high"])
++    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
++    ap.add_argument("--height", type=int, default=360)
++    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--warmup", type=int, default=5)
++    ap.add_argument("--iters", type=int, default=30)
++    ap.add_argument("--atol", type=float, default=1e-4)
++    ap.add_argument("--save-actions", default="")
++    ap.add_argument("--compare-actions", default="")
++    ap.add_argument("--out", default="")
++    ap.add_argument("--tag", default="")
++    args = ap.parse_args()
++    if args.mode == "equiv":
++        run_equiv(args)
++    else:
++        run_bench(args)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/truncate_checkpoint.py b/deploy/truncate_checkpoint.py
+--- a/deploy/truncate_checkpoint.py	1969-12-31 16:00:00
++++ b/deploy/truncate_checkpoint.py	2026-11-30 21:19:49
+@@ -0,0 +1,164 @@
++#!/usr/bin/env python
++"""Write the deployment checkpoint of a pi0.5 (PyTorch) policy trained under early-layer fusion.
++
++Under early-layer fusion with N layers, the PaliGemma text layers >= N are never read at inference (see
++Pi0Config.prefix_num_layers). This script copies a PyTorch checkpoint directory, drops those layers from
++model.safetensors and writes structural_prune.json = {"prefix_num_layers": N} next to it, so
++policy_config.create_trained_policy (and therefore scripts/serve_policy.py) builds the shallower model with no fusion
++variables:
++
++    python deploy/truncate_checkpoint.py <checkpoint_dir> <output_dir> --layers 9
++
++Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
++for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion
++variables or to fine-tune further; the truncated one is inference only.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import shutil
++import struct
++import sys
++from pathlib import Path
++
++PREFIX_LAYERS = "paligemma_with_expert.paligemma.model.language_model.layers."
++EXPERT_LAYERS = "paligemma_with_expert.gemma_expert.model.layers."
++MARKER = "structural_prune.json"
++CHUNK = 64 << 20
++
++
++def read_header(path: Path) -> tuple[dict, dict | None, int]:
++    """(tensors, __metadata__, data section start) of a safetensors file."""
++    with path.open("rb") as f:
++        (n,) = struct.unpack("<Q", f.read(8))
++        header = json.loads(f.read(n))
++    metadata = header.pop("__metadata__", None)
++    return header, metadata, 8 + n
++
++
++def layer_index(key: str, prefix: str) -> int | None:
++    if not key.startswith(prefix):
++        return None
++    return int(key[len(prefix):].split(".", 1)[0])
++
++
++def depth(header: dict, prefix: str) -> int:
++    idx = [i for i in (layer_index(k, prefix) for k in header) if i is not None]
++    return max(idx) + 1 if idx else 0
++
++
++def plan(header: dict, layers: int) -> tuple[list[str], list[str]]:
++    """(kept keys, dropped keys) in file order."""
++    by_offset = sorted(header, key=lambda k: header[k]["data_offsets"][0])
++    kept, dropped = [], []
++    for key in by_offset:
++        i = layer_index(key, PREFIX_LAYERS)
++        (dropped if (i is not None and i >= layers) else kept).append(key)
++    return kept, dropped
++
++
++def write_truncated(src: Path, dst: Path, kept: list[str], header: dict, metadata: dict | None, data_start: int) -> int:
++    new_header: dict = {}
++    if metadata is not None:
++        new_header["__metadata__"] = metadata
++    offset = 0
++    for key in kept:
++        start, end = header[key]["data_offsets"]
++        new_header[key] = {"dtype": header[key]["dtype"], "shape": header[key]["shape"], "data_offsets": [offset, offset + end - start]}
++        offset += end - start
++    payload = json.dumps(new_header, separators=(",", ":")).encode("utf-8")
++    payload += b" " * (-len(payload) % 8)   # safetensors pads the header to 8 bytes
++    with src.open("rb") as fin, dst.open("wb") as fout:
++        fout.write(struct.pack("<Q", len(payload)))
++        fout.write(payload)
++        for key in kept:
++            start, end = header[key]["data_offsets"]
++            fin.seek(data_start + start)
++            left = end - start
++            while left:
++                buf = fin.read(min(CHUNK, left))
++                if not buf:
++                    raise IOError(f"unexpected end of {src} while copying {key}")
++                fout.write(buf)
++                left -= len(buf)
++    return 8 + len(payload) + offset
++
++
++def verify(dst: Path, expected_keys: list[str], src_header: dict, expected_size: int) -> None:
++    header, _, data_start = read_header(dst)
++    if set(header) != set(expected_keys):
++        raise AssertionError("key set of the output differs from the plan")
++    end = 0
++    for key in sorted(header, key=lambda k: header[k]["data_offsets"][0]):
++        s, e = header[key]["data_offsets"]
++        if s != end:
++            raise AssertionError(f"data offsets are not contiguous at {key}")
++        if e - s != src_header[key]["data_offsets"][1] - src_header[key]["data_offsets"][0]:
++            raise AssertionError(f"size of {key} changed")
++        if header[key]["dtype"] != src_header[key]["dtype"] or header[key]["shape"] != src_header[key]["shape"]:
++            raise AssertionError(f"dtype/shape of {key} changed")
++        end = e
++    if data_start + end != expected_size or dst.stat().st_size != expected_size:
++        raise AssertionError(f"size mismatch: header says {data_start + end}, file is {dst.stat().st_size}, expected {expected_size}")
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("checkpoint_dir", type=Path, help="PyTorch checkpoint directory with model.safetensors (+ assets/)")
++    ap.add_argument("output_dir", type=Path)
++    ap.add_argument("--layers", type=int, required=True, help="N: the PaliGemma text stack keeps layers 0..N-1 (9 = early-half fusion)")
++    ap.add_argument("--dry-run", action="store_true", help="print the plan and exit")
++    args = ap.parse_args()
++
++    src_dir, out_dir, layers = args.checkpoint_dir, args.output_dir, args.layers
++    weights = src_dir / "model.safetensors"
++    if not weights.exists():
++        sys.exit(f"missing {weights}")
++    if (src_dir / MARKER).exists():
++        sys.exit(f"{src_dir / MARKER} exists: start from the full checkpoint")
++
++    header, metadata, data_start = read_header(weights)
++    depths = {"prefix": depth(header, PREFIX_LAYERS), "expert": depth(header, EXPERT_LAYERS)}
++    if min(depths.values()) == 0:
++        sys.exit(f"not a pi0 / pi0.5 PyTorch checkpoint: depths {depths}")
++    if not 1 <= layers < depths["prefix"]:
++        sys.exit(f"--layers must be in [1, {depths['prefix'] - 1}] for depths {depths}")
++
++    kept, dropped = plan(header, layers)
++    size = lambda keys: sum(header[k]["data_offsets"][1] - header[k]["data_offsets"][0] for k in keys)
++    print(f"[plan] depths {depths} -> prefix {layers}, expert {depths['expert']}")
++    print(f"[plan] keep {len(kept)} tensors ({size(kept) / 2**30:.2f} GiB), drop {len(dropped)} tensors "
++          f"({size(dropped) / 2**30:.2f} GiB): PaliGemma text layers {layers}..{depths['prefix'] - 1}")
++    if args.dry_run:
++        return
++
++    if out_dir.exists() and any(out_dir.iterdir()):
++        sys.exit(f"{out_dir} exists and is not empty")
++    out_dir.mkdir(parents=True, exist_ok=True)
++    for entry in src_dir.iterdir():
++        if entry.name == "model.safetensors":
++            continue
++        if entry.suffix == ".safetensors":
++            print(f"[copy] skipping {entry.name} (only model.safetensors is part of the deployment checkpoint)")
++            continue
++        if entry.is_dir():
++            shutil.copytree(entry, out_dir / entry.name, symlinks=True)
++        else:
++            shutil.copy2(entry, out_dir / entry.name)
++
++    out_weights = out_dir / "model.safetensors"
++    expected = write_truncated(weights, out_weights, kept, header, metadata, data_start)
++    verify(out_weights, kept, header, expected)
++    (out_dir / MARKER).write_text(json.dumps({
++        "prefix_num_layers": layers,
++        "dropped_tensors": len(dropped),
++        "source": src_dir.resolve().name,
++        "note": "PaliGemma text layers >= prefix_num_layers removed; built by deploy/truncate_checkpoint.py",
++    }, indent=2) + "\n")
++    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); {MARKER}: prefix_num_layers={layers}")
++    print("[done] serve it without PI05_FUSION*: the fusion is built into the model")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/README.md b/robotwin/README.md
 --- a/robotwin/README.md	1969-12-31 16:00:00
 +++ b/robotwin/README.md	2026-11-29 23:18:02
 @@ -0,0 +1,12 @@
@@ -230,12 +946,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/README.md b/rob
 +  environment as training) instead of loading JAX in-process. Copy the directory to `<RoboTwin>/policy/pi05_ws/`
 +  and run `bash policy/pi05_ws/eval.sh <task> <demo_clean|demo_randomized> <tag> <seed> <gpu> <port>`.
 +- `pi0_step: 15` in `deploy_policy.yml`: 15 of the 50 predicted actions are executed per inference (paper protocol).
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/__init__.py b/robotwin/policy_pi05_ws/__init__.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/policy_pi05_ws/__init__.py b/robotwin/policy_pi05_ws/__init__.py
 --- a/robotwin/policy_pi05_ws/__init__.py	1969-12-31 16:00:00
 +++ b/robotwin/policy_pi05_ws/__init__.py	2026-11-29 22:16:50
 @@ -0,0 +1 @@
 +from .deploy_policy import *
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/deploy_policy.py b/robotwin/policy_pi05_ws/deploy_policy.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/policy_pi05_ws/deploy_policy.py b/robotwin/policy_pi05_ws/deploy_policy.py
 --- a/robotwin/policy_pi05_ws/deploy_policy.py	1969-12-31 16:00:00
 +++ b/robotwin/policy_pi05_ws/deploy_policy.py	2026-11-29 22:21:58
 @@ -0,0 +1,43 @@
@@ -282,7 +998,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +
 +def reset_model(model):
 +    model.reset_obsrvationwindows()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/deploy_policy.yml b/robotwin/policy_pi05_ws/deploy_policy.yml
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/policy_pi05_ws/deploy_policy.yml b/robotwin/policy_pi05_ws/deploy_policy.yml
 --- a/robotwin/policy_pi05_ws/deploy_policy.yml	1969-12-31 16:00:00
 +++ b/robotwin/policy_pi05_ws/deploy_policy.yml	2026-11-29 22:21:58
 @@ -0,0 +1,12 @@
@@ -298,7 +1014,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +host: 127.0.0.1
 +port: 8000
 +pi0_step: 15   # executed actions per inference out of the 50 predicted (paper protocol); RoboTwin's policy/pi05 uses 50
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/eval.sh b/robotwin/policy_pi05_ws/eval.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/policy_pi05_ws/eval.sh b/robotwin/policy_pi05_ws/eval.sh
 --- a/robotwin/policy_pi05_ws/eval.sh	1969-12-31 16:00:00
 +++ b/robotwin/policy_pi05_ws/eval.sh	2026-11-30 15:36:14
 @@ -0,0 +1,16 @@
@@ -318,7 +1034,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +    --policy_name pi05_ws \
 +    --host ${host} \
 +    --port ${port}
-diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/pi_model.py b/robotwin/policy_pi05_ws/pi_model.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/robotwin/policy_pi05_ws/pi_model.py b/robotwin/policy_pi05_ws/pi_model.py
 --- a/robotwin/policy_pi05_ws/pi_model.py	1969-12-31 16:00:00
 +++ b/robotwin/policy_pi05_ws/pi_model.py	2026-11-29 23:18:02
 @@ -0,0 +1,40 @@
@@ -362,7 +1078,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/robotwin/policy_pi05_ws/
 +        self.instruction = None
 +        self.observation_window = None
 +        print("successfully unset obs and language intruction")
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_libero.sh	2026-11-30 15:36:14
 @@ -0,0 +1,26 @@
@@ -392,7 +1108,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +  --exp-name "$EXP" --pytorch-weight-path "$INIT" \
 +  --num-train-steps $STEPS --save-interval ${SAVE_INTERVAL:-5000} --num-workers ${OPENPI_NUM_WORKERS:-16} \
 +  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 15:36:14
 @@ -0,0 +1,36 @@
@@ -432,7 +1148,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +  --lr-schedule.warmup-steps $WARMUP --lr-schedule.peak-lr $PEAK_LR --lr-schedule.decay-steps $STEPS --lr-schedule.decay-lr $DECAY_LR \
 +  --num-train-steps $STEPS --save-interval ${SAVE_INTERVAL:-5000} --num-workers ${OPENPI_NUM_WORKERS:-8} \
 +  $( [ "${RESUME:-0}" = 1 ] && echo --resume || echo --overwrite ) ${WANDB_FLAGS:---no-wandb-enabled}
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/serve_policy.py b/scripts/serve_policy.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/serve_policy.py b/scripts/serve_policy.py
 --- a/scripts/serve_policy.py	2026-05-12 11:51:34
 +++ b/scripts/serve_policy.py	2026-11-30 15:36:14
 @@ -97,6 +97,9 @@
@@ -445,7 +1161,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/serve_policy.py 
      policy = create_policy(args)
      policy_metadata = policy.metadata
  
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/train_pytorch.py b/scripts/train_pytorch.py
 --- a/scripts/train_pytorch.py	2026-05-12 11:51:34
 +++ b/scripts/train_pytorch.py	2026-11-30 15:36:14
 @@ -23,6 +23,8 @@
@@ -743,7 +1459,62 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/train_pytorch.py
      train_loop(config)
  
  
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/fusion_mask.py b/src/openpi/models_pytorch/fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models/model.py b/src/openpi/models/model.py
+--- a/src/openpi/models/model.py	2026-05-12 11:51:34
++++ b/src/openpi/models/model.py	2026-11-30 21:15:16
+@@ -243,7 +243,22 @@
+     def load_pytorch(self, train_config, weight_path: str):
+         logger.info(f"train_config: {train_config}")
+         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
+-        safetensors.torch.load_model(model, weight_path)
++        if int(getattr(train_config.model, "prefix_num_layers", 0) or 0) > 0:
++            # Deployment build (Pi0Config.prefix_num_layers): a full checkpoint still carries the dropped PaliGemma
++            # layers. Load non-strictly, refuse anything MISSING (that would be a layer left at its random
++            # initialisation) and log what stayed on disk.
++            missing, unexpected = safetensors.torch.load_model(model, weight_path, strict=False)
++            if missing:
++                raise RuntimeError(
++                    f"prefix_num_layers={train_config.model.prefix_num_layers}: {len(missing)} parameters of the model "
++                    f"are not in {weight_path}, e.g. {sorted(missing)[:3]}"
++                )
++            logger.info(
++                "[deploy] PaliGemma text stack built with %d layers: %d tensors of the checkpoint are not part of this "
++                "model (dropped layers), e.g. %s", train_config.model.prefix_num_layers, len(unexpected), sorted(unexpected)[:2],
++            )
++        else:
++            safetensors.torch.load_model(model, weight_path)
+         return model
+ 
+     @abc.abstractmethod
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models/pi0_config.py b/src/openpi/models/pi0_config.py
+--- a/src/openpi/models/pi0_config.py	2026-05-12 11:51:34
++++ b/src/openpi/models/pi0_config.py	2026-11-30 21:15:16
+@@ -31,12 +31,24 @@
+     pi05: bool = False
+     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
+     discrete_state_input: bool = None  # type: ignore
++    # Deployment under early-layer fusion ("Less Fusion, Same Action", Sec. 5; PyTorch inference only): build the
++    # PaliGemma text stack with only this many layers (0 = full depth, the default). Under early fusion with N layers
++    # (PI05_FUSION=early PI05_FUSION_LAYERS=N) the Action expert stops reading the Und expert at layers >= N, and the
++    # Und expert carries no loss of its own, so its text layers >= N are dead at inference. With prefix_num_layers = N
++    # they are never instantiated, never loaded (deploy/truncate_checkpoint.py removes them from the checkpoint;
++    # load_pytorch drops them from a full one) and their KV cache is never allocated. SigLIP, the language embedding
++    # and the full-depth Action expert are untouched: expert layers >= N run plain self-attention over the action
++    # tokens in PI0Pytorch.denoise_step, which is exactly what the fusion mask reduced them to, so a truncated
++    # checkpoint is served WITHOUT the fusion variables. The joint training forward raises.
++    prefix_num_layers: int = 0
+ 
+     def __post_init__(self):
+         if self.max_token_len is None:
+             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
+         if self.discrete_state_input is None:
+             object.__setattr__(self, "discrete_state_input", self.pi05)
++        if self.prefix_num_layers < 0:
++            raise ValueError(f"prefix_num_layers must be >= 0, got {self.prefix_num_layers}")
+ 
+     @property
+     @override
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/fusion_mask.py b/src/openpi/models_pytorch/fusion_mask.py
 --- a/src/openpi/models_pytorch/fusion_mask.py	1969-12-31 16:00:00
 +++ b/src/openpi/models_pytorch/fusion_mask.py	2026-11-29 23:15:16
 @@ -0,0 +1,167 @@
@@ -914,10 +1685,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
 +        else:
 +            raise ValueError(block)
 +    return out
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/gemma_pytorch.py b/src/openpi/models_pytorch/gemma_pytorch.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/gemma_pytorch.py b/src/openpi/models_pytorch/gemma_pytorch.py
 --- a/src/openpi/models_pytorch/gemma_pytorch.py	2026-05-12 11:51:34
-+++ b/src/openpi/models_pytorch/gemma_pytorch.py	2026-11-30 15:36:14
-@@ -197,13 +197,18 @@
++++ b/src/openpi/models_pytorch/gemma_pytorch.py	2026-11-30 21:15:16
+@@ -126,6 +126,11 @@
+         else:
+             models = [self.paligemma.language_model, self.gemma_expert.model]
+             num_layers = self.paligemma.config.text_config.num_hidden_layers
++            if len(self.gemma_expert.model.layers) != num_layers:
++                raise NotImplementedError(
++                    "a model built with prefix_num_layers (deployment under early-layer fusion) is inference-only: the "
++                    f"joint forward pairs prefix layer i with expert layer i and has no prefix layer for expert layers >= {num_layers}"
++                )
+ 
+             # Check if gradient checkpointing is enabled for any of the models
+             use_gradient_checkpointing = (
+@@ -197,13 +202,18 @@
                  batch_size = query_states.shape[0]
                  scaling = self.paligemma.language_model.layers[layer_idx].self_attn.scaling
  
@@ -938,7 +1721,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
                      scaling,
                  )
                  # Get head_dim from the current layer, not from the model
-@@ -238,6 +243,11 @@
+@@ -238,6 +248,11 @@
                  return outputs_embeds
  
              # Process all layers with gradient checkpointing if enabled
@@ -950,19 +1733,51 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
              for layer_idx in range(num_layers):
                  if use_gradient_checkpointing:
                      inputs_embeds = torch.utils.checkpoint.checkpoint(
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
 --- a/src/openpi/models_pytorch/pi0_pytorch.py	2026-05-12 11:51:34
-+++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-11-29 23:18:02
-@@ -6,6 +6,8 @@
++++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-11-30 21:17:34
+@@ -1,3 +1,4 @@
++import dataclasses
+ import logging
+ import math
+ 
+@@ -6,6 +7,9 @@
  from torch import nn
  import torch.nn.functional as F  # noqa: N812
  
 +from openpi.models_pytorch import fusion_mask
++from transformers.models.gemma import modeling_gemma
 +
  import openpi.models.gemma as _gemma
  from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
  import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
-@@ -154,8 +156,8 @@
+@@ -90,6 +94,25 @@
+         paligemma_config = _gemma.get_config(config.paligemma_variant)
+         action_expert_config = _gemma.get_config(config.action_expert_variant)
+ 
++        # Deployment under early-layer fusion (Pi0Config.prefix_num_layers): shorten the PaliGemma text stack BEFORE it
++        # is built, so the dropped layers are never instantiated or loaded. The Action expert keeps its depth and
++        # denoise_step runs it past the shorter prefix cache. The fusion variables, if set, must describe the same
++        # pattern: a random mask or a different N would let a late expert layer read a prefix layer that no longer exists.
++        prefix_layers = int(getattr(config, "prefix_num_layers", 0) or 0)
++        if prefix_layers > 0:
++            if prefix_layers > paligemma_config.depth:
++                raise ValueError(
++                    f"prefix_num_layers={prefix_layers} exceeds the {config.paligemma_variant} depth {paligemma_config.depth}"
++                )
++            spec = fusion_mask.get_spec()
++            if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != prefix_layers):
++                raise ValueError(
++                    f"prefix_num_layers={prefix_layers} builds early-layer fusion with N = {prefix_layers} into the model; "
++                    f"it cannot be combined with {spec.describe()}: unset PI05_FUSION or use early with "
++                    f"PI05_FUSION_LAYERS={prefix_layers}"
++                )
++            paligemma_config = dataclasses.replace(paligemma_config, depth=prefix_layers)
++
+         self.paligemma_with_expert = PaliGemmaWithExpertModel(
+             paligemma_config,
+             action_expert_config,
+@@ -154,8 +177,8 @@
          return func(*args, **kwargs)
  
      def _prepare_attention_masks_4d(self, att_2d_masks):
@@ -973,7 +1788,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
          return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
  
      def _preprocess_observation(self, observation, *, train=True):
-@@ -340,6 +342,10 @@
+@@ -340,6 +363,10 @@
          att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
  
          att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
@@ -984,7 +1799,94 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
          position_ids = torch.cumsum(pad_masks, dim=1) - 1
  
          # Prepare attention masks
-@@ -438,6 +444,8 @@
+@@ -380,6 +407,14 @@
+             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
+             noise = self.sample_noise(actions_shape, device)
+ 
++        state, prefix_pad_masks, past_key_values = self._sample_condition(observation)
++        return self._sample_denoise(device, state, prefix_pad_masks, past_key_values, noise, num_steps)
++
++    @torch.no_grad()
++    def _sample_condition(self, observation):
++        """Conditioning stage of sample_actions: SigLIP + language embedding and the prefix pass that fills the KV
++        cache. Split out of sample_actions without changing any op so that the two stages can be timed separately
++        (deploy/bench.py)."""
+         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
+ 
+         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+@@ -398,6 +433,12 @@
+             use_cache=True,
+         )
+ 
++        return state, prefix_pad_masks, past_key_values
++
++    @torch.no_grad()
++    def _sample_denoise(self, device, state, prefix_pad_masks, past_key_values, noise, num_steps):
++        """Denoising stage of sample_actions: num_steps Euler steps of the Action expert over the prefix KV cache."""
++        bsize = state.shape[0]
+         dt = -1.0 / num_steps
+         dt = torch.tensor(dt, dtype=torch.float32, device=device)
+ 
+@@ -418,6 +459,58 @@
+             time += dt
+         return x_t
+ 
++    def _expert_tower_structural(self, suffix_embs, mask4d, position_ids, past_key_values, adarms_cond, n_prefix):
++        """Action expert over a prefix KV cache that holds fewer layers than the expert (Pi0Config.prefix_num_layers).
++
++        Same op sequence as the patched GemmaModel.forward of the HF path (entry bf16 cast, RoPE tables once per step
++        from the expert's own rotary_emb, AdaRMS gates from the input / post norms, _gated_residual, final norm), so a
++        full-depth model sent through this loop (`_force_expert_layer_loop = True`, deploy/bench.py --mode equiv)
++        reproduces gemma_expert.model.forward. Expert layer i < n_prefix reads its index-aligned cache entry exactly as
++        the HF path would (post-RoPE keys, same concatenation order, same mask); layers >= n_prefix attend nothing but
++        the action tokens (the suffix block of the mask), which is precisely what early-layer fusion left them. The
++        mask is [B, 1, Q, K] or, from fusion_mask.apply_fusion_mask, [L, B, 1, Q, K] with one slice per layer.
++        """
++        expert = self.paligemma_with_expert.gemma_expert.model
++        layers = expert.layers
++        attn0 = layers[0].self_attn
++        head_dim = attn0.head_dim
++        n_heads = attn0.config.num_attention_heads
++        bsz, suf_len = suffix_embs.shape[0], suffix_embs.shape[1]
++        per_layer = mask4d.dim() == 5
++        full_mask = mask4d[0] if per_layer else mask4d
++        self_mask = full_mask[:, :, :, -suf_len:]
++
++        hidden = suffix_embs
++        if attn0.q_proj.weight.dtype == torch.bfloat16:
++            hidden = hidden.to(torch.bfloat16)
++        cos, sin = expert.rotary_emb(hidden, position_ids)
++        for idx, layer in enumerate(layers):
++            attn = layer.self_attn
++            x, gate = layer.input_layernorm(hidden, cond=adarms_cond)
++            shp = (*x.shape[:-1], -1, head_dim)
++            q = attn.q_proj(x).view(shp).transpose(1, 2)
++            k = attn.k_proj(x).view(shp).transpose(1, 2)
++            v = attn.v_proj(x).view(shp).transpose(1, 2)
++            q, k = modeling_gemma.apply_rotary_pos_emb(q, k, cos, sin)
++            if idx < n_prefix:
++                ck, cv = past_key_values[idx][0], past_key_values[idx][1]
++                k = torch.cat([ck.to(k.dtype), k], dim=2)
++                v = torch.cat([cv.to(v.dtype), v], dim=2)
++                mask_i = mask4d[idx] if per_layer else full_mask
++            else:
++                mask_i = mask4d[idx][:, :, :, -suf_len:] if per_layer else self_mask
++            att, _ = modeling_gemma.eager_attention_forward(attn, q, k, v, mask_i, attn.scaling)
++            att = att.reshape(bsz, -1, n_heads * head_dim)
++            if att.dtype != attn.o_proj.weight.dtype:
++                att = att.to(attn.o_proj.weight.dtype)
++            res = modeling_gemma._gated_residual(hidden, attn.o_proj(att), gate)  # noqa: SLF001
++            y, gate2 = layer.post_attention_layernorm(res, cond=adarms_cond)
++            if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
++                y = y.to(torch.bfloat16)
++            hidden = modeling_gemma._gated_residual(res, layer.mlp(y), gate2)  # noqa: SLF001
++        out, _ = expert.norm(hidden, cond=adarms_cond)
++        return out
++
+     def denoise_step(
+         self,
+         state,
+@@ -438,6 +531,8 @@
          suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
  
          full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
@@ -993,7 +1895,43 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
  
          prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
          position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
+@@ -446,16 +541,25 @@
+         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
+         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
+ 
+-        outputs_embeds, _ = self.paligemma_with_expert.forward(
+-            attention_mask=full_att_2d_masks_4d,
+-            position_ids=position_ids,
+-            past_key_values=past_key_values,
+-            inputs_embeds=[None, suffix_embs],
+-            use_cache=False,
+-            adarms_cond=[None, adarms_cond],
+-        )
+-
+-        suffix_out = outputs_embeds[1]
++        pwe = self.paligemma_with_expert
++        n_prefix = len(pwe.paligemma.language_model.layers)
++        if len(pwe.gemma_expert.model.layers) > n_prefix or getattr(self, "_force_expert_layer_loop", False):
++            # Deployment under early-layer fusion: the cache holds prefix layers 0..prefix_num_layers-1 only. The
++            # patched GemmaModel indexes past_key_values by layer_idx and would run past the cache, so the expert
++            # tower runs here as an explicit loop.
++            suffix_out = self._expert_tower_structural(
++                suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values, adarms_cond, n_prefix
++            )
++        else:
++            outputs_embeds, _ = pwe.forward(
++                attention_mask=full_att_2d_masks_4d,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=[None, suffix_embs],
++                use_cache=False,
++                adarms_cond=[None, adarms_cond],
++            )
++            suffix_out = outputs_embeds[1]
+         suffix_out = suffix_out[:, -self.config.action_horizon :]
+         suffix_out = suffix_out.to(dtype=torch.float32)
+         return self.action_out_proj(suffix_out)
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
 --- a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py	2026-05-12 11:51:34
 +++ b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py	2026-11-29 23:18:02
 @@ -491,6 +491,11 @@
@@ -1024,10 +1962,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/models_pytorc
                  position_ids=position_ids,
                  past_key_value=past_key_values,
                  output_attentions=output_attentions,
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
 --- a/src/openpi/policies/policy_config.py	2026-05-12 11:51:34
-+++ b/src/openpi/policies/policy_config.py	2026-11-29 22:21:58
-@@ -13,7 +13,10 @@
++++ b/src/openpi/policies/policy_config.py	2026-11-30 21:17:34
+@@ -1,3 +1,5 @@
++import dataclasses
++import json
+ import logging
+ import os
+ import pathlib
+@@ -13,9 +15,35 @@
  import openpi.transforms as transforms
  import openpi.shared.normalize as _normalize
  
@@ -1038,8 +1982,41 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/policies/poli
 +    _groot_openpi_dataset = None
  
  
++def _apply_structural_prune(train_config: _config.TrainConfig, checkpoint_dir) -> _config.TrainConfig:
++    """Deployment under early-layer fusion (Pi0Config.prefix_num_layers). A truncated PyTorch checkpoint
++    (deploy/truncate_checkpoint.py) carries structural_prune.json = {"prefix_num_layers": N} next to model.safetensors;
++    PI05_PREFIX_LAYERS=N requests the same build from a full checkpoint. Both must agree with each other and with a
++    value already set on the config."""
++    marker = pathlib.Path(checkpoint_dir) / "structural_prune.json"
++    n_file = int(json.loads(marker.read_text()).get("prefix_num_layers", 0)) if marker.exists() else 0
++    n_env = int(os.environ.get("PI05_PREFIX_LAYERS", "0") or 0)
++    n_cfg = int(getattr(train_config.model, "prefix_num_layers", 0) or 0)
++    requested = {n for n in (n_file, n_env, n_cfg) if n > 0}
++    if len(requested) > 1:
++        raise ValueError(
++            f"conflicting prefix depths: structural_prune.json={n_file}, PI05_PREFIX_LAYERS={n_env}, config={n_cfg}"
++        )
++    if not requested or n_cfg:
++        return train_config
++    if not hasattr(train_config.model, "prefix_num_layers"):
++        raise ValueError(f"prefix_num_layers is a Pi0Config field; the model config is {type(train_config.model).__name__}")
++    n = requested.pop()
++    logging.info("[deploy] prefix_num_layers=%d from %s", n, "structural_prune.json" if n_file else "PI05_PREFIX_LAYERS")
++    return dataclasses.replace(train_config, model=dataclasses.replace(train_config.model, prefix_num_layers=n))
++
++
  def create_trained_policy(
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/serving/websocket_policy_server.py b/src/openpi/serving/websocket_policy_server.py
+     train_config: _config.TrainConfig,
+     checkpoint_dir: pathlib.Path | str,
+@@ -47,6 +75,7 @@
+     """
+     repack_transforms = repack_transforms or transforms.Group()
+     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
++    train_config = _apply_structural_prune(train_config, checkpoint_dir)
+ 
+     # Check if this is a PyTorch model by looking for model.safetensors
+     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/serving/websocket_policy_server.py b/src/openpi/serving/websocket_policy_server.py
 --- a/src/openpi/serving/websocket_policy_server.py	2026-05-12 11:51:34
 +++ b/src/openpi/serving/websocket_policy_server.py	2026-11-29 22:16:51
 @@ -41,6 +41,7 @@
@@ -1050,7 +2027,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/serving/webso
              process_request=_health_check,
          ) as server:
              await server.serve_forever()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/config.py b/src/openpi/training/config.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/training/config.py b/src/openpi/training/config.py
 --- a/src/openpi/training/config.py	2026-05-12 11:51:34
 +++ b/src/openpi/training/config.py	2026-11-30 15:36:14
 @@ -32,10 +32,25 @@
@@ -1166,7 +2143,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/conf
      ),
      #
      # Debugging configs.
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
 --- a/src/openpi/training/data_loader.py	2026-05-12 11:51:34
 +++ b/src/openpi/training/data_loader.py	2026-11-29 22:16:51
 @@ -15,7 +15,10 @@
@@ -1193,7 +2170,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/openpi/training/data
      dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
      dataset = lerobot_dataset.LeRobotDataset(
          data_config.repo_id,
-diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/fusion_mask_check.py b/tests/fusion_mask_check.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/fusion_mask_check.py b/tests/fusion_mask_check.py
 --- a/tests/fusion_mask_check.py	1969-12-31 16:00:00
 +++ b/tests/fusion_mask_check.py	2026-11-29 23:15:17
 @@ -0,0 +1,182 @@
@@ -1379,3 +2356,122 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/fusion_mask_check.
 +    if not a.skip_integration:
 +        assert a.ckpt, "--ckpt <pytorch checkpoint dir> is required unless --skip-integration"
 +        integration(a.ckpt, dump=a.dump, compare=a.compare)
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/truncate_checkpoint_check.py b/tests/truncate_checkpoint_check.py
+--- a/tests/truncate_checkpoint_check.py	1969-12-31 16:00:00
++++ b/tests/truncate_checkpoint_check.py	2026-11-30 21:19:49
+@@ -0,0 +1,115 @@
++"""Checks for deploy/truncate_checkpoint.py (pure Python, no torch needed; a synthetic checkpoint is built in a temp dir).
++
++    python tests/truncate_checkpoint_check.py
++
++  1. PaliGemma text layers >= N are removed, every other tensor (expert, SigLIP, projections) is kept byte for byte
++     with its dtype and shape, data offsets stay contiguous and the file size matches the header.
++  2. structural_prune.json carries prefix_num_layers = N; assets/ is copied; other *.safetensors files are not.
++  3. An already-truncated directory and an N outside [1, depth-1] are refused.
++"""
++import json
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++SCRIPT = HERE.parent / "deploy" / "truncate_checkpoint.py"
++sys.path.insert(0, str(SCRIPT.parent))
++import truncate_checkpoint as tc  # noqa: E402
++
++DEPTH = 4
++
++
++def synthetic_checkpoint(root: Path) -> dict:
++    tensors = {}
++    state = 7
++    def payload(n):
++        nonlocal state
++        out = bytearray()
++        for _ in range(n):
++            state = (1103515245 * state + 12345) % 2**31
++            out.append(state % 256)
++        return bytes(out)
++    for L in range(DEPTH):
++        tensors[f"{tc.PREFIX_LAYERS}{L}.self_attn.q_proj.weight"] = ("F32", [4, 2], payload(32))
++        tensors[f"{tc.PREFIX_LAYERS}{L}.input_layernorm.weight"] = ("F32", [3], payload(12))
++        tensors[f"{tc.EXPERT_LAYERS}{L}.self_attn.q_proj.weight"] = ("F32", [4, 2], payload(32))
++        tensors[f"{tc.EXPERT_LAYERS}{L}.input_layernorm.dense.weight"] = ("F32", [3, 2], payload(24))
++    tensors["paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers.0.mlp.fc1.weight"] = ("F32", [2, 2], payload(16))
++    tensors["paligemma_with_expert.paligemma.model.language_model.norm.weight"] = ("F32", [3], payload(12))
++    tensors["action_out_proj.bias"] = ("F32", [2], payload(8))
++    header = {"__metadata__": {"format": "pt"}}
++    offset = 0
++    order = sorted(tensors)
++    for k in order:
++        dtype, shape, data = tensors[k]
++        header[k] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len(data)]}
++        offset += len(data)
++    hb = json.dumps(header, separators=(",", ":")).encode()
++    hb += b" " * (-len(hb) % 8)
++    with (root / "model.safetensors").open("wb") as f:
++        f.write(struct.pack("<Q", len(hb)))
++        f.write(hb)
++        for k in order:
++            f.write(tensors[k][2])
++    (root / "assets").mkdir()
++    (root / "assets" / "norm_stats.json").write_text("{}")
++    (root / "model_raw.safetensors").write_bytes(b"\x08" + b"\x00" * 7 + b"{}      ")
++    return {k: v[2] for k, v in tensors.items()}
++
++
++def read_all(path: Path) -> dict:
++    header, _, start = tc.read_header(path)
++    out = {}
++    with path.open("rb") as f:
++        for k, v in header.items():
++            s, e = v["data_offsets"]
++            f.seek(start + s)
++            out[k] = (v["dtype"], v["shape"], f.read(e - s))
++    return out
++
++
++def run(args, expect_ok=True):
++    r = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True)
++    assert (r.returncode == 0) == expect_ok, r.stdout + r.stderr
++    return r
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        tmp = Path(tmp)
++        src, dst = tmp / "full", tmp / "trunc"
++        src.mkdir()
++        data = synthetic_checkpoint(src)
++        N = 2
++        run([src, dst, "--layers", N])
++
++        got = read_all(dst / "model.safetensors")
++        expected = {k: v for k, v in data.items()
++                    if not (k.startswith(tc.PREFIX_LAYERS) and int(k[len(tc.PREFIX_LAYERS):].split(".")[0]) >= N)}
++        assert set(got) == set(expected), sorted(set(got) ^ set(expected))
++        src_header, _, _ = tc.read_header(src / "model.safetensors")
++        for k in expected:
++            assert got[k][2] == data[k], f"bytes of {k} changed"
++            assert got[k][0] == src_header[k]["dtype"] and got[k][1] == src_header[k]["shape"], k
++        assert sum(k.startswith(tc.EXPERT_LAYERS) for k in got) == DEPTH * 2, "expert tower must be untouched"
++        print(f"1. {len(expected)} tensors kept byte for byte, {len(data) - len(expected)} dropped (text layers {N}..{DEPTH - 1}), header verified ✓")
++
++        marker = json.loads((dst / tc.MARKER).read_text())
++        assert marker["prefix_num_layers"] == N, marker
++        assert (dst / "assets" / "norm_stats.json").exists() and not (dst / "model_raw.safetensors").exists()
++        print(f"2. {tc.MARKER} prefix_num_layers={N}; assets/ copied; model_raw.safetensors skipped ✓")
++
++        run([dst, tmp / "again", "--layers", 1], expect_ok=False)
++        run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)
++        run([src, tmp / "bad2", "--layers", 0], expect_ok=False)
++        r = run([src, tmp / "dry", "--layers", N, "--dry-run"])
++        assert "[plan]" in r.stdout and not (tmp / "dry").exists()
++        print("3. refuses an already-truncated directory and N outside [1, depth-1]; --dry-run writes nothing ✓")
++    print("all checks passed")
++
++
++if __name__ == "__main__":
++    main()

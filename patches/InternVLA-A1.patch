@@ -1,4 +1,4 @@
-diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.gitignore b/.gitignore
 --- a/.gitignore	2026-02-27 00:15:23
 +++ b/.gitignore	2026-11-30 02:39:00
 @@ -178,4 +178,8 @@
@@ -12,7 +12,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 +outputs/
 +evaluation/RoboTwin/output/
 +evaluation/LIBERO/output/
-diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/LICENSE b/LICENSE
 --- a/LICENSE	1969-12-31 16:00:00
 +++ b/LICENSE	2026-11-30 02:39:00
 @@ -0,0 +1,438 @@
@@ -454,10 +454,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
 +
 +Creative Commons may be contacted at creativecommons.org.
 +
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 16:54:20
-@@ -1,153 +1,140 @@
++++ b/README.md	2026-11-30 21:30:30
+@@ -1,153 +1,173 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
@@ -497,6 +497,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| `evaluation/common/a1_eval_utils.py` | Policy loading and transforms shared by the two harnesses |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
 +| `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
++| `src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py`, `modeling_internvla_a1.py` (`backbone_num_layers`) | Deployment under early-layer fusion: Und and Gen built with N layers, the Act expert at full depth with its layers ≥ N attending only the action tokens (`QwenA1._act_tower_structural`); `sample_actions` split into a conditioning and a denoising stage; the loader refuses a build with parameters missing from the file |
++| `deploy/truncate_checkpoint.py`, `deploy/check_equivalence.py`, `deploy/bench.py`, `tests/test_truncate_checkpoint.py` | Deployment checkpoint (pure Python), equivalence gates against the masked full model, latency / memory bench |
  
 -- 🔮 *The Core: Synergizes MLLM's semantic understanding with world-model-style dynamic prediction, enabling it to "imagine" the future and guide adaptive actions.*
 -- 🚀 *The Fuel: Enables joint training on heterogeneous data sources over real-world robot data, synthetic simulation data, and egocentric human videos.*
@@ -613,66 +615,101 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same schedule and stops there).
  
 -Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
--
-----
--
--<span id="section-Playground"></span>
--## 🕹️ Playground
--
--### Quick start with `lerobot/pusht`
--
--#### One-line command
--
- ```bash
--bash launch/internvla_a1_3b_finetune.sh lerobot/pusht abs false
++```bash
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
 +HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
 +    bash scripts/less_fusion/train_libero.sh early
 +HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
 +    bash scripts/less_fusion/train_libero.sh random
++```
+ 
+----
++### Checkpoints
+ 
+-<span id="section-Playground"></span>
+-## 🕹️ Playground
++Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
++`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
+ 
+-### Quick start with `lerobot/pusht`
++## Evaluation
+ 
+-#### One-line command
++Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
++holds:
+ 
++- `run_meta.json`: the pool's settings, including the fusion pattern
++- `run/results.jsonl`: one line per task; `run/errors.jsonl`: crashed tasks, retried by `resume <run dir>`
++- `run/summary.json`: per-setting and overall means
++- `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`: the rollout videos
++
++### RoboTwin 2.0
++
++Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
++`evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
++`demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
++
+ ```bash
+-bash launch/internvla_a1_3b_finetune.sh lerobot/pusht abs false
++# the released Dense checkpoint
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
++# a fine-tuned sparse arm, evaluated under its training pattern
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
++    --test-num 100 --tag early14 --yes
  ```
  
 -Here, **`abs`** indicates using **absolute actions**, and **`false`** means that the training
 -script will use the **statistics file (`stats.json`) provided by `lerobot/pusht` itself**.
-+### Checkpoints
++### LIBERO
  
 ----
 -<span id="section-Pretraining"></span>
 -## 🌐 Pre-Training
 -Please refer to the [Pre-training Tutorial](tutorials/pretrain_internvla_a1_with_interndata_a1.md) for instructions on pretraining InternVLA-A1-3B with the [**InternData-A1**](https://huggingface.co/datasets/InternRobotics/InternData-A1) dataset.
-+Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
-+`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
++Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50 episodes with the
++InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
  
 ----
 -<span id="section-Finetuning"></span>
 -## 🎯 Fine-tuning
-+## Evaluation
++```bash
++LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
++    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
++```
  
 -<span id="subsection-Finetuning-on-LeRobotV21-dataset"></span>
 -### Fine-tuning on LeRobot V2.1 dataset
-+Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
-+holds:
++## Deployment under early-layer fusion
  
 -Please refer to the [LeRobot V2.1 Fine-tuning Tutorial](tutorials/finetune_on_lerobot_v21_dataset.md) to finetune InternVLA-A1-3B with real-world datasets in the LeRobot V2.1 format. This guide walks you through the complete pipeline:
 -Download Dataset → Convert to v3.0 Format → Fine-tune on Pick-Pen Task
-+- `run_meta.json`: the pool's settings, including the fusion pattern
-+- `run/results.jsonl`: one line per task; `run/errors.jsonl`: crashed tasks, retried by `resume <run dir>`
-+- `run/summary.json`: per-setting and overall means
-+- `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`: the rollout videos
++Under early-layer fusion with N layers the Act expert reads no Und or Gen keys at layers ≥ N and the Gen output only
++serves image decoding, so Und and Gen layers ≥ N are never used at action inference. A deployment checkpoint drops
++them: `QwenA1Config.backbone_num_layers = N` builds Und and Gen with N layers and keeps the Act expert at full depth,
++whose layers ≥ N attend only the action tokens (`QwenA1._act_tower_structural`). Such a checkpoint needs no mask and
++no flags: the harnesses read the field from `config.json` and evaluate it with the default `--fusion dense`
++(`--fusion early --fusion-layers N` is accepted as the same thing; a random mask is refused).
  
 -<span id="subsection-Finetuning-on-RoboTwin2_0"></span>
 -### Fine-tuning on RoboTwin 2.0 benchmark
 -Benchmark InternVLA-A1-3B: [RoboTwin 2.0 Finetune Tutorial](tutorials/finetune_internvla_a1_with_robotwin.md) | [RoboTwin 2.0  Eval Tutorial](evaluation/RoboTwin/README.md).
-+### RoboTwin 2.0
++```bash
++# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 in config.json (pure Python)
++python deploy/truncate_checkpoint.py outputs/qwena1/<run>/checkpoints/200000/pretrained_model ckpts/early14_deploy --layers 14
  
 -<span id="section-Evaluation"></span>
 -## 📊 Evaluation & Inference
-+Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
-+`evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
-+`demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
++# evaluate it like any checkpoint, without --fusion
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt ckpts/early14_deploy --test-num 100 --tag early14_deploy --yes
  
 -Please refer to [Evaluation Guideline](https://github.com/InternRobotics/InternVLA-A1/blob/master/tests/policies/internvla_a1_3b/open_loop_genie1_real.ipynb) for the complete inference and evaluation workflow for InternVLA-A1-3B.
--
++# equivalence gates on one GPU, no simulator: the structural Act loop against act_expert.forward, the truncated build
++# against the full build under the mask (cache layers 0..N-1 and actions), the truncated file against the in-memory truncation
++python deploy/check_equivalence.py --ckpt <full early-half checkpoint> --layers 14 --truncated ckpts/early14_deploy --dtype float32
+ 
 -## License and Citation
 -All the code within this repo are under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Please consider citing our project if it helps your research.
 -
@@ -683,40 +720,31 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  journal={arXiv preprint arXiv:2601.02456},
 -  year={2026}
 -}
-+```bash
-+# the released Dense checkpoint
-+GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
-+# a fine-tuned sparse arm, evaluated under its training pattern
-+GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
-+    --test-num 100 --tag early14 --yes
++# latency, memory and KV cache (the setting of the paper's deployment table: one GPU, eager PyTorch, batch size 1)
++python deploy/bench.py --ckpt <full checkpoint>                    # dense
++python deploy/bench.py --ckpt ckpts/early14_deploy                 # early-half, deployed
  ```
  
 -## Contact
 -If you have any questions, feel free to submit GitHub issues or email jiazeng.ai@gmail.com.
-+### LIBERO
++The full checkpoint stays the one to fine-tune or to evaluate under the mask; the deployment checkpoint is inference
++only (the joint training forward refuses it). N is not tied to 14: a checkpoint trained with another `--fusion_layers`
++is truncated at its own N.
  
 -## Acknowledgments
-+Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50 episodes with the
-+InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
++## Tests
  
 -- [Lerobot](https://github.com/huggingface/lerobot)
 -- [openpi](https://github.com/Physical-Intelligence/openpi)
 -- [InternVL](https://github.com/OpenGVLab/InternVL)
 -- [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL)
 -- [COSMOS](https://github.com/nvidia-cosmos)
+-
 +```bash
-+LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
-+```
- 
-+## Tests
-+
-+```bash
++python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json)
 +python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
 +```
-diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-02-27 00:15:23
 @@ -0,0 +1,153 @@
@@ -873,7 +901,939 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/REA
 +- [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL)
 +- [COSMOS](https://github.com/nvidia-cosmos)
 +
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/README.md b/evaluation/LIBERO/README.md
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
+--- a/deploy/bench.py	1969-12-31 16:00:00
++++ b/deploy/bench.py	2026-11-30 21:24:08
+@@ -0,0 +1,516 @@
++#!/usr/bin/env python
++"""Deployment bench for InternVLA-A1 under early-layer fusion: accounting, memory, latency and action dumps.
++
++Simulator-free (no SAPIEN). Builds the policy at a chosen Und/Gen depth (QwenA1Config.backbone_num_layers, read from
++the checkpoint's config.json or set with --backbone-layers on a full checkpoint), feeds a synthetic batch shaped like
++evaluation/RoboTwin/inference_full_eval.py (3 cameras x 2 frames, resize 224, one instruction, the checkpoint's state
++dimension) and reports
++
++  * accounting  -- checkpoint tensors not loaded by this build (dropped Und/Gen layers), parameters per expert
++  * memory      -- resident weights after .cuda(), peak allocated over one inference, KV-cache bytes after the prefill
++  * latency     -- CUDA-event p50 / p90 of predict_action_chunk, split into the conditioning stage (vision tower +
++                   Und prefill + Cosmos + Gen prefill) and the denoising stage
++  * equivalence -- --save-actions dumps the actions (+ the cache of the first layers) under a fixed noise;
++                   --compare-actions reports max |delta| against such a dump
++
++Reference under the fusion mask: --reference-cutoff N installs the evaluation mask (fusion_mask.install_eval_mask,
++early fusion with N layers) on a full-depth build. --force-loop sends a full-depth build through the structural Act
++loop of QwenA1.denoise_step so the loop can be checked against act_expert.forward. deploy/check_equivalence.py runs
++these comparisons in one process; this script is the timing / memory tool:
++
++    python deploy/bench.py --ckpt <full ckpt> --dtype bfloat16                        # dense
++    python deploy/bench.py --ckpt <full ckpt> --dtype bfloat16 --backbone-layers 14   # early-half, deployed
++    python deploy/bench.py --ckpt <truncated ckpt> --dtype bfloat16                   # same, from the truncated file
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import re
++import statistics
++import sys
++import time
++from pathlib import Path
++
++os.environ.setdefault("HF_HUB_OFFLINE", "1")
++os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
++
++import numpy as np
++import torch
++
++REPO = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(REPO / "evaluation" / "common"))
++import a1_eval_utils as U  # noqa: E402
++
++from lerobot.configs.policies import PreTrainedConfig  # noqa: E402
++from lerobot.datasets.utils import load_json  # noqa: E402
++from lerobot.policies.InternVLA_A1_3B import fusion_mask as FM  # noqa: E402
++from lerobot.policies.InternVLA_A1_3B.modeling_internvla_a1 import QwenA1Config, QwenA1Policy, cache_layer_kv  # noqa: E402
++from lerobot.utils.constants import OBS_IMAGES  # noqa: E402
++
++_ST_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I8": 1, "U8": 1, "BOOL": 1, "F64": 8}
++_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
++INSTRUCTION = "Use the left arm to open the medium-sized rectangular microwave with textured top."
++
++
++def log(*a):
++    print(*a, flush=True)
++
++
++def mib(x):
++    return x / 2**20
++
++
++# --------------------------------------------------------------------------- build
++def build_policy(ckpt_dir: Path, backbone_layers: int, dtype: torch.dtype):
++    """Construct + load on the CPU (so GPU residency is measurable); the caller moves the policy."""
++    config = PreTrainedConfig.from_pretrained(ckpt_dir)
++    assert isinstance(config, QwenA1Config), type(config)
++    config.device = "cpu"
++    in_file = int(getattr(config, "backbone_num_layers", 0) or 0)
++    if backbone_layers > 0:
++        if in_file and in_file != backbone_layers:
++            sys.exit(f"{ckpt_dir} is a truncated checkpoint with backbone_num_layers={in_file}; --backbone-layers {backbone_layers} conflicts")
++        config.backbone_num_layers = int(backbone_layers)
++    t0 = time.time()
++    policy = QwenA1Policy.from_pretrained(config=config, pretrained_name_or_path=ckpt_dir)
++    t_load = time.time() - t0
++    policy.eval()
++    return policy, config, t_load
++
++
++def expert_of(key: str) -> str:
++    for e in ("und_expert", "gen_expert", "act_expert"):
++        if f".{e}." in key or key.startswith(e + "."):
++            return e
++    return "other"
++
++
++def accounting(policy, ckpt_dir: Path) -> dict:
++    """Checkpoint header vs the model's state_dict (nothing is loaded here). Tied parameters are stored once, so a
++    model key is covered when a key sharing its storage is in the file."""
++    from safetensors import safe_open
++
++    state = policy.state_dict()
++    model_keys = set(state)
++    ckpt = {}
++    with safe_open(str(ckpt_dir / "model.safetensors"), framework="pt") as f:
++        for k in f.keys():
++            sl = f.get_slice(k)
++            shape = tuple(sl.get_shape())
++            n = int(np.prod(shape)) if shape else 1
++            ckpt[k] = (n, n * _ST_BYTES[sl.get_dtype()])
++    ckpt_keys = set(ckpt)
++    dropped = sorted(ckpt_keys - model_keys)
++    by_storage: dict[int, list[str]] = {}
++    for k, t in state.items():
++        by_storage.setdefault(t.data_ptr(), []).append(k)
++    missing = sorted(k for k in model_keys - ckpt_keys if not any(a in ckpt_keys for a in by_storage[state[k].data_ptr()]))
++
++    per_expert_layers: dict[str, set] = {}
++    dropped_numel = dropped_bytes = 0
++    for k in dropped:
++        n, b = ckpt[k]
++        dropped_numel += n
++        dropped_bytes += b
++        m = _LAYER_RE.search(k)
++        per_expert_layers.setdefault(expert_of(k), set()).add(int(m.group(1)) if m else -1)
++
++    qe = policy.model.qwen3_vl_with_expert
++    params = {
++        "und": sum(p.numel() for p in qe.und_expert.parameters()),
++        "gen": sum(p.numel() for p in qe.gen_expert.parameters()),
++        "act": sum(p.numel() for p in qe.act_expert.parameters()),
++        "total": sum(p.numel() for p in policy.parameters()),
++    }
++    return {
++        "depth": {"und": len(qe.und_expert.language_model.layers), "gen": len(qe.gen_expert.layers), "act": len(qe.act_expert.layers)},
++        "params": params,
++        "param_bytes_at_model_dtype": sum(p.numel() * p.element_size() for p in policy.parameters()),
++        "ckpt_tensors": len(ckpt_keys),
++        "ckpt_bytes_total": sum(b for _, b in ckpt.values()),
++        "dropped_tensors": len(dropped),
++        "dropped_numel": dropped_numel,
++        "dropped_bytes_on_disk": dropped_bytes,
++        "dropped_layers_by_expert": {e: sorted(v) for e, v in per_expert_layers.items()},
++        "dropped_keys": dropped,
++        "missing_keys": missing,
++    }
++
++
++# --------------------------------------------------------------------------- inputs
++def make_batch(ckpt_dir: Path, config, dtype: torch.dtype, instruction: str, seed: int, height: int, width: int,
++               stats_key: str = "aloha", resize: int = 224):
++    """Mirror of the RoboTwin harness' per-step input construction, with synthetic frames."""
++    stats = load_json(ckpt_dir / "stats.json")[stats_key]
++    input_transforms, _, _ = U.build_transforms_from_stats(stats, resize, num_cams=3)
++    state_dim = len(stats["observation.state"]["mean"])
++
++    g = torch.Generator().manual_seed(seed)
++
++    def frames():
++        f = [torch.randint(0, 256, (height, width, 3), generator=g, dtype=torch.uint8) for _ in range(2)]
++        return torch.stack([x.cuda().to(dtype) / 255.0 for x in f], dim=0)
++
++    sample = {
++        f"{OBS_IMAGES}.image0": frames(),
++        f"{OBS_IMAGES}.image1": frames(),
++        f"{OBS_IMAGES}.image2": frames(),
++        "observation.state": torch.zeros(state_dim, dtype=torch.float32).cuda(),
++        "task": instruction,
++    }
++    for key in list(sample):
++        if OBS_IMAGES in key and "mask" not in key:
++            sample[key] = sample[key].permute(0, 3, 1, 2)
++    sample = input_transforms(sample)
++
++    inputs = {}
++    for key in sample:
++        if key == "task":
++            inputs[key] = [sample[key]]
++        elif sample[key].dtype == torch.int64:
++            inputs[key] = sample[key][None].cuda()
++        else:
++            inputs[key] = sample[key][None].cuda().to(dtype=dtype)
++    for i in range(3):
++        inputs[f"{OBS_IMAGES}.image{i}_mask"] = torch.tensor([True]).cuda()
++    return inputs, state_dim
++
++
++# --------------------------------------------------------------------------- hooks
++class Probe:
++    """Fixed noise + prefill timing + cache capture through instance-attribute wrappers."""
++
++    def __init__(self, policy, noise: torch.Tensor):
++        self.policy = policy
++        self.noise = noise
++        self.prefill_events: list[tuple] = []
++        self.pkv = None
++        model = policy.model
++        qe = model.qwen3_vl_with_expert
++
++        orig_sa = model.sample_actions
++
++        def sample_actions(*a, **kw):
++            kw.setdefault("noise", self.noise.clone())
++            return orig_sa(*a, **kw)
++        model.sample_actions = sample_actions
++
++        orig_fwd = qe.forward
++
++        def forward(*a, **kw):
++            ie = kw.get("inputs_embeds")
++            is_prefill = ie is not None and ie[2] is None
++            if is_prefill:
++                e0 = torch.cuda.Event(enable_timing=True); e0.record()
++            out = orig_fwd(*a, **kw)
++            if is_prefill:
++                e1 = torch.cuda.Event(enable_timing=True); e1.record()
++                self.prefill_events.append((e0, e1))
++                if ie[1] is not None:   # the Gen prefill returns the completed Und+Gen cache
++                    self.pkv = out[1]
++            return out
++        qe.forward = forward
++        self._orig = (model, orig_sa, qe, orig_fwd)
++
++    def restore(self):
++        model, orig_sa, qe, orig_fwd = self._orig
++        model.sample_actions = orig_sa
++        qe.forward = orig_fwd
++
++    def reset(self):
++        self.prefill_events.clear()
++        self.pkv = None
++
++    def prefill_ms(self) -> float:
++        return sum(e0.elapsed_time(e1) for e0, e1 in self.prefill_events)
++
++
++def clone_outputs(obj):
++    """Clone every tensor in a stage output (tensors, tuples / lists, HF Cache objects)."""
++    if isinstance(obj, torch.Tensor):
++        return obj.clone()
++    if isinstance(obj, tuple):
++        return tuple(clone_outputs(x) for x in obj)
++    if isinstance(obj, list):
++        return [clone_outputs(x) for x in obj]
++    layers = getattr(obj, "layers", None)
++    if layers is not None:   # transformers >= 4.56 Cache: .layers[i].keys / .values
++        for layer in layers:
++            for name in ("keys", "values"):
++                t = getattr(layer, name, None)
++                if isinstance(t, torch.Tensor):
++                    setattr(layer, name, t.clone())
++        return obj
++    if getattr(obj, "key_cache", None) is not None:   # older DynamicCache
++        obj.key_cache = [t.clone() for t in obj.key_cache]
++        obj.value_cache = [t.clone() for t in obj.value_cache]
++        return obj
++    return obj
++
++
++class StageTimer:
++    """CUDA-event timing of QwenA1._sample_condition (vision tower + Und prefill + Cosmos + Gen prefill) and
++    QwenA1._sample_denoise (the Euler loop over the Act expert)."""
++
++    def __init__(self, model, clone_cond_outputs=False):
++        self.events = []
++        cond_fn, den_fn = model._sample_condition, model._sample_denoise  # noqa: SLF001
++
++        def timed(name, fn):
++            def w(*a, **kw):
++                e0 = torch.cuda.Event(enable_timing=True); e0.record()
++                out = fn(*a, **kw)
++                e1 = torch.cuda.Event(enable_timing=True); e1.record()
++                self.events.append((name, e0, e1))
++                if name == "cond" and clone_cond_outputs:
++                    out = clone_outputs(out)   # separately compiled stages may reuse CUDA-graph memory
++                return out
++            return w
++        model._sample_condition = timed("cond", cond_fn)  # noqa: SLF001
++        model._sample_denoise = timed("den", den_fn)  # noqa: SLF001
++
++    def reset(self):
++        self.events.clear()
++
++    def ms(self, name) -> float:
++        return sum(e0.elapsed_time(e1) for n, e0, e1 in self.events if n == name)
++
++
++def cache_stats(pkv) -> dict:
++    layers = getattr(pkv, "layers", None)
++    kv = [(l.keys, l.values) for l in layers] if layers is not None else list(zip(pkv.key_cache, pkv.value_cache))
++    tot = 0
++    lens = []
++    for k, v in kv:
++        tot += k.numel() * k.element_size() + v.numel() * v.element_size()
++        lens.append(int(k.shape[-2]))
++    return {"layers": len(kv), "tokens_per_layer": lens[0] if lens else 0, "tokens_all_same": len(set(lens)) <= 1,
++            "bytes": tot, "shape_per_layer_k": list(kv[0][0].shape) if kv else None, "dtype": str(kv[0][0].dtype) if kv else None}
++
++
++def cache_tensors(pkv, n: int):
++    out = []
++    for i in range(n):
++        k, v = cache_layer_kv(pkv, i)
++        out.append((k.detach().float().cpu(), v.detach().float().cpu()))
++    return out
++
++
++def observed_lengths(lengths: FM.SequenceLengths) -> dict:
++    return {k: int(v) for k, v in lengths.as_dict().items()}
++
++
++# --------------------------------------------------------------------------- main
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--ckpt", required=True, help="checkpoint directory (full, or truncated by deploy/truncate_checkpoint.py)")
++    ap.add_argument("--backbone-layers", type=int, default=0, help="build a full checkpoint with this Und/Gen depth (0 = as in config.json)")
++    ap.add_argument("--dtype", default="bfloat16", choices=["float32", "bfloat16"])
++    ap.add_argument("--reference-cutoff", type=int, default=0,
++                    help="install the evaluation mask of early fusion with N layers on a full-depth build (the reference)")
++    ap.add_argument("--force-loop", action="store_true", help="route a full-depth build through the structural Act loop")
++    ap.add_argument("--expect-lengths", default="", help="L_und,L_gen,L_act the synthetic batch must produce (gate), e.g. 246,96,51")
++    ap.add_argument("--instruction", default=INSTRUCTION)
++    ap.add_argument("--height", type=int, default=360)
++    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--stats-key", default="aloha", help="stats.json block used by the harness (aloha = RoboTwin)")
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--warmup", type=int, default=5)
++    ap.add_argument("--iters", type=int, default=30)
++    ap.add_argument("--save-actions", default="")
++    ap.add_argument("--compare-actions", default="")
++    ap.add_argument("--atol", type=float, default=1e-3)
++    ap.add_argument("--cache-atol", type=float, default=1e-6)
++    ap.add_argument("--out", default="", help="write the full report as JSON")
++    ap.add_argument("--tag", default="")
++    ap.add_argument("--compile", default="none", choices=["none", "whole", "stages"],
++                    help="whole = torch.compile(sample_actions) as QwenA1Config.compile_model does; stages = the two stages compiled separately")
++    ap.add_argument("--compile-mode", default="max-autotune")
++    ap.add_argument("--matmul-precision", default="", choices=["", "highest", "high"])
++    args = ap.parse_args()
++
++    ckpt_dir = U.resolve_ckpt_dir(args.ckpt)
++    dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[args.dtype]
++    if args.reference_cutoff and args.backbone_layers:
++        sys.exit("--reference-cutoff is a full-depth (masked) reference; do not combine it with --backbone-layers")
++
++    torch.manual_seed(args.seed)
++    torch.cuda.reset_peak_memory_stats()
++
++    policy, config, t_load = build_policy(ckpt_dir, args.backbone_layers, dtype)
++    acc = accounting(policy, ckpt_dir)
++    log(f"[build] depth und/gen/act = {acc['depth']}  load {t_load:.1f}s")
++    log(f"[acct ] params und={acc['params']['und']/1e6:.1f}M gen={acc['params']['gen']/1e6:.1f}M "
++        f"act={acc['params']['act']/1e6:.1f}M total={acc['params']['total']/1e6:.1f}M")
++    log(f"[acct ] ckpt tensors={acc['ckpt_tensors']} ({mib(acc['ckpt_bytes_total']):.0f} MiB); not loaded: {acc['dropped_tensors']} tensors, "
++        f"{acc['dropped_numel']/1e6:.1f}M params, {mib(acc['dropped_bytes_on_disk']):.0f} MiB on disk; layers={acc['dropped_layers_by_expert']}")
++    if acc["missing_keys"]:
++        log(f"[acct ] WARNING missing_keys ({len(acc['missing_keys'])}): {acc['missing_keys'][:8]}")
++
++    torch.cuda.synchronize()
++    base_alloc = torch.cuda.memory_allocated()
++    policy = policy.cuda().to(dtype).eval()
++    torch.cuda.synchronize()
++    resident = torch.cuda.memory_allocated() - base_alloc
++    log(f"[mem  ] resident after .cuda().to({args.dtype}): {mib(resident):.0f} MiB")
++    if args.matmul_precision:
++        torch.set_float32_matmul_precision(args.matmul_precision)
++    if args.force_loop:
++        policy.model._force_act_layer_loop = True  # noqa: SLF001
++        log("[mode ] forced structural Act loop on a full-depth build")
++
++    if args.reference_cutoff:
++        install = FM.install_eval_mask(policy, FM.FusionSpec("early", args.reference_cutoff), log=log)
++        lengths = install.lengths
++    else:
++        install = FM.install_eval_mask(policy, FM.FusionSpec(), log=log)   # dense flag: reports a truncated build, installs nothing
++        lengths = install.lengths if install.structural_layers is not None else FM.SequenceLengths()
++        if install.structural_layers is None:
++            FM.capture_sequence_lengths(policy.model, lengths)
++
++    inputs, state_dim = make_batch(ckpt_dir, config, dtype, args.instruction, args.seed, args.height, args.width, stats_key=args.stats_key)
++    gen = torch.Generator(device="cuda").manual_seed(args.seed)
++    noise = torch.randn((1, config.chunk_size, config.max_action_dim), generator=gen, dtype=torch.float32, device="cuda")
++    probe = Probe(policy, noise)
++
++    with torch.no_grad():
++        actions, _ = policy.predict_action_chunk(inputs, decode_image=False)
++    torch.cuda.synchronize()
++    observed = observed_lengths(lengths)
++    if args.expect_lengths:
++        expected = dict(zip(("L_und", "L_gen", "L_act"), (int(x) for x in args.expect_lengths.split(","))))
++        if observed != expected:
++            sys.exit(f"[gate ] observed lengths {observed} != expected {expected}: the synthetic input is not representative")
++    log(f"[len  ] sequence lengths {observed}")
++    cs = cache_stats(probe.pkv)
++    log(f"[cache] layers={cs['layers']} tokens/layer={cs['tokens_per_layer']} K shape={cs['shape_per_layer_k']} dtype={cs['dtype']} bytes={mib(cs['bytes']):.1f} MiB")
++    actions_f = actions.detach().float().cpu()
++    log(f"[act  ] shape={tuple(actions_f.shape)} mean={actions_f.mean():.5f} std={actions_f.std():.5f}")
++
++    n_cache_cmp = min(cs["layers"], args.reference_cutoff or cs["layers"])
++    equiv = {}
++    if args.save_actions:
++        torch.save({"actions": actions_f, "cache": cache_tensors(probe.pkv, n_cache_cmp),
++                    "meta": {"backbone_layers": acc["depth"]["und"], "reference_cutoff": args.reference_cutoff,
++                             "force_loop": args.force_loop, "dtype": args.dtype, "ckpt": str(ckpt_dir)}}, args.save_actions)
++        log(f"[save ] actions + cache[0:{n_cache_cmp}] -> {args.save_actions}")
++    if args.compare_actions:
++        ref = torch.load(args.compare_actions)
++        d = (actions_f - ref["actions"]).abs()
++        ok = torch.allclose(actions_f, ref["actions"], atol=args.atol, rtol=0)
++        equiv.update(actions_max_abs=float(d.max()), actions_mean_abs=float(d.mean()), actions_allclose=bool(ok), atol=args.atol)
++        log(f"[equiv] actions vs {args.compare_actions}: max|d|={d.max():.3e} mean|d|={d.mean():.3e} allclose(atol={args.atol}) = {ok}   (ref meta: {ref['meta']})")
++        n = min(len(ref["cache"]), cs["layers"])
++        mine = cache_tensors(probe.pkv, n)
++        worst = 0.0
++        for i in range(n):
++            worst = max(worst, (mine[i][0] - ref["cache"][i][0]).abs().max().item(), (mine[i][1] - ref["cache"][i][1]).abs().max().item())
++        cok = worst <= args.cache_atol
++        equiv.update(cache_layers_compared=n, cache_max_abs=worst, cache_allclose=bool(cok), cache_atol=args.cache_atol)
++        log(f"[equiv] cache K/V layers 0..{n-1}: max|d|={worst:.3e} allclose(atol={args.cache_atol}) = {cok}")
++
++    # ---- execution mode: eager (stage timer) or torch.compile'd ----
++    import torch._dynamo.utils as _dyn  # noqa: PLC0415
++    model = policy.model
++
++    def run_once():
++        with torch.no_grad():
++            a, _ = policy.predict_action_chunk(inputs, decode_image=False)
++        torch.cuda.synchronize()
++        return a.detach().float().cpu()
++
++    stage = None
++    comp = {"mode": args.compile, "compile_mode": None if args.compile == "none" else args.compile_mode}
++    if args.compile == "none":
++        stage = StageTimer(model)
++    else:
++        run_once()
++        ref_actions = run_once()   # the Cosmos encoder re-optimises after its first call
++        probe.restore()
++        _dyn.counters.clear()
++        if args.compile == "whole":
++            sa = torch.compile(type(model).sample_actions.__get__(model), mode=args.compile_mode)
++        else:
++            model._sample_condition = torch.compile(type(model)._sample_condition.__get__(model), mode=args.compile_mode)  # noqa: SLF001
++            model._sample_denoise = torch.compile(type(model)._sample_denoise.__get__(model), mode=args.compile_mode)  # noqa: SLF001
++            stage = StageTimer(model, clone_cond_outputs=True)
++            sa = type(model).sample_actions.__get__(model)
++
++        def sample_actions_fixed_noise(*a, **kw):
++            kw.setdefault("noise", noise.clone())
++            return sa(*a, **kw)
++        model.sample_actions = sample_actions_fixed_noise
++        t0 = time.time()
++        comp_actions = run_once()
++        comp["first_call_s"] = time.time() - t0
++        comp["actions_vs_eager_max_abs"] = float((comp_actions - ref_actions).abs().max())
++        comp["graph_breaks"] = int(sum(_dyn.counters["graph_break"].values()))
++        comp["unique_graphs"] = int(_dyn.counters["stats"]["unique_graphs"])
++        log(f"[compile] {args.compile}: first call {comp['first_call_s']:.0f}s | graphs {comp['unique_graphs']} | "
++            f"graph breaks {comp['graph_breaks']} | actions vs eager max|d|={comp['actions_vs_eager_max_abs']:.3e}")
++    mode_str = "eager" if args.compile == "none" else f"compiled {args.compile} {args.compile_mode}"
++
++    with torch.no_grad():
++        for _ in range(args.warmup):
++            probe.reset(); stage and stage.reset(); policy.predict_action_chunk(inputs, decode_image=False)
++        torch.cuda.synchronize()
++        torch.cuda.reset_peak_memory_stats()
++        graphs_before = int(_dyn.counters["stats"]["unique_graphs"])
++        totals, prefills, conds, dens = [], [], [], []
++        for _ in range(args.iters):
++            probe.reset(); stage and stage.reset()
++            e0 = torch.cuda.Event(enable_timing=True); e1 = torch.cuda.Event(enable_timing=True)
++            torch.cuda.synchronize(); e0.record()
++            policy.predict_action_chunk(inputs, decode_image=False)
++            e1.record(); torch.cuda.synchronize()
++            totals.append(e0.elapsed_time(e1)); prefills.append(probe.prefill_ms())
++            if stage is not None:
++                conds.append(stage.ms("cond")); dens.append(stage.ms("den"))
++        peak = torch.cuda.max_memory_allocated() - base_alloc
++        peak_reserved = torch.cuda.max_memory_reserved()
++        comp["recompiles_during_timing"] = int(_dyn.counters["stats"]["unique_graphs"]) - graphs_before
++
++    def q(xs, p):
++        xs = sorted(xs)
++        return xs[min(len(xs) - 1, int(round(p * (len(xs) - 1))))]
++    lat = {"iters": args.iters, "warmup": args.warmup,
++           "total_ms": {"p50": q(totals, .5), "p90": q(totals, .9), "mean": statistics.mean(totals), "std": statistics.pstdev(totals), "min": min(totals)}}
++    if args.compile == "none":
++        lat["prefill_ms"] = {"p50": q(prefills, .5), "p90": q(prefills, .9), "mean": statistics.mean(prefills)}
++    if conds:
++        lat["cond_ms"] = {"p50": q(conds, .5), "p90": q(conds, .9), "mean": statistics.mean(conds)}
++        lat["denoise_stage_ms"] = {"p50": q(dens, .5), "p90": q(dens, .9), "mean": statistics.mean(dens)}
++    cond_s = f"cond {lat['cond_ms']['p50']:.1f} + denoise {lat['denoise_stage_ms']['p50']:.1f}" if conds else "stages n/a"
++    bb_s = f" | Und+Gen prefill {lat['prefill_ms']['p50']:.1f}" if "prefill_ms" in lat else ""
++    log(f"[lat  ] total p50={lat['total_ms']['p50']:.1f} p90={lat['total_ms']['p90']:.1f} (std {lat['total_ms']['std']:.1f}) ms | {cond_s}{bb_s} | "
++        f"steps={config.num_inference_steps} ({mode_str}, matmul {torch.get_float32_matmul_precision()}) | recompiles {comp['recompiles_during_timing']}")
++    log(f"[mem  ] peak allocated during inference: {mib(peak):.0f} MiB (reserved {mib(peak_reserved):.0f} MiB)")
++
++    result = {
++        "tag": args.tag, "ckpt": str(ckpt_dir), "depth": acc["depth"], "reference_cutoff": args.reference_cutoff,
++        "force_loop": args.force_loop, "dtype": args.dtype, "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
++        "num_inference_steps": config.num_inference_steps, "chunk_size": config.chunk_size, "state_dim": state_dim,
++        "lengths": observed, "instruction": args.instruction,
++        "accounting": {k: v for k, v in acc.items() if k not in ("dropped_keys", "missing_keys")},
++        "dropped_keys": acc["dropped_keys"], "missing_keys": acc["missing_keys"],
++        "memory": {"resident_weights_bytes": resident, "peak_allocated_bytes": peak, "peak_reserved_bytes": peak_reserved},
++        "cache": cs, "latency": lat, "equivalence": equiv, "compile": comp,
++        "matmul_precision": torch.get_float32_matmul_precision(),
++    }
++    if args.out:
++        Path(args.out).write_text(json.dumps(result, indent=1))
++        log(f"[out  ] {args.out}")
++    a = acc["params"]
++    log("| " + " | ".join([
++        args.tag or f"N={acc['depth']['und']}", args.dtype, args.compile,
++        f"{a['und']/1e6:.0f}/{a['gen']/1e6:.0f}/{a['act']/1e6:.0f}/{a['total']/1e6:.0f}M",
++        f"{mib(resident):.0f}", f"{mib(peak):.0f}", f"{cs['layers']}x{cs['tokens_per_layer']} = {mib(cs['bytes']):.1f}",
++        f"{lat['cond_ms']['p50']:.1f}" if conds else "-", f"{lat['denoise_stage_ms']['p50']:.1f}" if conds else "-",
++        f"{lat['total_ms']['p50']:.1f} / {lat['total_ms']['p90']:.1f}",
++    ]) + " |")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/check_equivalence.py b/deploy/check_equivalence.py
+--- a/deploy/check_equivalence.py	1969-12-31 16:00:00
++++ b/deploy/check_equivalence.py	2026-11-30 21:24:08
+@@ -0,0 +1,234 @@
++#!/usr/bin/env python
++"""Equivalence gates for the InternVLA-A1 deployment under early-layer fusion (one GPU, no simulator).
++
++Two processes running the same model differ in the prefill cache by ~5e-2 and in the actions by ~1e-3 (vision tower /
++cuDNN algorithm drift), far above what these gates need, so both sides of every comparison run in ONE process and the
++embedder outputs (embed_prefix / embed_middle) recorded on the first side are REPLAYED into the second. The sides share
++those embedder weights, so the replay only removes embedder non-determinism and isolates the transformer stacks.
++
++  gate A  --ckpt         full-depth build: act_expert.forward vs the structural Act loop of QwenA1.denoise_step
++                         (QwenA1._force_act_layer_loop), same prefill. Expected bit-identical.
++  gate B  --ckpt         full-depth build + evaluation mask (early fusion, N = --layers) vs the same checkpoint built
++                         with backbone_num_layers = N. Und/Gen cache layers 0..N-1 and the actions must agree.
++  gate C  --truncated    the directory written by deploy/truncate_checkpoint.py vs the in-memory truncation of gate B.
++                         Same weights, same graph: expected bit-identical.
++
++    python deploy/check_equivalence.py --ckpt <full early-half ckpt> --layers 14 --truncated <truncated ckpt> --dtype float32
++
++fp32 with deterministic cuDNN/TF32 flags is the strict setting; bfloat16 shows the deployed precision.
++"""
++from __future__ import annotations
++
++import argparse
++import gc
++import json
++import sys
++from pathlib import Path
++
++import torch
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import bench as B  # noqa: E402
++import a1_eval_utils as U  # noqa: E402  (put on sys.path by bench)
++from lerobot.policies.InternVLA_A1_3B import fusion_mask as FM  # noqa: E402
++
++
++def det_flags():
++    torch.backends.cudnn.benchmark = False
++    torch.backends.cudnn.deterministic = True
++    torch.backends.cuda.matmul.allow_tf32 = False
++    torch.backends.cudnn.allow_tf32 = False
++
++
++class EmbedReplay:
++    """Record embed_prefix / embed_middle outputs on one model; replay them into another."""
++
++    NAMES = ("embed_prefix", "embed_middle")
++
++    def __init__(self, model):
++        self.model = model
++        self.rec = {n: [] for n in self.NAMES}
++        self.play = None
++        self.i = {n: 0 for n in self.NAMES}
++        for name in self.NAMES:
++            setattr(model, name, self._make(name, getattr(model, name)))
++
++    def _make(self, name, orig):
++        def f(*a, **kw):
++            if self.play is not None:
++                out = self.play[name][self.i[name]]
++                self.i[name] += 1
++                return out
++            out = orig(*a, **kw)
++            self.rec[name].append(tuple(t.detach().clone() for t in out))
++            return out
++        return f
++
++    def reset_record(self):
++        self.rec = {n: [] for n in self.NAMES}
++
++    def start_replay(self, rec):
++        self.play = rec
++        self.i = {n: 0 for n in self.NAMES}
++
++    def stop_replay(self):
++        self.play = None
++
++
++def maxdiff(a, b):
++    return float((a.float() - b.float()).abs().max())
++
++
++def run_once(policy, inputs):
++    with torch.no_grad():
++        actions, _ = policy.predict_action_chunk(inputs, decode_image=False)
++    torch.cuda.synchronize()
++    return actions.detach().float().cpu()
++
++
++def cmp_cache(ca, cb, n, atol):
++    worst, exact = 0.0, True
++    for i in range(n):
++        worst = max(worst, maxdiff(ca[i][0], cb[i][0]), maxdiff(ca[i][1], cb[i][1]))
++        exact = exact and torch.equal(ca[i][0], cb[i][0]) and torch.equal(ca[i][1], cb[i][1])
++    return worst, exact, worst <= atol
++
++
++def free(*objs):
++    for o in objs:
++        del o
++    gc.collect()
++    torch.cuda.empty_cache()
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--ckpt", required=True, help="full checkpoint (the paper's early-half arm, or any A1 checkpoint)")
++    ap.add_argument("--layers", type=int, default=14, help="N of early-layer fusion (14 = early-half)")
++    ap.add_argument("--truncated", default="", help="directory written by deploy/truncate_checkpoint.py --layers N (gate C)")
++    ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
++    ap.add_argument("--atol", type=float, default=1e-4, help="actions tolerance for gate B")
++    ap.add_argument("--cache-atol", type=float, default=1e-6, help="cache tolerance for gates A / B")
++    ap.add_argument("--height", type=int, default=360)
++    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--stats-key", default="aloha")
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--no-det", action="store_true", help="leave cuDNN / TF32 at their defaults")
++    ap.add_argument("--out", default="")
++    args = ap.parse_args()
++    if not args.no_det:
++        det_flags()
++    dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[args.dtype]
++    N = args.layers
++    report = {"dtype": args.dtype, "layers": N, "deterministic_flags": not args.no_det}
++    ok_all = True
++    ck = U.resolve_ckpt_dir(args.ckpt)
++
++    def build(ckpt, n):
++        p, cfg, _ = B.build_policy(ckpt, n, dtype)
++        return p.cuda().to(dtype).eval(), cfg
++
++    def noise_for(cfg):
++        g = torch.Generator(device="cuda").manual_seed(args.seed)
++        return torch.randn((1, cfg.chunk_size, cfg.max_action_dim), generator=g, dtype=torch.float32, device="cuda")
++
++    # ------------------------------------------------------------------ gate A: HF path vs structural loop
++    A, cfg = build(ck, 0)
++    NL = len(A.model.qwen3_vl_with_expert.act_expert.layers)
++    rep = EmbedReplay(A.model)
++    probe = B.Probe(A, noise_for(cfg))
++    inputs, _ = B.make_batch(ck, cfg, dtype, B.INSTRUCTION, args.seed, args.height, args.width, stats_key=args.stats_key)
++
++    a1 = run_once(A, inputs); c1 = B.cache_tensors(probe.pkv, NL); e1 = {n: rep.rec[n][0] for n in rep.NAMES}
++    rep.reset_record(); probe.reset()
++    a2 = run_once(A, inputs); c2 = B.cache_tensors(probe.pkv, NL); e2 = {n: rep.rec[n][0] for n in rep.NAMES}
++    emb_d = {n: max(maxdiff(x, y) for x, y in zip(e1[n], e2[n])) for n in rep.NAMES}
++    cw, cexact, _ = cmp_cache(c1, c2, NL, args.cache_atol)
++    report["repeat"] = {"embed_maxdiff": emb_d, "cache_maxdiff": cw, "cache_exact": cexact, "actions_maxdiff": maxdiff(a1, a2)}
++    print(f"[repeat] same build twice in one process: embed d={emb_d} cache d={cw:.2e} exact={cexact} actions d={maxdiff(a1, a2):.2e}", flush=True)
++
++    rep.start_replay({n: [e1[n]] for n in rep.NAMES}); probe.reset()
++    A.model._force_act_layer_loop = True  # noqa: SLF001
++    a3 = run_once(A, inputs); c3 = B.cache_tensors(probe.pkv, NL)
++    A.model._force_act_layer_loop = False  # noqa: SLF001
++    rep.stop_replay()
++    cw, cexact, cok = cmp_cache(c1, c3, NL, args.cache_atol)
++    ad = maxdiff(a1, a3); aok = ad <= args.atol
++    report["gateA_loop_vs_hf"] = {"cache_maxdiff": cw, "cache_exact": cexact, "actions_maxdiff": ad, "actions_exact": bool(torch.equal(a1, a3)), "ok": bool(cok and aok)}
++    ok_all &= cok and aok
++    print(f"[gate A] structural Act loop vs act_expert.forward (same prefill): cache d={cw:.2e} exact={cexact} | "
++          f"actions max|d|={ad:.3e} exact={torch.equal(a1, a3)} -> {'OK' if (cok and aok) else 'FAIL'}", flush=True)
++
++    # ------------------------------------------------------------------ gate B: mask(N) vs backbone_num_layers=N
++    install = FM.install_eval_mask(A, FM.FusionSpec("early", N), log=print)
++    rep.reset_record(); probe.reset()
++    a_ref = run_once(A, inputs)
++    lengths = FM.check_sequence_lengths(install)
++    c_ref = B.cache_tensors(probe.pkv, NL)
++    e_ref = {n: [rep.rec[n][0]] for n in rep.NAMES}
++    csA = B.cache_stats(probe.pkv)
++    print(f"[ref   ] masked full-depth: lengths {lengths}, cache layers={csA['layers']} bytes={B.mib(csA['bytes']):.1f} MiB", flush=True)
++    FM.uninstall_eval_mask(A, install)
++    free(A, probe, rep)
++
++    S, cfgS = build(ck, N)
++    accS = B.accounting(S, ck)
++    repS = EmbedReplay(S.model)
++    probeS = B.Probe(S, noise_for(cfgS))
++    b_own = run_once(S, inputs)
++    e_own = {n: repS.rec[n][0] for n in repS.NAMES}
++    emb_d = {n: max(maxdiff(x, y) for x, y in zip(e_own[n], e_ref[n][0])) for n in repS.NAMES}
++    repS.start_replay(e_ref); probeS.reset()
++    a_struct = run_once(S, inputs)
++    repS.stop_replay()
++    c_struct = B.cache_tensors(probeS.pkv, N)
++    csS = B.cache_stats(probeS.pkv)
++    cw, cexact, cok = cmp_cache(c_ref, c_struct, N, args.cache_atol)
++    ad = maxdiff(a_ref, a_struct); aok = ad <= args.atol
++    depth_ok = csS["layers"] == N and accS["depth"] == {"und": N, "gen": N, "act": NL}
++    report["gateB_struct_vs_masked"] = {
++        "layers": N, "depth": accS["depth"], "dropped_layers": accS["dropped_layers_by_expert"], "dropped_tensors": accS["dropped_tensors"],
++        "dropped_numel": accS["dropped_numel"], "missing_keys": accS["missing_keys"], "embed_own_vs_ref_maxdiff": emb_d,
++        "cache_layers": [csA["layers"], csS["layers"]], "cache_bytes": [csA["bytes"], csS["bytes"]],
++        "cache_maxdiff_0_to_N": cw, "cache_exact": cexact, "actions_maxdiff_replayed": ad, "actions_maxdiff_own_embedders": maxdiff(a_ref, b_own),
++        "ok": bool(cok and aok and depth_ok and not accS["missing_keys"]),
++    }
++    ok_all &= cok and aok and depth_ok and not accS["missing_keys"]
++    print(f"[gate B] backbone_num_layers={N} vs mask(N={N}), replayed prefill: cache[0:{N}] d={cw:.2e} exact={cexact} | "
++          f"actions max|d|={ad:.3e} <= {args.atol} -> {'OK' if aok else 'FAIL'} | (own embedders: {maxdiff(a_ref, b_own):.3e}) | "
++          f"cache layers {csA['layers']}->{csS['layers']} bytes {B.mib(csA['bytes']):.1f}->{B.mib(csS['bytes']):.1f} MiB", flush=True)
++    print(f"[gate B] dropped layers={accS['dropped_layers_by_expert']} tensors={accS['dropped_tensors']} params={accS['dropped_numel']/1e6:.1f}M "
++          f"missing={accS['missing_keys']}", flush=True)
++
++    # ------------------------------------------------------------------ gate C: truncated file vs in-memory truncation
++    if args.truncated:
++        probeS.reset()
++        repS.start_replay(e_ref)
++        a_mem = run_once(S, inputs)
++        repS.stop_replay()
++        free(S, probeS, repS)
++        tk = U.resolve_ckpt_dir(args.truncated)
++        T, cfgT = build(tk, 0)
++        accT = B.accounting(T, tk)
++        repT = EmbedReplay(T.model)
++        probeT = B.Probe(T, noise_for(cfgT))
++        repT.start_replay(e_ref)
++        a_file = run_once(T, inputs)
++        repT.stop_replay()
++        exact = bool(torch.equal(a_mem, a_file))
++        file_ok = exact and accT["depth"] == {"und": N, "gen": N, "act": NL} and not accT["missing_keys"] and accT["dropped_tensors"] == 0
++        report["gateC_truncated_file"] = {"depth": accT["depth"], "ckpt_tensors": accT["ckpt_tensors"], "dropped_tensors": accT["dropped_tensors"],
++                                          "missing_keys": accT["missing_keys"], "actions_maxdiff": maxdiff(a_mem, a_file), "actions_exact": exact, "ok": file_ok}
++        ok_all &= file_ok
++        print(f"[gate C] truncated checkpoint {tk.name}: depth {accT['depth']}, {accT['ckpt_tensors']} tensors, not loaded {accT['dropped_tensors']}, "
++              f"missing {accT['missing_keys']} | actions vs in-memory truncation max|d|={maxdiff(a_mem, a_file):.3e} exact={exact} -> {'OK' if file_ok else 'FAIL'}", flush=True)
++
++    report["ALL_OK"] = bool(ok_all)
++    print(f"[done  ] ALL_OK={bool(ok_all)}", flush=True)
++    if args.out:
++        Path(args.out).write_text(json.dumps(report, indent=1))
++    sys.exit(0 if ok_all else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/truncate_checkpoint.py b/deploy/truncate_checkpoint.py
+--- a/deploy/truncate_checkpoint.py	1969-12-31 16:00:00
++++ b/deploy/truncate_checkpoint.py	2026-11-30 21:19:49
+@@ -0,0 +1,170 @@
++#!/usr/bin/env python
++"""Write the deployment checkpoint of an InternVLA-A1 policy trained under early-layer fusion.
++
++Under early-layer fusion with N layers, Und and Gen layers >= N are never read at action inference (see
++QwenA1Config.backbone_num_layers). This script copies a checkpoint directory, drops those layers from
++model.safetensors and sets `backbone_num_layers = N` in config.json, so the result loads as a shallower model with no
++mask and no flags:
++
++    python deploy/truncate_checkpoint.py <checkpoint_dir> <output_dir> --layers 14
++
++Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
++for byte. The output is checked by re-reading it. The full checkpoint stays the one to evaluate under the fusion mask
++(--args.fusion early) or to fine-tune further; the truncated one is inference only.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import re
++import shutil
++import struct
++import sys
++from pathlib import Path
++
++UND_LAYERS = "model.qwen3_vl_with_expert.und_expert.model.language_model.layers."
++GEN_LAYERS = "model.qwen3_vl_with_expert.gen_expert.layers."
++ACT_LAYERS = "model.qwen3_vl_with_expert.act_expert.layers."
++_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
++
++CHUNK = 64 << 20
++
++
++def read_header(path: Path) -> tuple[dict, dict | None, int]:
++    """(tensors, __metadata__, data section start) of a safetensors file."""
++    with path.open("rb") as f:
++        (n,) = struct.unpack("<Q", f.read(8))
++        header = json.loads(f.read(n))
++    metadata = header.pop("__metadata__", None)
++    return header, metadata, 8 + n
++
++
++def layer_index(key: str, prefix: str) -> int | None:
++    if not key.startswith(prefix):
++        return None
++    return int(key[len(prefix):].split(".", 1)[0])
++
++
++def depth(header: dict, prefix: str) -> int:
++    idx = [layer_index(k, prefix) for k in header]
++    idx = [i for i in idx if i is not None]
++    return max(idx) + 1 if idx else 0
++
++
++def plan(header: dict, layers: int) -> tuple[list[str], list[str]]:
++    """(kept keys, dropped keys) in file order."""
++    by_offset = sorted(header, key=lambda k: header[k]["data_offsets"][0])
++    dropped = []
++    kept = []
++    for key in by_offset:
++        i = layer_index(key, UND_LAYERS)
++        if i is None:
++            i = layer_index(key, GEN_LAYERS)
++        (dropped if (i is not None and i >= layers) else kept).append(key)
++    return kept, dropped
++
++
++def write_truncated(src: Path, dst: Path, kept: list[str], header: dict, metadata: dict | None, data_start: int) -> int:
++    new_header: dict = {}
++    if metadata is not None:
++        new_header["__metadata__"] = metadata
++    offset = 0
++    for key in kept:
++        start, end = header[key]["data_offsets"]
++        size = end - start
++        new_header[key] = {"dtype": header[key]["dtype"], "shape": header[key]["shape"], "data_offsets": [offset, offset + size]}
++        offset += size
++    payload = json.dumps(new_header, separators=(",", ":")).encode("utf-8")
++    payload += b" " * (-len(payload) % 8)   # safetensors pads the header to 8 bytes
++    with src.open("rb") as fin, dst.open("wb") as fout:
++        fout.write(struct.pack("<Q", len(payload)))
++        fout.write(payload)
++        for key in kept:
++            start, end = header[key]["data_offsets"]
++            fin.seek(data_start + start)
++            left = end - start
++            while left:
++                buf = fin.read(min(CHUNK, left))
++                if not buf:
++                    raise IOError(f"unexpected end of {src} while copying {key}")
++                fout.write(buf)
++                left -= len(buf)
++    return 8 + len(payload) + offset
++
++
++def verify(dst: Path, expected_keys: list[str], src_header: dict, expected_size: int) -> None:
++    header, _, data_start = read_header(dst)
++    if set(header) != set(expected_keys):
++        raise AssertionError("key set of the output differs from the plan")
++    end = 0
++    for key in sorted(header, key=lambda k: header[k]["data_offsets"][0]):
++        s, e = header[key]["data_offsets"]
++        if s != end:
++            raise AssertionError(f"data offsets are not contiguous at {key}")
++        if e - s != src_header[key]["data_offsets"][1] - src_header[key]["data_offsets"][0]:
++            raise AssertionError(f"size of {key} changed")
++        if header[key]["dtype"] != src_header[key]["dtype"] or header[key]["shape"] != src_header[key]["shape"]:
++            raise AssertionError(f"dtype/shape of {key} changed")
++        end = e
++    if data_start + end != expected_size or dst.stat().st_size != expected_size:
++        raise AssertionError(f"size mismatch: header says {data_start + end}, file is {dst.stat().st_size}, expected {expected_size}")
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("checkpoint_dir", type=Path, help="directory with model.safetensors and config.json (lerobot layout)")
++    ap.add_argument("output_dir", type=Path)
++    ap.add_argument("--layers", type=int, required=True, help="N: Und and Gen keep layers 0..N-1 (14 = early-half fusion)")
++    ap.add_argument("--dry-run", action="store_true", help="print the plan and exit")
++    args = ap.parse_args()
++
++    src_dir, out_dir, layers = args.checkpoint_dir, args.output_dir, args.layers
++    weights = src_dir / "model.safetensors"
++    config_path = src_dir / "config.json"
++    for p in (weights, config_path):
++        if not p.exists():
++            sys.exit(f"missing {p}")
++    config = json.loads(config_path.read_text())
++    if int(config.get("backbone_num_layers", 0) or 0) > 0:
++        sys.exit(f"{config_path} already has backbone_num_layers={config['backbone_num_layers']}: start from the full checkpoint")
++
++    header, metadata, data_start = read_header(weights)
++    depths = {"und": depth(header, UND_LAYERS), "gen": depth(header, GEN_LAYERS), "act": depth(header, ACT_LAYERS)}
++    if min(depths.values()) == 0:
++        sys.exit(f"not an InternVLA-A1 checkpoint: expert depths {depths}")
++    if not 1 <= layers < depths["und"] or depths["und"] != depths["gen"]:
++        sys.exit(f"--layers must be in [1, {depths['und'] - 1}] for expert depths {depths}")
++
++    kept, dropped = plan(header, layers)
++    size = lambda keys: sum(header[k]["data_offsets"][1] - header[k]["data_offsets"][0] for k in keys)
++    print(f"[plan] expert depths {depths} -> Und/Gen {layers}, Act {depths['act']}")
++    print(f"[plan] keep {len(kept)} tensors ({size(kept) / 2**30:.2f} GiB), drop {len(dropped)} tensors "
++          f"({size(dropped) / 2**30:.2f} GiB): Und/Gen layers {layers}..{depths['und'] - 1}")
++    if args.dry_run:
++        return
++
++    if out_dir.exists() and any(out_dir.iterdir()):
++        sys.exit(f"{out_dir} exists and is not empty")
++    out_dir.mkdir(parents=True, exist_ok=True)
++    for entry in src_dir.iterdir():
++        if entry.name in ("model.safetensors", "config.json"):
++            continue
++        if entry.suffix == ".safetensors":
++            print(f"[copy] skipping {entry.name} (only model.safetensors is part of the deployment checkpoint)")
++            continue
++        if entry.is_dir():
++            shutil.copytree(entry, out_dir / entry.name, symlinks=True)
++        else:
++            shutil.copy2(entry, out_dir / entry.name)
++    config["backbone_num_layers"] = layers
++    (out_dir / "config.json").write_text(json.dumps(config, indent=4) + "\n")
++
++    out_weights = out_dir / "model.safetensors"
++    expected = write_truncated(weights, out_weights, kept, header, metadata, data_start)
++    verify(out_weights, kept, header, expected)
++    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); config.json: backbone_num_layers={layers}")
++    print("[done] evaluate it with the default --args.fusion dense: the fusion is built into the model")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/README.md b/evaluation/LIBERO/README.md
 --- a/evaluation/LIBERO/README.md	1969-12-31 16:00:00
 +++ b/evaluation/LIBERO/README.md	2026-11-30 15:42:16
 @@ -0,0 +1,58 @@
@@ -935,7 +1895,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/README
 +`results.jsonl` (one line per task), `errors.jsonl` (crashed tasks, retried on `resume`), `summary.json` (per-suite
 +means and the overall mean), one `run_meta_resume_<ts>.json` per worker and the videos
 +`<suite>/NN_<task>/{success,failure}_<k>.mp4`.
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/eval_pool_libero.sh b/evaluation/LIBERO/eval_pool_libero.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/eval_pool_libero.sh b/evaluation/LIBERO/eval_pool_libero.sh
 --- a/evaluation/LIBERO/eval_pool_libero.sh	1969-12-31 16:00:00
 +++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-11-30 02:39:00
 @@ -0,0 +1,470 @@
@@ -1409,10 +2369,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/eval_p
 +if [[ -f "${PARENT}/run/errors.jsonl" ]]; then
 +    echo "WARNING: crashed pairs recorded in ${PARENT}/run/errors.jsonl (run 'resume' to retry)"
 +fi
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/inference_libero_eval.py b/evaluation/LIBERO/inference_libero_eval.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/inference_libero_eval.py b/evaluation/LIBERO/inference_libero_eval.py
 --- a/evaluation/LIBERO/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 15:36:14
-@@ -0,0 +1,674 @@
++++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 21:30:30
+@@ -0,0 +1,675 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
@@ -1422,7 +2382,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/infere
 +
 +  * loads the policy ONCE, iterates over (suite, task_idx) pairs,
 +  * re-applies the fusion pattern the checkpoint was trained with (--args.fusion dense | early | random)
-+    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask,
++    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask (a deployment checkpoint with
++    backbone_num_layers in its config.json takes the default dense flag: the fusion is built into the model),
 +  * writes results.jsonl / errors.jsonl / summary.json / run_meta*.json.
 +
 +Protocol (A1.5 parity unless noted):
@@ -2087,7 +3048,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/LIBERO/infere
 +    import tyro  # CLI only; keeps the helpers importable in envs without tyro (e.g. the training env)
 +
 +    tyro.cli(main)
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggregate_eval_results.py b/evaluation/RoboTwin/aggregate_eval_results.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/aggregate_eval_results.py b/evaluation/RoboTwin/aggregate_eval_results.py
 --- a/evaluation/RoboTwin/aggregate_eval_results.py	1969-12-31 16:00:00
 +++ b/evaluation/RoboTwin/aggregate_eval_results.py	2026-11-30 15:36:14
 @@ -0,0 +1,103 @@
@@ -2194,7 +3155,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/aggr
 +
 +if __name__ == "__main__":
 +    main()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/eval_pool.sh b/evaluation/RoboTwin/eval_pool.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/eval_pool.sh b/evaluation/RoboTwin/eval_pool.sh
 --- a/evaluation/RoboTwin/eval_pool.sh	1969-12-31 16:00:00
 +++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 15:36:14
 @@ -0,0 +1,436 @@
@@ -2634,10 +3595,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/eval
 +if [[ -s "${PARENT}/run/errors.jsonl" ]]; then
 +    echo "WARNING: crashed pairs recorded in ${PARENT}/run/errors.jsonl (run 'resume' to retry)"
 +fi
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/inference_full_eval.py b/evaluation/RoboTwin/inference_full_eval.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/inference_full_eval.py b/evaluation/RoboTwin/inference_full_eval.py
 --- a/evaluation/RoboTwin/inference_full_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 15:36:14
-@@ -0,0 +1,477 @@
++++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 21:30:30
+@@ -0,0 +1,479 @@
 +#!/usr/bin/env python
 +"""RoboTwin 2.0 evaluation of InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
@@ -2646,6 +3607,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
 +30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
 +crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
++A deployment checkpoint (deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) is evaluated with the default
++--args.fusion dense: the early-layer fusion is built into the model and no mask is installed.
 +"""
 +import json
 +import sys
@@ -3115,7 +4078,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/RoboTwin/infe
 +
 +if __name__ == "__main__":
 +    tyro.cli(main)
-diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/common/a1_eval_utils.py b/evaluation/common/a1_eval_utils.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/common/a1_eval_utils.py b/evaluation/common/a1_eval_utils.py
 --- a/evaluation/common/a1_eval_utils.py	1969-12-31 16:00:00
 +++ b/evaluation/common/a1_eval_utils.py	2026-11-30 02:31:27
 @@ -0,0 +1,108 @@
@@ -3227,7 +4190,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/evaluation/common/a1_eva
 +            raise ValueError(f"unknown task_config '{cfg}' (allowed: {sorted(aliases)})")
 +        out.append((aliases[cfg], int(idx_s.strip())))
 +    return out
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_libero.sh	2026-11-30 15:36:14
 @@ -0,0 +1,50 @@
@@ -3281,7 +4244,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +    --dataset.type=qwena1 --dataset.repo_id="$DATASET_REPO_ID" --dataset.action_mode=abs --dataset.use_external_stats=false \
 +    --seed=42 --batch_size="$BATCH_SIZE" --steps="$STEPS" --save_freq="$SAVE_FREQ" --log_freq=200 \
 +    --wandb.enable="${WANDB_ENABLE:-false}" --wandb.project=lerobot_lab_qwena1_libero --wandb.disable_artifact=true
-diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_robotwin.sh b/scripts/less_fusion/train_robotwin.sh
 --- a/scripts/less_fusion/train_robotwin.sh	1969-12-31 16:00:00
 +++ b/scripts/less_fusion/train_robotwin.sh	2026-11-30 15:36:14
 @@ -0,0 +1,52 @@
@@ -3337,10 +4300,40 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/scripts/less_fusion/trai
 +    --dataset.use_external_stats=true --dataset.external_stats_path="$STATS" \
 +    --seed=42 --batch_size="$BATCH_SIZE" --steps="$STEPS" --save_freq="$SAVE_FREQ" --log_freq=200 \
 +    --wandb.enable="${WANDB_ENABLE:-false}" --wandb.project=lerobot_lab_qwena1 --wandb.disable_artifact=true
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py
+--- a/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py	2026-02-27 00:15:23
++++ b/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py	2026-11-30 21:08:30
+@@ -138,6 +138,16 @@
+     scale_factor: int = 8  # param for pixel shuffle / unshuffle
+     lambda_gen: float = 0.01
+ 
++    # Deployment under early-layer fusion ("Less Fusion, Same Action", Sec. 5): build the Und and Gen experts with only
++    # this many layers (0 = full depth, the default). Under early fusion with N layers, Act layers >= N read no Und or
++    # Gen keys and Gen layers >= N read no Und keys; Und has no loss of its own and the Gen output is only used to
++    # decode images, so Und and Gen layers >= N are dead at action inference. With backbone_num_layers = N they are
++    # never instantiated, never loaded (deploy/truncate_checkpoint.py removes them from the checkpoint) and their KV
++    # cache is never allocated. The Act expert keeps its full depth: its layers >= N run plain self-attention over the
++    # action tokens in QwenA1.denoise_step, which is exactly what the fusion mask reduced them to, so a truncated
++    # checkpoint is evaluated WITHOUT a fusion mask. Inference only: the joint training forward raises.
++    backbone_num_layers: int = 0
++
+     def __post_init__(self):
+         super().__post_init__()
+ 
+@@ -149,6 +159,9 @@
+ 
+         if self.dtype not in ["bfloat16", "float32"]:
+             raise ValueError(f"Invalid dtype: {self.dtype}")
++
++        if self.backbone_num_layers < 0:
++            raise ValueError(f"backbone_num_layers must be >= 0, got {self.backbone_num_layers}")
+ 
+     def validate_features(self) -> None:
+         """Validate and set up input/output features."""
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 15:36:14
-@@ -0,0 +1,418 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 21:15:16
+@@ -0,0 +1,442 @@
 +"""Sparsified expert connectivity for InternVLA-A1 ("Less Fusion, Same Action").
 +
 +InternVLA-A1 fuses three experts with one layer-aligned joint attention: at layer L the Act expert's queries read the
@@ -3364,6 +4357,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +training uses the former (no clone of the attention matrix), evaluation the latter. Nothing is written into the
 +checkpoint: a checkpoint has to be evaluated under the pattern it was trained with. The sequence layout (L_und, L_gen,
 +L_act) is read from the model's own embedding calls (`SequenceLengths`), so no external metadata is needed.
++
++Deployment checkpoints (deploy/truncate_checkpoint.py) keep only the first N Und and Gen layers and carry
++`backbone_num_layers = N` in their config.json: early-layer fusion with N layers is then built into the model
++(QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a checkpoint is evaluated with the default
++`dense` flag or, equivalently, with `early` and fusion_layers = N; any other pattern is refused.
 +"""
 +
 +from __future__ import annotations
@@ -3682,6 +4680,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +    skip: Optional[dict] = None
 +    act_modifier: Optional[Callable] = None
 +    gen_modifier: Optional[Callable] = None
++    structural_layers: Optional[int] = None   # deployment checkpoint: Und/Gen depth, the fusion is in the model
 +
 +
 +def install_training_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> TrainingInstall:
@@ -3708,6 +4707,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +    the Act and Gen experts' attention modules."""
 +    experts = policy.model.qwen3_vl_with_expert
 +    num_layers = len(experts.act_expert.layers)
++    n_backbone = len(experts.gen_expert.layers)
++    if n_backbone < num_layers:
++        # Deployment checkpoint (QwenA1Config.backbone_num_layers): Und/Gen keep layers 0..n_backbone-1 and Act layers
++        # >= n_backbone attend only the action tokens, i.e. early-layer fusion with N = n_backbone is structural.
++        if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
++            raise ValueError(
++                f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
++                f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
++                f"default dense flag, or early with fusion_layers = {n_backbone}"
++            )
++        install = EvalInstall(spec=FusionSpec("early", n_backbone), num_layers=num_layers, lengths=SequenceLengths(),
++                              structural_layers=n_backbone)
++        capture_sequence_lengths(policy.model, install.lengths)   # recorded for run_meta.json only
++        log(f"[fusion] deployment checkpoint: Und/Gen keep {n_backbone} of {num_layers} layers, Act layers >= "
++            f"{n_backbone} attend only the action tokens; early-layer fusion with N = {n_backbone} is structural, no mask installed")
++        return install
 +    install = EvalInstall(spec=spec, num_layers=num_layers, lengths=SequenceLengths())
 +    if not spec.active:
 +        log("[fusion] dense: native attention, no mask installed")
@@ -3729,7 +4744,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +
 +
 +def uninstall_eval_mask(policy, install: EvalInstall) -> None:
-+    if not install.spec.active:
++    if not install.spec.active or install.structural_layers is not None:
 +        return
 +    experts = policy.model.qwen3_vl_with_expert
 +    for layer in list(experts.act_expert.layers) + list(experts.gen_expert.layers):
@@ -3754,15 +4769,140 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
 +        "random_seed": spec.seed if spec.mode == "random" else None,
 +        "num_layers": install.num_layers,
 +    }
++    if getattr(install, "structural_layers", None) is not None:
++        fields["structural_backbone_layers"] = install.structural_layers   # deployment checkpoint, no mask installed
 +    if spec.active and install.skip is not None:
 +        fields["removed_blocks"] = removed_blocks(install.skip)
 +        fields.update({k: [int(b) for b in v] for k, v in install.skip.items()})
 +    fields["sequence_lengths"] = install.lengths.as_dict()   # None until the first forward
 +    return fields
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-02-27 00:15:23
-+++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-11-30 02:25:08
-@@ -855,7 +855,20 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-11-30 21:15:16
+@@ -202,6 +202,15 @@
+     return outputs_embeds
+ 
+ 
++def cache_layer_kv(past_key_values, layer_idx):
++    """One layer's (key, value) out of an HF cache. transformers 4.56 moved DynamicCache from parallel
++    key_cache / value_cache lists to a list of per-layer objects; both spellings are probed."""
++    layers = getattr(past_key_values, "layers", None)
++    if layers is not None:
++        return layers[layer_idx].keys, layers[layer_idx].values
++    return past_key_values.key_cache[layer_idx], past_key_values.value_cache[layer_idx]
++
++
+ class QwenConfig:  
+     """Configuration for Qwen model variants."""
+ 
+@@ -249,7 +258,12 @@
+         vlm_config,
+         action_expert_config,
+         precision: Literal["bfloat16", "float32"] = "bfloat16",
++        act_num_layers: int | None = None,
++        structural_prune: bool = False,
+     ):
++        """`act_num_layers` pins the Act expert's depth when `action_expert_config` (shared with Gen) was shortened;
++        `structural_prune` allows Und and Gen to be shallower than Act (deployment under early-layer fusion, see
++        QwenA1Config.backbone_num_layers). Both default to the original behaviour: three towers of equal depth."""
+         super().__init__()
+ 
+         vlm_config_hf = CONFIG_MAPPING["qwen3_vl"]()
+@@ -298,7 +312,7 @@
+         action_expert_config_hf.hidden_size=action_expert_config.hidden_size
+         action_expert_config_hf.intermediate_size=action_expert_config.intermediate_size
+         action_expert_config_hf.num_attention_heads=action_expert_config.num_attention_heads
+-        action_expert_config_hf.num_hidden_layers=action_expert_config.num_hidden_layers
++        action_expert_config_hf.num_hidden_layers = act_num_layers or action_expert_config.num_hidden_layers
+         action_expert_config_hf.num_key_value_heads=action_expert_config.num_key_value_heads
+         action_expert_config_hf.max_position_embeddings = self.und_expert.config.text_config.max_position_embeddings
+         action_expert_config_hf.rope_scaling = self.und_expert.config.text_config.rope_scaling
+@@ -306,7 +320,15 @@
+         self.act_expert.embed_tokens = None
+         self.act_expert.lm_head = None
+ 
+-        assert self.und_expert.config.text_config.num_hidden_layers == self.act_expert.config.num_hidden_layers
++        _und_nl = self.und_expert.config.text_config.num_hidden_layers
++        assert self.gen_expert.config.num_hidden_layers == _und_nl, (self.gen_expert.config.num_hidden_layers, _und_nl)
++        self.structural_prune = bool(structural_prune)
++        if self.structural_prune:
++            # Und and Gen were built shallower than Act on purpose (QwenA1Config.backbone_num_layers): Act layers
++            # >= _und_nl run plain self-attention in QwenA1.denoise_step. Inference only.
++            assert self.act_expert.config.num_hidden_layers >= _und_nl, (self.act_expert.config.num_hidden_layers, _und_nl)
++        else:
++            assert _und_nl == self.act_expert.config.num_hidden_layers, (_und_nl, self.act_expert.config.num_hidden_layers)
+ 
+         self.to_bfloat16_for_selected_params(precision)
+ 
+@@ -381,6 +403,11 @@
+         else:
+             models = [self.und_expert.language_model, self.gen_expert, self.act_expert]
+             num_layers = self.und_expert.config.text_config.num_hidden_layers
++            if len(self.act_expert.layers) != num_layers:
++                raise NotImplementedError(
++                    "a model built with backbone_num_layers (deployment under early-layer fusion) is inference-only: the "
++                    f"joint forward pairs Und/Gen layer i with Act layer i and has no Und/Gen layer for Act layers >= {num_layers}"
++                )
+ 
+             # Check if gradient checkpointing is enabled for any of the models
+             use_gradient_checkpointing = (
+@@ -452,10 +479,27 @@
+         vlm_config = get_qwen_config(config.qwen3_vl_variant)
+         action_expert_config = get_qwen_config(config.action_expert_variant)
+ 
++        # Deployment under early-layer fusion (QwenA1Config.backbone_num_layers): shorten Und and Gen BEFORE they are
++        # built, so the dropped layers are never instantiated or loaded. Gen shares action_expert_config with Act, so
++        # Act's depth is pinned explicitly to keep it at full depth.
++        backbone_layers = int(getattr(config, "backbone_num_layers", 0) or 0)
++        act_num_layers = None
++        if backbone_layers > 0:
++            if backbone_layers > vlm_config.num_hidden_layers:
++                raise ValueError(
++                    f"backbone_num_layers={backbone_layers} exceeds the {config.qwen3_vl_variant} depth "
++                    f"{vlm_config.num_hidden_layers}"
++                )
++            act_num_layers = action_expert_config.num_hidden_layers
++            vlm_config.num_hidden_layers = backbone_layers
++            action_expert_config.num_hidden_layers = backbone_layers
++
+         self.qwen3_vl_with_expert = Qwen3VLWithExpertModel(
+             vlm_config,
+             action_expert_config,
+             precision=config.dtype,
++            act_num_layers=act_num_layers,
++            structural_prune=backbone_layers > 0,
+         )
+ 
+         if not os.path.exists(f"{HF_HOME}/hub/Cosmos-Tokenizer-CI8x8/encoder.jit"):
+@@ -826,6 +870,27 @@
+             )  # Use config max_action_dim for internal processing
+             noise = self.sample_noise(actions_shape, device)
+ 
++        curr_pad_masks, past_key_values, max_position_ids, middle_out = self._sample_condition(
++            images, img_masks, pixel_values, image_grid_thw, lang_tokens, lang_masks
++        )
++        x_t = self._sample_denoise(state, noise, num_steps, curr_pad_masks, past_key_values, max_position_ids)
++
++        if decode_image:
++            def cosmos_out_func(middle_out):
++                return self.decode_cosmos(middle_out)
++            pred_cosmos_features = self._apply_checkpoint(cosmos_out_func, middle_out.to(dtype=torch.bfloat16))
++            pred_cosmos_features = pred_cosmos_features.squeeze(0)
++            recon_images = self.cosmos.decode(pred_cosmos_features.squeeze(0))
++        else:
++            recon_images = None
++
++        return x_t, recon_images
++
++    @torch.no_grad()
++    def _sample_condition(self, images, img_masks, pixel_values, image_grid_thw, lang_tokens, lang_masks):
++        """Conditioning stage of sample_actions: the Qwen3-VL vision tower and the Und prefill, then Cosmos and the Gen
++        prefill, which together fill the KV cache the Act expert reads. Split out of sample_actions without changing
++        any op so that the two stages can be timed separately (deploy/bench.py)."""
+         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+             pixel_values, image_grid_thw, lang_tokens, lang_masks
+         )
+@@ -855,7 +920,20 @@
          middle_att_2d_masks = make_att_2d_masks(middle_pad_masks, middle_att_masks)
          full_att_2d_masks = torch.cat([prefix_pad_2d_masks, middle_att_2d_masks], dim=2)
  
@@ -3784,7 +4924,157 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/policies/Int
  
          full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
          self.qwen3_vl_with_expert.gen_expert.config._attn_implementation = "eager"  # noqa: SLF001
-diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py
+@@ -870,7 +948,15 @@
+ 
+         max_position_ids = middle_position_ids.max(dim=-1, keepdim=True).values
+         curr_pad_masks = torch.cat([prefix_pad_masks, middle_pad_masks], dim=1)
++        return curr_pad_masks, past_key_values, max_position_ids, middle_out
+ 
++    @torch.no_grad()
++    def _sample_denoise(self, state, noise, num_steps, curr_pad_masks, past_key_values, max_position_ids):
++        """Denoising stage of sample_actions: num_steps Euler steps of the Act expert over the Und/Gen KV cache."""
++        bsize = state.shape[0]
++        device = state.device
++        dtype = state.dtype
++
+         dt = -1.0 / num_steps
+         dt = torch.tensor(dt, dtype=torch.float32, device=device)
+ 
+@@ -888,17 +974,56 @@
+             )
+             x_t = x_t + dt * v_t
+             time += dt
++        return x_t
+ 
+-        if decode_image:
+-            def cosmos_out_func(middle_out):
+-                return self.decode_cosmos(middle_out)
+-            pred_cosmos_features = self._apply_checkpoint(cosmos_out_func, middle_out.to(dtype=torch.bfloat16))
+-            pred_cosmos_features = pred_cosmos_features.squeeze(0)
+-            recon_images = self.cosmos.decode(pred_cosmos_features.squeeze(0))
+-        else:
+-            recon_images = None
++    def _act_tower_structural(self, suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values):
++        """Act expert over a KV cache that holds fewer layers than the Act tower (QwenA1Config.backbone_num_layers).
+ 
+-        return x_t, recon_images
++        Act layer i < n_backbone reads its index-aligned cache entry exactly as act_expert.forward would (post-RoPE
++        keys, same concatenation order, same mask); layers >= n_backbone attend nothing but the action tokens (the
++        Act block of the mask), which is precisely what early-layer fusion left them. act_expert.forward cannot take
++        this path: the HF attention indexes past_key_values by layer_idx and would run past the cache. Same op
++        sequence as the HF decoder layer, with the RoPE tables built once per step instead of once per layer; a
++        full-depth model sent through this loop (`_force_act_layer_loop = True`, deploy/check_equivalence.py)
++        reproduces act_expert.forward.
++        """
++        act_expert = self.qwen3_vl_with_expert.act_expert
++        n_backbone = len(self.qwen3_vl_with_expert.gen_expert.layers)
++        layers = act_expert.layers
++        head_dim = layers[0].self_attn.head_dim
++        n_heads = layers[0].self_attn.config.num_attention_heads
++        bsz, act_len = suffix_embs.shape[0], suffix_embs.shape[1]
++        act_mask = full_att_2d_masks_4d[:, :, :, -act_len:]
++        dummy = torch.zeros(bsz, act_len, head_dim, device=suffix_embs.device, dtype=suffix_embs.dtype)
++        cos, sin = act_expert.rotary_emb(dummy, position_ids)
++        hidden = suffix_embs
++        for act_idx, layer in enumerate(layers):
++            attn = layer.self_attn
++            x = layer.input_layernorm(hidden)
++            if attn.q_proj.weight.dtype == torch.bfloat16:
++                x = x.to(dtype=torch.bfloat16)
++            shp = (*x.shape[:-1], -1, head_dim)
++            q = attn.q_norm(attn.q_proj(x).view(shp)).transpose(1, 2)
++            k = attn.k_norm(attn.k_proj(x).view(shp)).transpose(1, 2)
++            v = attn.v_proj(x).view(shp).transpose(1, 2)
++            q, k = modeling_qwen3_vl.apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
++            if act_idx < n_backbone:
++                ck, cv = cache_layer_kv(past_key_values, act_idx)
++                k = torch.cat([ck.to(k.dtype), k], dim=2)
++                v = torch.cat([cv.to(v.dtype), v], dim=2)
++                mask_i = full_att_2d_masks_4d
++            else:
++                mask_i = act_mask
++            att, _ = modeling_qwen3_vl.eager_attention_forward(attn, q, k, v, mask_i, attn.scaling)
++            att = att.reshape(bsz, -1, n_heads * head_dim)
++            if att.dtype != attn.o_proj.weight.dtype:
++                att = att.to(attn.o_proj.weight.dtype)
++            res = attn.o_proj(att) + hidden
++            y = layer.post_attention_layernorm(res)
++            if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
++                y = y.to(dtype=torch.bfloat16)
++            hidden = layer.mlp(y) + res
++        return act_expert.norm(hidden)
+ 
+     def denoise_step(
+         self,
+@@ -925,15 +1050,19 @@
+         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
+         self.qwen3_vl_with_expert.act_expert.config._attn_implementation = "eager"  # noqa: SLF001
+ 
+-        outputs_embeds, _ = self.qwen3_vl_with_expert.forward(
+-            attention_mask=full_att_2d_masks_4d,
+-            position_ids=position_ids,
+-            past_key_values=past_key_values,
+-            inputs_embeds=[None, None, suffix_embs],
+-            use_cache=False,
+-        )
+-
+-        suffix_out = outputs_embeds[2]
++        experts = self.qwen3_vl_with_expert
++        if len(experts.act_expert.layers) > len(experts.gen_expert.layers) or getattr(self, "_force_act_layer_loop", False):
++            # Deployment under early-layer fusion: the cache holds Und/Gen layers 0..backbone_num_layers-1 only.
++            suffix_out = self._act_tower_structural(suffix_embs, full_att_2d_masks_4d, position_ids, past_key_values)
++        else:
++            outputs_embeds, _ = experts.forward(
++                attention_mask=full_att_2d_masks_4d,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=[None, None, suffix_embs],
++                use_cache=False,
++            )
++            suffix_out = outputs_embeds[2]
+         suffix_out = suffix_out[:, -self.config.chunk_size :]
+         suffix_out = suffix_out.to(dtype=torch.float32)
+         return self.action_out_proj(suffix_out)
+@@ -966,6 +1095,38 @@
+         self.model.to(config.device)
+ 
+         self.reset()
++
++    @classmethod
++    def _load_as_safetensor(cls, model, model_file, map_location, strict):
++        backbone_layers = int(getattr(model.config, "backbone_num_layers", 0) or 0)
++        if backbone_layers > 0 and not strict:
++            # Deployment build (Und/Gen shallower than Act). The lerobot loader is non-strict and only logs missing
++            # keys, which would leave a layer at its random initialisation: every parameter of this model has to be
++            # in the file. Tied parameters are stored once (safetensors), so a key is covered when a parameter
++            # sharing its storage is in the file.
++            from safetensors import safe_open
++
++            with safe_open(str(model_file), framework="pt") as f:
++                in_file = set(f.keys())
++            state = model.state_dict()
++            by_storage: dict[int, list[str]] = {}
++            for key, tensor in state.items():
++                by_storage.setdefault(tensor.data_ptr(), []).append(key)
++            missing = sorted(
++                key for key, tensor in state.items()
++                if not any(alias in in_file for alias in by_storage[tensor.data_ptr()])
++            )
++            if missing:
++                raise RuntimeError(
++                    f"backbone_num_layers={backbone_layers}: {len(missing)} parameters of the model are not in "
++                    f"{model_file}, e.g. {missing[:3]}"
++                )
++            not_loaded = sorted(in_file - set(state))
++            logging.info(
++                "[deploy] Und/Gen built with %d layers: %d tensors of the checkpoint are not part of this model "
++                "(dropped layers)", backbone_layers, len(not_loaded),
++            )
++        return super()._load_as_safetensor(model, model_file, map_location, strict)
+ 
+     def __str__(self) -> str:
+         lines = []
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py
 --- a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	1969-12-31 16:00:00
 +++ b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,445 @@
@@ -4233,7 +5523,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/src/lerobot/scripts/lero
 +
 +if __name__ == "__main__":
 +    main()
-diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.py b/tests/test_fusion_mask.py
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_fusion_mask.py b/tests/test_fusion_mask.py
 --- a/tests/test_fusion_mask.py	1969-12-31 16:00:00
 +++ b/tests/test_fusion_mask.py	2026-11-30 15:36:14
 @@ -0,0 +1,153 @@
@@ -4386,6 +5676,133 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/tests/test_fusion_mask.p
 +
 +    print("\nfusion_mask", "PASS" if ok else "FAIL")
 +    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_truncate_checkpoint.py b/tests/test_truncate_checkpoint.py
+--- a/tests/test_truncate_checkpoint.py	1969-12-31 16:00:00
++++ b/tests/test_truncate_checkpoint.py	2026-11-30 21:19:49
+@@ -0,0 +1,123 @@
++"""Checks for deploy/truncate_checkpoint.py (pure Python, no torch needed; a synthetic checkpoint is built in a temp dir).
++
++    python tests/test_truncate_checkpoint.py
++
++  1. Und/Gen layers >= N are removed, every other tensor is kept byte for byte with its dtype and shape, data offsets
++     stay contiguous and the file size matches the header.
++  2. config.json gets backbone_num_layers = N; the other files of the directory are copied.
++  3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
++"""
++import json
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++SCRIPT = HERE.parent / "deploy" / "truncate_checkpoint.py"
++sys.path.insert(0, str(SCRIPT.parent))
++import truncate_checkpoint as tc  # noqa: E402
++
++DEPTH = 4
++
++
++def synthetic_checkpoint(root: Path) -> dict:
++    """model.safetensors with 4-layer Und/Gen/Act towers plus a few non-layer tensors; returns key -> bytes."""
++    tensors = {}
++    rng_state = 1
++    def payload(n):
++        nonlocal rng_state
++        out = bytearray()
++        for _ in range(n):
++            rng_state = (1103515245 * rng_state + 12345) % 2**31
++            out.append(rng_state % 256)
++        return bytes(out)
++    for L in range(DEPTH):
++        for prefix in (tc.UND_LAYERS, tc.GEN_LAYERS, tc.ACT_LAYERS):
++            tensors[f"{prefix}{L}.self_attn.q_proj.weight"] = ("BF16", [4, 2], payload(16))
++            tensors[f"{prefix}{L}.input_layernorm.weight"] = ("F32", [3], payload(12))
++    tensors["model.qwen3_vl_with_expert.und_expert.lm_head.weight"] = ("BF16", [5, 2], payload(20))
++    tensors["model.action_out_proj.bias"] = ("F32", [2], payload(8))
++    tensors["model.cosmos._enc_model.encoder.patcher._arange"] = ("I64", [2], payload(16))
++    header = {"__metadata__": {"format": "pt"}}
++    offset = 0
++    order = sorted(tensors)   # safetensors writes keys sorted
++    for k in order:
++        dtype, shape, data = tensors[k]
++        header[k] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len(data)]}
++        offset += len(data)
++    hb = json.dumps(header, separators=(",", ":")).encode()
++    hb += b" " * (-len(hb) % 8)
++    with (root / "model.safetensors").open("wb") as f:
++        f.write(struct.pack("<Q", len(hb)))
++        f.write(hb)
++        for k in order:
++            f.write(tensors[k][2])
++    (root / "config.json").write_text(json.dumps({"type": "qwena1", "chunk_size": 50}))
++    (root / "stats.json").write_text("{}")
++    (root / "train_config.json").write_text("{}")
++    return {k: v[2] for k, v in tensors.items()}
++
++
++def read_all(path: Path) -> dict:
++    header, _, start = tc.read_header(path)
++    out = {}
++    with path.open("rb") as f:
++        for k, v in header.items():
++            s, e = v["data_offsets"]
++            f.seek(start + s)
++            out[k] = (v["dtype"], v["shape"], f.read(e - s))
++    return out
++
++
++def run(args, expect_ok=True):
++    r = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True)
++    if expect_ok:
++        assert r.returncode == 0, r.stdout + r.stderr
++    else:
++        assert r.returncode != 0, r.stdout + r.stderr
++    return r
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        tmp = Path(tmp)
++        src, dst = tmp / "full", tmp / "trunc"
++        src.mkdir()
++        data = synthetic_checkpoint(src)
++        N = 2
++        run([src, dst, "--layers", N])
++
++        got = read_all(dst / "model.safetensors")
++        expected = {k: v for k, v in data.items()
++                    if not any(k.startswith(p) and int(k[len(p):].split(".")[0]) >= N for p in (tc.UND_LAYERS, tc.GEN_LAYERS))}
++        assert set(got) == set(expected), (sorted(set(got) ^ set(expected)))
++        for k in expected:
++            assert got[k][2] == data[k], f"bytes of {k} changed"
++        src_header, _, _ = tc.read_header(src / "model.safetensors")
++        for k in expected:
++            assert got[k][0] == src_header[k]["dtype"] and got[k][1] == src_header[k]["shape"], k
++        n_dropped = len(data) - len(expected)
++        assert n_dropped == 2 * (DEPTH - N) * 2, n_dropped   # 2 experts x dropped layers x 2 tensors per layer
++        for p in (tc.ACT_LAYERS,):
++            assert sum(k.startswith(p) for k in got) == DEPTH * 2, "Act tower must be untouched"
++        print(f"1. {len(expected)} tensors kept byte for byte, {n_dropped} dropped (Und/Gen layers {N}..{DEPTH - 1}), header verified ✓")
++
++        cfg = json.loads((dst / "config.json").read_text())
++        assert cfg["backbone_num_layers"] == N and cfg["type"] == "qwena1", cfg
++        assert (dst / "stats.json").exists() and (dst / "train_config.json").exists()
++        print(f"2. config.json backbone_num_layers={N}, stats.json / train_config.json copied ✓")
++
++        run([dst, tmp / "again", "--layers", 1], expect_ok=False)          # already truncated
++        run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)        # N == depth
++        run([src, tmp / "bad2", "--layers", 0], expect_ok=False)
++        r = run([src, tmp / "dry", "--layers", N, "--dry-run"])
++        assert "[plan]" in r.stdout and not (tmp / "dry").exists()
++        print("3. refuses an already-truncated checkpoint and N outside [1, depth-1]; --dry-run writes nothing ✓")
++    print("all checks passed")
 +
 +
 +if __name__ == "__main__":

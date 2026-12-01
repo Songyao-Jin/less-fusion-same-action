@@ -23,6 +23,8 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 | `robotwin/` | RoboTwin 2.0 evaluation adapter (`policy_pi05_ws`, a websocket client policy for RoboTwin's harness) |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
 | `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
+| `src/openpi/models/pi0_config.py` (`prefix_num_layers`), `src/openpi/models/model.py`, `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/policies/policy_config.py` | Deployment under early-layer fusion: the PaliGemma text stack built with N layers, the action expert at full depth with its layers ≥ N attending only the action tokens (`PI0Pytorch._expert_tower_structural`); the depth is read from the checkpoint's `structural_prune.json` or `PI05_PREFIX_LAYERS`; `sample_actions` split into a conditioning and a denoising stage |
+| `deploy/truncate_checkpoint.py`, `deploy/bench.py`, `tests/truncate_checkpoint_check.py` | Deployment checkpoint (pure Python), latency / memory bench and the equivalence gates against the masked full model |
 
 ## Fusion patterns: paper ↔ code
 
@@ -120,8 +122,39 @@ PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 800
   started with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see
   `examples/libero/README.md`).
 
+## Deployment under early-layer fusion
+
+Under early-layer fusion with N layers the action expert stops reading the Und expert at layers ≥ N, and the Und
+expert carries no loss of its own, so the PaliGemma text layers ≥ N are never used at inference. A deployment
+checkpoint drops them: `Pi0Config.prefix_num_layers = N` builds the text stack with N layers and keeps the action
+expert at full depth, whose layers ≥ N attend only the action tokens (`PI0Pytorch._expert_tower_structural`). SigLIP,
+the language embedding and the expert are untouched. Such a checkpoint is served without the fusion variables: its
+depth is read from `structural_prune.json` next to `model.safetensors` (`PI05_PREFIX_LAYERS=N` requests the same build
+from a full checkpoint).
+
+```bash
+# write the deployment checkpoint: PaliGemma text layers >= 9 removed, structural_prune.json written (pure Python)
+python deploy/truncate_checkpoint.py checkpoints/pi05_robotwin_cotrain/<exp_name>/200000 ckpts/early9_deploy --layers 9
+
+# serve it like any checkpoint, without PI05_FUSION*
+python scripts/serve_policy.py --port 8000 policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=ckpts/early9_deploy
+
+# equivalence gates on one GPU: the structural expert loop against the HF expert path, the truncated build against the
+# full build under the mask (cache layers 0..N-1 and actions), the truncated file against the in-memory truncation
+python deploy/bench.py --mode equiv --ckpt <full early-half checkpoint> --config pi05_robotwin_cotrain --layers 9 \
+    --truncated ckpts/early9_deploy --dtype float32
+
+# latency, memory and KV cache (the setting of the paper's deployment table: one GPU, eager PyTorch, batch size 1)
+python deploy/bench.py --ckpt <full checkpoint> --config pi05_robotwin_cotrain                  # dense
+python deploy/bench.py --ckpt ckpts/early9_deploy --config pi05_robotwin_cotrain                # early-half, deployed
+```
+
+The full checkpoint stays the one to fine-tune or to serve under the mask; the deployment checkpoint is inference only
+(the joint training forward refuses it). `--config` is `pi05_libero` for the LIBERO arms.
+
 ## Tests
 
+`python tests/truncate_checkpoint_check.py` checks the checkpoint truncation on CPU (no torch needed).
 `python tests/fusion_mask_check.py --skip-integration` runs the mask-construction checks on CPU; with
 `--ckpt <pytorch weights dir>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and
 that the N = 18 mask is bit-identical to Dense.

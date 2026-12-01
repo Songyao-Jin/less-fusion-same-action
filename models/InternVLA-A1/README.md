@@ -26,6 +26,8 @@ well, unlike the other model directories of this repository.
 | `evaluation/common/a1_eval_utils.py` | Policy loading and transforms shared by the two harnesses |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
 | `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
+| `src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py`, `modeling_internvla_a1.py` (`backbone_num_layers`) | Deployment under early-layer fusion: Und and Gen built with N layers, the Act expert at full depth with its layers ≥ N attending only the action tokens (`QwenA1._act_tower_structural`); `sample_actions` split into a conditioning and a denoising stage; the loader refuses a build with parameters missing from the file |
+| `deploy/truncate_checkpoint.py`, `deploy/check_equivalence.py`, `deploy/bench.py`, `tests/test_truncate_checkpoint.py` | Deployment checkpoint (pure Python), equivalence gates against the masked full model, latency / memory bench |
 
 ## Fusion patterns: paper ↔ code
 
@@ -133,8 +135,39 @@ LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash eva
     --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
 ```
 
+## Deployment under early-layer fusion
+
+Under early-layer fusion with N layers the Act expert reads no Und or Gen keys at layers ≥ N and the Gen output only
+serves image decoding, so Und and Gen layers ≥ N are never used at action inference. A deployment checkpoint drops
+them: `QwenA1Config.backbone_num_layers = N` builds Und and Gen with N layers and keeps the Act expert at full depth,
+whose layers ≥ N attend only the action tokens (`QwenA1._act_tower_structural`). Such a checkpoint needs no mask and
+no flags: the harnesses read the field from `config.json` and evaluate it with the default `--fusion dense`
+(`--fusion early --fusion-layers N` is accepted as the same thing; a random mask is refused).
+
+```bash
+# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 in config.json (pure Python)
+python deploy/truncate_checkpoint.py outputs/qwena1/<run>/checkpoints/200000/pretrained_model ckpts/early14_deploy --layers 14
+
+# evaluate it like any checkpoint, without --fusion
+GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
+    --ckpt ckpts/early14_deploy --test-num 100 --tag early14_deploy --yes
+
+# equivalence gates on one GPU, no simulator: the structural Act loop against act_expert.forward, the truncated build
+# against the full build under the mask (cache layers 0..N-1 and actions), the truncated file against the in-memory truncation
+python deploy/check_equivalence.py --ckpt <full early-half checkpoint> --layers 14 --truncated ckpts/early14_deploy --dtype float32
+
+# latency, memory and KV cache (the setting of the paper's deployment table: one GPU, eager PyTorch, batch size 1)
+python deploy/bench.py --ckpt <full checkpoint>                    # dense
+python deploy/bench.py --ckpt ckpts/early14_deploy                 # early-half, deployed
+```
+
+The full checkpoint stays the one to fine-tune or to evaluate under the mask; the deployment checkpoint is inference
+only (the joint training forward refuses it). N is not tied to 14: a checkpoint trained with another `--fusion_layers`
+is truncated at its own N.
+
 ## Tests
 
 ```bash
+python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json)
 python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
 ```

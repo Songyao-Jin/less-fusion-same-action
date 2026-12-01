@@ -1,3 +1,5 @@
+import dataclasses
+import json
 import logging
 import os
 import pathlib
@@ -17,6 +19,29 @@ try:  # pulls in robocasa (GR00T data utils); only the RoboCasa/GR00T data confi
     import openpi.groot_utils.groot_openpi_dataset as _groot_openpi_dataset
 except ImportError:
     _groot_openpi_dataset = None
+
+
+def _apply_structural_prune(train_config: _config.TrainConfig, checkpoint_dir) -> _config.TrainConfig:
+    """Deployment under early-layer fusion (Pi0Config.prefix_num_layers). A truncated PyTorch checkpoint
+    (deploy/truncate_checkpoint.py) carries structural_prune.json = {"prefix_num_layers": N} next to model.safetensors;
+    PI05_PREFIX_LAYERS=N requests the same build from a full checkpoint. Both must agree with each other and with a
+    value already set on the config."""
+    marker = pathlib.Path(checkpoint_dir) / "structural_prune.json"
+    n_file = int(json.loads(marker.read_text()).get("prefix_num_layers", 0)) if marker.exists() else 0
+    n_env = int(os.environ.get("PI05_PREFIX_LAYERS", "0") or 0)
+    n_cfg = int(getattr(train_config.model, "prefix_num_layers", 0) or 0)
+    requested = {n for n in (n_file, n_env, n_cfg) if n > 0}
+    if len(requested) > 1:
+        raise ValueError(
+            f"conflicting prefix depths: structural_prune.json={n_file}, PI05_PREFIX_LAYERS={n_env}, config={n_cfg}"
+        )
+    if not requested or n_cfg:
+        return train_config
+    if not hasattr(train_config.model, "prefix_num_layers"):
+        raise ValueError(f"prefix_num_layers is a Pi0Config field; the model config is {type(train_config.model).__name__}")
+    n = requested.pop()
+    logging.info("[deploy] prefix_num_layers=%d from %s", n, "structural_prune.json" if n_file else "PI05_PREFIX_LAYERS")
+    return dataclasses.replace(train_config, model=dataclasses.replace(train_config.model, prefix_num_layers=n))
 
 
 def create_trained_policy(
@@ -50,6 +75,7 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    train_config = _apply_structural_prune(train_config, checkpoint_dir)
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
