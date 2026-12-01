@@ -10,7 +10,7 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 
 [![arXiv](https://img.shields.io/badge/arXiv-2611.37247-b31b1b.svg)](https://arxiv.org/abs/2611.37247)
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://songyao-jin.github.io/less-fusion-same-action/)
-[![Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/TODO)
+[![Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77)
 
 <a href="#abstract">Abstract</a> · <a href="#findings">Findings</a> · <a href="#rollouts">Rollouts</a> · <a href="#models">Models</a> · <a href="#checkpoints">Checkpoints</a> · <a href="#quick-start">Quick Start</a> · <a href="#training-and-evaluation">Training &amp; Evaluation</a> · <a href="#results">Results</a> · <a href="#deployment">Deployment</a> · <a href="#citation">Citation</a>
 
@@ -86,15 +86,33 @@ the same delta as a unified diff.
 
 ## 📦 Checkpoints
 
-| Policy | Benchmark | Variant | Checkpoint |
-|---|---|---|---|
-| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14 (early-half), full | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
-| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14, deployment (Und / Gen truncated to 14 layers) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
-| LingBot-VA | RoboTwin 2.0 | Early-layer fusion, N = 15 (early-half) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
+Released here (all fine-tuned by us; one Hugging Face repo per checkpoint, with a model card that states the recipe; all of them in the [Hugging Face collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77)):
+
+| Policy | Benchmark | Checkpoint | Role in the paper | Steps | Link |
+|---|---|---|---|:-:|---|
+| π0.5 | RoboTwin 2.0 | Dense | Table 2 Dense row; starting point of the Early-layer-fusion and Random arms (from `pi05_base`) | 200k | [🤗 less-fusion-pi05-robotwin-dense](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense) |
+| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14 (early-half), full | Table 2 Early-half row (from InternVLA-A1-3B-RoboTwin) | 200k | [🤗 less-fusion-internvla-a1-robotwin-early14](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14) |
+| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14, deployment | the same weights with Und / Gen truncated to 14 layers; Table 6 row; evaluated without any fusion flag | – | [🤗 less-fusion-internvla-a1-robotwin-early14-deploy](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14-deploy) |
+| InternVLA-A1 | LIBERO | Dense | Table 3 Dense row; starting point of the sparse arms (from InternVLA-A1-3B) | 40k | [🤗 less-fusion-internvla-a1-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense) |
+| Motus | LIBERO | Dense | the dense checkpoint the sparse arms were fine-tuned from (from the Stage-2 `Motus`) | 15k | [🤗 less-fusion-motus-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense) |
+| LingBot-VA | RoboTwin 2.0 | Early-layer fusion, N = 15 (early-half) | Table 2 Early-half row (from `lingbot-va-posttrain-robotwin`); serve it with `LINGBOT_STRUCTURAL_CUT=1` for the Table 6 deployment path, the weights are the same | 50k | [🤗 less-fusion-lingbot-va-robotwin-early15](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-robotwin-early15) |
+| LingBot-VA | LIBERO-Spatial | Dense | Table 3 Dense entry; starting point of the suite's sparse arms (from `lingbot-va-base`) | 4k | [🤗 less-fusion-lingbot-va-libero-spatial-dense](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-spatial-dense) |
+| LingBot-VA | LIBERO-Object | Dense | idem | 4k | [🤗 less-fusion-lingbot-va-libero-object-dense](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-object-dense) |
+| LingBot-VA | LIBERO-Goal | Dense | idem | 4k | [🤗 less-fusion-lingbot-va-libero-goal-dense](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-goal-dense) |
+
+Starting points taken from upstream (not re-hosted): π0.5 × LIBERO uses the released `pi05_libero`
+(`gs://openpi-assets/checkpoints/pi05_libero`), InternVLA-A1 × RoboTwin 2.0
+[InternVLA-A1-3B-RoboTwin](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin), Motus × RoboTwin 2.0
+[Motus_robotwin2](https://huggingface.co/motus-robotics/Motus_robotwin2), LingBot-VA × RoboTwin 2.0
+[lingbot-va-posttrain-robotwin](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) and LingBot-VA × LIBERO-Long
+[lingbot-va-posttrain-libero-long](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long); these are also the
+Dense rows of those benchmarks.
 
 Evaluate a checkpoint under the pattern it was trained with (see below); the mask is applied inside attention at
-forward time and is not stored in the weights. A deployment checkpoint is the exception: its depth is recorded in its
-own metadata and it is evaluated without any fusion flag (see [Efficient Deployment](#deployment)).
+forward time and is not stored in the weights. The deployment checkpoint is the exception: its depth is recorded in its
+own metadata and it is evaluated without any fusion flag (see [Efficient Deployment](#deployment)). InternVLA-A1
+checkpoints load by repo id (`--ckpt Songyao-Jin/<name>`); the others are directories to download and point the launchers at.
+LingBot-VA repos hold `transformer/` only: link `vae/`, `text_encoder/` and `tokenizer/` from the upstream checkpoint next to it.
 
 <a id="quick-start"></a>
 
