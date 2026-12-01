@@ -106,16 +106,16 @@ def accounting(model, ckpt: str) -> dict:
     other = [k for k in dropped if ".language_model.layers." not in k]
     pwe = model.paligemma_with_expert
     # The action expert is a GemmaForCausalLM whose lm_head is never used (the actions come from action_out_proj);
-    # its untied head (257152 x 1024) sits in the checkpoint and in memory but does no work, so it is reported on
-    # its own and left out of the parameter counts.
+    # its untied head (257152 x 1024) sits in the checkpoint and in memory. It is counted, as in the paper's
+    # deployment table, and its size is reported alongside.
     lm_head = getattr(pwe.gemma_expert, "lm_head", None)
     expert_lm_head = lm_head.weight.numel() if lm_head is not None and getattr(lm_head, "weight", None) is not None else 0
     params = {
         "paligemma_text": sum(p.numel() for p in pwe.paligemma.language_model.parameters()),
         "siglip+proj": sum(p.numel() for n, p in pwe.paligemma.named_parameters() if "language_model" not in n),
-        "expert": sum(p.numel() for p in pwe.gemma_expert.model.parameters()),
+        "expert": sum(p.numel() for p in pwe.gemma_expert.parameters()),
         "expert_lm_head_unused": expert_lm_head,
-        "total": sum(p.numel() for p in model.parameters()) - expert_lm_head,
+        "total": sum(p.numel() for p in model.parameters()),
     }
     return {
         "depth": {"prefix": len(pwe.paligemma.language_model.layers), "expert": len(pwe.gemma_expert.model.layers)},
@@ -312,7 +312,7 @@ def run_bench(args):
     log(f"[build] depth prefix/expert = {acc['depth']}  load {t_load:.1f}s  {fusion_mask.get_spec().describe()}")
     log(f"[acct ] params text={acc['params']['paligemma_text']/1e6:.1f}M siglip+proj={acc['params']['siglip+proj']/1e6:.1f}M "
         f"expert={acc['params']['expert']/1e6:.1f}M total={acc['params']['total']/1e6:.1f}M "
-        f"(+{acc['params']['expert_lm_head_unused']/1e6:.0f}M unused expert lm_head in the file, not counted)")
+        f"(of which {acc['params']['expert_lm_head_unused']/1e6:.0f}M is the action expert's unused lm_head, counted)")
     log(f"[acct ] ckpt tensors={acc['ckpt_tensors']} ({mib(acc['ckpt_bytes_total']):.0f} MiB); not loaded: {acc['dropped_tensors']} tensors, "
         f"{acc['dropped_numel']/1e6:.1f}M params, {mib(acc['dropped_bytes_on_disk']):.0f} MiB; prefix layers={acc['dropped_prefix_layers']} "
         f"other={acc['dropped_other_keys'][:3]} missing={acc['missing_keys'][:3]}")
