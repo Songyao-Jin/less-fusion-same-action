@@ -1,6 +1,7 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import logging
 import math
+import warnings
 from copy import deepcopy
 
 import torch
@@ -659,7 +660,8 @@ class WanAttention(torch.nn.Module):
         slots = None
         attn_mask = None
         if (kv_cache is None or kv_cache['k'] is None) and self.attn_mode == 'torch' and \
-                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache:
+                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache \
+                and not getattr(self, "structural_no_pool", False):   # structural_cut: layers >= cutoff own no pool on purpose
             WanAttention._warned_no_cache = True
             warnings.warn("[fusion] attention called without a KV cache: the fusion pattern is applied only in the cached "
                     "(autoregressive) path, this forward runs as dense")
@@ -979,6 +981,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             a = block.attn1
             cut = (self.structural_cut and a.layer_cutoff is not None
                    and a.layer_idx is not None and a.layer_idx >= a.layer_cutoff)
+            a.structural_no_pool = cut   # read by WanAttention.forward: attending without a pool is intended here
             if cut:
                 # No pool: WanAttention.forward then sees no cache for this layer and attends its own K/V only, the
                 # same key set use_cut would have left unmasked.

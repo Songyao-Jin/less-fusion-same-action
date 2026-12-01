@@ -27,7 +27,7 @@ commit, kept here as `README_upstream.md`.
 | `scripts/less_fusion/` | Training launchers for the paper's arms and the two parallel evaluation pools |
 | `tests/` | CPU checks (mask wiring, random keep table, config persistence) and two GPU regression tests |
 | `wan_va/modules/model.py` (`structural_cut`), `wan_va/wan_va_server.py`, `wan_va/configs/less_fusion.py` (`LINGBOT_STRUCTURAL_CUT`) | Deployment under early-layer fusion: no KV-cache pools for layers ≥ `layer_cutoff` and cache-writing passes stopped there; a server option, the weights are unchanged |
-| `deploy/bench.py` | In-process bench of the fusion mask against the structural cut: per-chunk latency, pool bytes, key lengths, action / latent differences |
+| `deploy/bench.py`, `tests/test_structural_cut.py` | In-process bench of the fusion mask against the structural cut (per-chunk latency, pool bytes, key lengths, action / latent differences) and its CPU regression test |
 
 ## Fusion patterns: paper ↔ code
 
@@ -180,6 +180,7 @@ python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --
 
 ```bash
 python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table (two pinned reference tables), config persistence
+python tests/test_structural_cut.py         # CPU: structural cut (deployment): pools only below the cutoff, early stop of cache-writing passes, cut layers run without a pool
 python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
 python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
                                             #      (run `modified` here and `original` in an upstream checkout, then `compare`; see its header)

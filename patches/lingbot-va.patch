@@ -13,8 +13,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-04-28 23:34:14
-+++ b/README.md	2026-11-30 21:30:30
-@@ -1,581 +1,186 @@
++++ b/README.md	2026-11-30 21:49:41
+@@ -1,581 +1,187 @@
 -<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
 +# LingBot-VA with sparsified expert connectivity
  
@@ -56,7 +56,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +| `scripts/less_fusion/` | Training launchers for the paper's arms and the two parallel evaluation pools |
 +| `tests/` | CPU checks (mask wiring, random keep table, config persistence) and two GPU regression tests |
 +| `wan_va/modules/model.py` (`structural_cut`), `wan_va/wan_va_server.py`, `wan_va/configs/less_fusion.py` (`LINGBOT_STRUCTURAL_CUT`) | Deployment under early-layer fusion: no KV-cache pools for layers ≥ `layer_cutoff` and cache-writing passes stopped there; a server option, the weights are unchanged |
-+| `deploy/bench.py` | In-process bench of the fusion mask against the structural cut: per-chunk latency, pool bytes, key lengths, action / latent differences |
++| `deploy/bench.py`, `tests/test_structural_cut.py` | In-process bench of the fusion mask against the structural cut (per-chunk latency, pool bytes, key lengths, action / latent differences) and its CPU regression test |
  
 +## Fusion patterns: paper ↔ code
  
@@ -525,6 +525,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -# LIBERO
 -NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
 +python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table (two pinned reference tables), config persistence
++python tests/test_structural_cut.py         # CPU: structural cut (deployment): pools only below the cutoff, early stop of cache-writing passes, cut layers run without a pool
 +python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
 +python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
 +                                            #      (run `modified` here and `original` in an upstream checkout, then `compare`; see its header)
@@ -2390,6 +2391,115 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +
 +if __name__ == "__main__":
 +    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_structural_cut.py b/tests/test_structural_cut.py
+--- a/tests/test_structural_cut.py	1969-12-31 16:00:00
++++ b/tests/test_structural_cut.py	2026-11-30 21:49:05
+@@ -0,0 +1,105 @@
++"""CPU checks for the structural KV-cache cut of LingBot-VA (deployment under early-layer fusion; no data, no GPU).
++
++    python tests/test_structural_cut.py
++
++  1. structural_cut requires layer_cutoff and attn_mode='torch'.
++  2. create_empty_cache allocates KV pools only for layers < layer_cutoff; the cut layers keep none.
++  3. A cache-writing pass over observed frames (update_cache=2) stops before layer_cutoff and returns None; with
++     structural_skip_cache_write=False it runs every block. The pools of layers < cutoff are written either way.
++  4. A prediction pass (update_cache=1) runs the cut layers without a pool: no error, no "attention called without a
++     KV cache" warning, finite output. clear_pred_cache / clear_cache tolerate the missing pools.
++"""
++import os
++import sys
++import warnings
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.dirname(HERE))
++
++import torch  # noqa: E402
++
++from wan_va.modules.model import WanAttention, WanTransformer3DModel  # noqa: E402
++
++NUM_LAYERS, CUT = 4, 2
++B, F, H, W, TXT = 1, 1, 4, 4, 3            # one latent frame of 4x4 -> 2x2 = 4 tokens with patch_size [1, 2, 2]
++L = F * (H // 2) * (W // 2)
++
++
++def build(**kw):
++    args = dict(patch_size=[1, 2, 2], num_attention_heads=2, attention_head_dim=24, in_channels=48, out_channels=48,
++                action_dim=30, text_dim=16, freq_dim=16, ffn_dim=64, num_layers=NUM_LAYERS, cross_attn_norm=True, eps=1e-6,
++                rope_max_seq_len=64, attn_mode="torch", layer_cutoff=CUT)
++    args.update(kw)
++    return WanTransformer3DModel(**args).eval()
++
++
++def inputs():
++    torch.manual_seed(0)
++    grid = torch.stack([torch.zeros(L), torch.arange(L) // 2, torch.arange(L) % 2]).long()[None]   # [B, 3, L]
++    return {"noisy_latents": torch.randn(B, 48, F, H, W), "timesteps": torch.full((B, F), 500.0),
++            "text_emb": torch.randn(B, TXT, 16), "grid_id": grid}
++
++
++def pools(model, name="pos"):
++    return [i for i, blk in enumerate(model.blocks)
++            if blk.attn1.attn_caches.get(name) is not None and blk.attn1.attn_caches[name].get("k") is not None]
++
++
++def main():
++    # 1. validation
++    for kw in (dict(structural_cut=True, layer_cutoff=None), dict(structural_cut=True, attn_mode="flex")):
++        try:
++            build(**kw)
++        except ValueError:
++            pass
++        else:
++            raise AssertionError(f"structural_cut accepted with {kw}")
++    print("1. structural_cut refuses layer_cutoff=None and attn_mode='flex' ✓")
++
++    # 2. pools
++    model = build(structural_cut=True)
++    assert model.structural_cut and model.structural_skip_cache_write
++    model.create_empty_cache("pos", attn_window=4, latent_token_per_chunk=L, action_token_per_chunk=2,
++                             device=torch.device("cpu"), dtype=torch.float32, batch_size=B)
++    assert pools(model) == list(range(CUT)), pools(model)
++    dense = build(structural_cut=False)
++    dense.create_empty_cache("pos", attn_window=4, latent_token_per_chunk=L, action_token_per_chunk=2,
++                             device=torch.device("cpu"), dtype=torch.float32, batch_size=B)
++    assert pools(dense) == list(range(NUM_LAYERS))
++    print(f"2. KV pools: structural_cut -> layers {pools(model)} of {NUM_LAYERS}; without -> all ✓")
++
++    # 3. cache-writing pass
++    with torch.no_grad():
++        out = model(inputs(), update_cache=2, cache_name="pos")
++    assert out is None, type(out)
++    written = [int(model.blocks[i].attn1.attn_caches["pos"]["mask"].sum()) for i in range(CUT)]
++    assert all(n == L for n in written), written
++    model.structural_skip_cache_write = False
++    model.clear_cache("pos")
++    model.create_empty_cache("pos", attn_window=4, latent_token_per_chunk=L, action_token_per_chunk=2,
++                             device=torch.device("cpu"), dtype=torch.float32, batch_size=B)
++    with torch.no_grad():
++        out_full = model(inputs(), update_cache=2, cache_name="pos")
++    assert torch.is_tensor(out_full) and torch.isfinite(out_full).all()
++    model.structural_skip_cache_write = True
++    print(f"3. update_cache=2: returns None before block {CUT} (pools of layers < {CUT} hold {written} slots); "
++          "with structural_skip_cache_write=False runs every block ✓")
++
++    # 4. prediction pass through cut layers without a pool
++    WanAttention._warned_no_cache = False
++    with warnings.catch_warnings(record=True) as caught:
++        warnings.simplefilter("always")
++        with torch.no_grad():
++            pred = model(inputs(), update_cache=1, cache_name="pos")
++    fusion_warnings = [str(w.message) for w in caught if "[fusion]" in str(w.message)]
++    assert not fusion_warnings, fusion_warnings
++    assert torch.is_tensor(pred) and torch.isfinite(pred).all(), pred
++    model.clear_pred_cache("pos")
++    model.clear_cache("pos")
++    print("4. update_cache=1 runs layers >= cutoff without a pool: no error, no '[fusion]' warning, finite output; "
++          "clear_pred_cache / clear_cache fine ✓")
++    print("all checks passed")
++
++
++if __name__ == "__main__":
++    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wan_va/configs/__init__.py b/wan_va/configs/__init__.py
 --- a/wan_va/configs/__init__.py	2026-04-28 23:34:14
 +++ b/wan_va/configs/__init__.py	2026-11-30 01:01:49
@@ -3009,14 +3119,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wan_va/modules/model.py b/wan_va/modules/model.py
 --- a/wan_va/modules/model.py	2026-04-28 23:34:14
-+++ b/wan_va/modules/model.py	2026-11-30 21:43:18
-@@ -1,4 +1,5 @@
++++ b/wan_va/modules/model.py	2026-11-30 21:47:57
+@@ -1,5 +1,7 @@
  # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 +import logging
  import math
++import warnings
  from copy import deepcopy
  
-@@ -28,15 +29,25 @@
+ import torch
+@@ -28,15 +30,25 @@
  
  try:
      from flash_attn_interface import flash_attn_func
@@ -3046,7 +3158,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      return out.transpose(1, 2)
  
  class FlexAttnFunc(nn.Module):
-@@ -46,13 +57,29 @@
+@@ -46,13 +58,29 @@
      compiled_create_block_mask: ClassVar[Callable] = torch.compile(create_block_mask)
      attention_mask: ClassVar[BlockMask] = None
      cross_attention_mask: ClassVar[BlockMask] = None
@@ -3077,7 +3189,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      
      def forward(
          self, 
-@@ -76,7 +103,21 @@
+@@ -76,7 +104,21 @@
          q_varlen = q_varlen.to(v_varlen.dtype)
          k_varlen = k_varlen.to(v_varlen.dtype)
  
@@ -3100,7 +3212,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
  
          x_out = FlexAttnFunc.flex_attn(q_varlen, k_varlen, v_varlen, block_mask=block_mask, kernel_options = {
                                                      "BLOCK_M": 64,
-@@ -93,13 +134,16 @@
+@@ -93,13 +135,16 @@
      @staticmethod
      @torch.no_grad()
      def init_mask(
@@ -3120,7 +3232,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      ):
          torch._inductor.config.realize_opcount_threshold = 100
          B, _, L_F, L_H, L_W = latent_shape
-@@ -133,6 +177,40 @@
+@@ -133,6 +178,40 @@
              )
          FlexAttnFunc.attention_mask = block_mask
  
@@ -3161,7 +3273,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          text_seq_ids = torch.arange(B)[:, None].expand(-1, 512).flatten()
          mask_mod_cross = FlexAttnFunc._get_cross_mask_mod(seq_ids.long().to(device), text_seq_ids.long().to(device))
          block_mask_cross = FlexAttnFunc.compiled_create_block_mask(
-@@ -148,9 +226,110 @@
+@@ -148,9 +227,110 @@
          ):
              return (seq_ids[q_idx] == text_seq_ids[kv_idx]) & (seq_ids[q_idx] >=0 ) & (text_seq_ids[kv_idx] >= 0)
          return seq_mask
@@ -3273,7 +3385,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      def _get_mask_mod(seq_ids, frame_ids, noise_ids, window_size):
          def seq_mask(
              b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
-@@ -287,6 +466,7 @@
+@@ -287,6 +467,7 @@
  
  
  class WanAttention(torch.nn.Module):
@@ -3281,7 +3393,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
  
      def __init__(
          self,
-@@ -297,18 +477,49 @@
+@@ -297,18 +478,49 @@
          dropout=0.0,
          cross_attention_dim_head=None,
          attn_mode='torch',
@@ -3332,7 +3444,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
  
          self.inner_dim = dim_head * heads
          self.heads = heads
-@@ -331,7 +542,7 @@
+@@ -331,7 +543,7 @@
          self.attn_caches = {} if cross_attention_dim_head is None else None
  
      def clear_pred_cache(self, cache_name):
@@ -3341,7 +3453,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
              return
          cache = self.attn_caches[cache_name]
          is_pred = cache['is_pred']
-@@ -361,6 +572,10 @@
+@@ -361,6 +573,10 @@
              torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
              "is_pred":
              torch.zeros((total_tolen, ), dtype=torch.bool, device=device),
@@ -3352,7 +3464,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          }
  
      def allocate_slots(self, cache_name, key_size):
-@@ -393,7 +608,7 @@
+@@ -393,7 +609,7 @@
          else:
              return torch.tensor(0, device=ids.device, dtype=ids.dtype)
  
@@ -3361,7 +3473,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          cache = self.attn_caches[cache_name]
  
          key_size = key.shape[1]
-@@ -406,6 +621,7 @@
+@@ -406,6 +622,7 @@
          cache['mask'][slots] = True
          cache['id'][slots] = new_id
          cache['is_pred'][slots] = is_pred
@@ -3369,7 +3481,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          return slots
  
      def restore_cache(self, cache_name, slots):
-@@ -419,6 +635,7 @@
+@@ -419,6 +636,7 @@
          rotary_emb,
          update_cache=0,
          cache_name='pos',
@@ -3377,13 +3489,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      ):
          kv_cache = self.attn_caches[
              cache_name] if (self.attn_caches is not None) and (cache_name in self.attn_caches) else None
-@@ -440,11 +657,18 @@
+@@ -440,11 +658,19 @@
              query = apply_rotary_emb(query, rotary_emb)
              key = apply_rotary_emb(key, rotary_emb)
          slots = None
 +        attn_mask = None
 +        if (kv_cache is None or kv_cache['k'] is None) and self.attn_mode == 'torch' and \
-+                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache:
++                (self.layer_cutoff is not None or FlexAttnFunc.pruning_mode == 'random') and not WanAttention._warned_no_cache \
++                and not getattr(self, "structural_no_pool", False):   # structural_cut: layers >= cutoff own no pool on purpose
 +            WanAttention._warned_no_cache = True
 +            warnings.warn("[fusion] attention called without a KV cache: the fusion pattern is applied only in the cached "
 +                    "(autoregressive) path, this forward runs as dense")
@@ -3397,7 +3510,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
              key_pool = self.attn_caches[cache_name]['k']
              value_pool = self.attn_caches[cache_name]['v']
              mask = self.attn_caches[cache_name]['mask']
-@@ -452,8 +676,56 @@
+@@ -452,8 +678,56 @@
              key = key_pool[:, valid]
              value = value_pool[:, valid]
  
@@ -3455,7 +3568,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          if update_cache == 0:
              if kv_cache is not None and kv_cache['k'] is not None:
                  self.restore_cache(cache_name, slots)
-@@ -475,11 +747,13 @@
+@@ -475,11 +749,13 @@
          cross_attn_norm=False,
          eps=1e-6,
          attn_mode: str = "flashattn",
@@ -3470,7 +3583,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          self.norm1 = FP32LayerNorm(dim, eps, elementwise_affine=False)
          self.attn1 = WanAttention(
              dim=dim,
-@@ -488,6 +762,8 @@
+@@ -488,6 +764,8 @@
              eps=eps,
              cross_attention_dim_head=None,
              attn_mode=attn_mode,
@@ -3479,7 +3592,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          )
  
          # 2. Cross-attention
-@@ -520,6 +796,7 @@
+@@ -520,6 +798,7 @@
          rotary_emb,
          update_cache=0,
          cache_name='pos',
@@ -3487,7 +3600,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      ) -> torch.Tensor:
          temb_scale_shift_table = self.scale_shift_table[None] + temb.float()
          shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = \
-@@ -539,7 +816,8 @@
+@@ -539,7 +818,8 @@
                                   norm_hidden_states,
                                   rotary_emb,
                                   update_cache=update_cache,
@@ -3497,7 +3610,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          hidden_states = (hidden_states.float() +
                           attn_output * gate_msa).type_as(hidden_states)
  
-@@ -610,12 +888,43 @@
+@@ -610,12 +890,43 @@
                   eps=1e-06,
                   rope_max_seq_len=1024,
                   pos_embed_seq_len=None,
@@ -3542,7 +3655,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          self.num_attention_heads = num_attention_heads
          self.attention_head_dim = attention_head_dim
          inner_dim = num_attention_heads * attention_head_dim
-@@ -640,7 +949,9 @@
+@@ -640,7 +951,9 @@
                                  num_attention_heads,
                                  cross_attn_norm,
                                  eps,
@@ -3553,7 +3666,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          ])
  
          self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
-@@ -663,10 +974,24 @@
+@@ -663,10 +976,25 @@
                             device, dtype, batch_size):
          total_tolen = (attn_window // 2) * latent_token_per_chunk + (
              attn_window // 2) * action_token_per_chunk
@@ -3565,6 +3678,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
 +            a = block.attn1
 +            cut = (self.structural_cut and a.layer_cutoff is not None
 +                   and a.layer_idx is not None and a.layer_idx >= a.layer_cutoff)
++            a.structural_no_pool = cut   # read by WanAttention.forward: attending without a pool is intended here
 +            if cut:
 +                # No pool: WanAttention.forward then sees no cache for this layer and attends its own K/V only, the
 +                # same key set use_cut would have left unmasked.
@@ -3581,7 +3695,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
      
      def _input_embed(self, latents, input_type='latent'):
          if input_type == 'latent':
-@@ -762,13 +1087,16 @@
+@@ -762,13 +1090,16 @@
                        condition_action_hidden_states.shape[1],
                        padded_length]
  
@@ -3602,7 +3716,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
                                 )
  
          for block in self.blocks:
-@@ -857,13 +1185,28 @@
+@@ -857,13 +1188,28 @@
              latent_time_steps, dtype=latent_hidden_states.dtype)
          timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
  
