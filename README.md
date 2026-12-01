@@ -11,6 +11,8 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 [![arXiv](https://img.shields.io/badge/arXiv-2611.37247-b31b1b.svg)](https://arxiv.org/abs/2611.37247)
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://songyao-jin.github.io/less-fusion-same-action/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77)
+[![Paper page](https://img.shields.io/badge/%F0%9F%A4%97%20Daily%20Papers-2611.37247-yellow)](https://huggingface.co/papers/2611.37247)
+[![Papers with Code](https://img.shields.io/badge/Papers%20with%20Code-2611.37247-21cbce.svg)](https://paperswithcode.co/paper/2611.37247)
 
 <a href="#abstract">Abstract</a> · <a href="#findings">Findings</a> · <a href="#rollouts">Rollouts</a> · <a href="#models">Models</a> · <a href="#checkpoints">Checkpoints</a> · <a href="#quick-start">Quick Start</a> · <a href="#training-and-evaluation">Training &amp; Evaluation</a> · <a href="#results">Results</a> · <a href="#deployment">Deployment</a> · <a href="#citation">Citation</a>
 
