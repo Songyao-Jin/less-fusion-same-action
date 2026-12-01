@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="assets/logo.svg" alt="" height="40" align="middle">&nbsp; Less Fusion, Same Action</h1>
+<h1><img src="assets/logo_compact.svg" alt="" height="36" align="absmiddle">&nbsp;Less Fusion, Same Action</h1>
 
 **Revisiting Redundant Connectivity in Mixture-of-Transformer based Robot Policy Models**
 
