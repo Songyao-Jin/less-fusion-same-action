@@ -86,8 +86,8 @@ the same delta as a unified diff.
 
 ## 📦 Checkpoints
 
-All checkpoints are in the [Hugging Face collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77); every repo has a model card with the training recipe, the
-paper's numbers and the evaluation command.
+The released checkpoints are in the [Hugging Face collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77); each repo has a model card with the training
+recipe, the paper's numbers and the evaluation command.
 
 **Deployed early-layer fusion** (Section 5 of the paper):
 
@@ -96,24 +96,31 @@ paper's numbers and the evaluation command.
 | InternVLA-A1 × RoboTwin 2.0 | [🤗 less-fusion-internvla-a1-robotwin-early14-deploy](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14-deploy) | The early-half arm (N = 14) with Und / Gen truncated to 14 layers: 2.30B parameters, evaluated without any fusion flag. The full early-half weights are [🤗 less-fusion-internvla-a1-robotwin-early14](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14). |
 | LingBot-VA × RoboTwin 2.0 | [🤗 less-fusion-lingbot-va-robotwin-early15](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-robotwin-early15) | The early-half arm (N = 15). Serve it with `LINGBOT_STRUCTURAL_CUT=1` to drop the historical KV cache of layers ≥ 15; the weights are the same on both paths. |
 
-**Dense checkpoints** for the benchmarks where upstream releases none, so that the sparse arms can be trained from the
-same starting points as in the paper without re-running the dense fine-tuning:
-π0.5 × RoboTwin 2.0 [🤗 less-fusion-pi05-robotwin-dense](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense) ·
-InternVLA-A1 × LIBERO [🤗 less-fusion-internvla-a1-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense) ·
-Motus × LIBERO [🤗 less-fusion-motus-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense) ·
-LingBot-VA × LIBERO [🤗 Spatial](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-spatial-dense) / [🤗 Object](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-object-dense) / [🤗 Goal](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-goal-dense).
-The policy READMEs show where each launcher takes them. For the other benchmarks the dense model is the upstream
-release: `pi05_libero` (`gs://openpi-assets/checkpoints/pi05_libero`),
-[InternVLA-A1-3B-RoboTwin](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin),
-[Motus_robotwin2](https://huggingface.co/motus-robotics/Motus_robotwin2),
-[lingbot-va-posttrain-robotwin](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) and
-[lingbot-va-posttrain-libero-long](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long).
+**Dense starting points.** Upstream releases no dense model for four of the eight (policy, benchmark) pairs; ours fill
+that gap, so the sparse arms can be trained from the paper's starting points without the dense fine-tuning:
 
-Evaluate a checkpoint under the pattern it was trained with (see below): the mask is applied inside attention at
-forward time and is not stored in the weights. The deployment checkpoint is the exception, its depth is recorded in its
-own metadata (see [Efficient Deployment](#deployment)). InternVLA-A1 checkpoints load by repo id (`--ckpt Songyao-Jin/<name>`);
-the others are directories to download and point the launchers at. LingBot-VA repos hold `transformer/` only: link
-`vae/`, `text_encoder/` and `tokenizer/` from the upstream checkpoint next to it.
+| Policy × benchmark | Dense checkpoint |
+|---|---|
+| π0.5 × RoboTwin 2.0 | [🤗 less-fusion-pi05-robotwin-dense](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense) |
+| InternVLA-A1 × LIBERO | [🤗 less-fusion-internvla-a1-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense) |
+| Motus × LIBERO | [🤗 less-fusion-motus-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense) |
+| LingBot-VA × LIBERO | [🤗 Spatial](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-spatial-dense) · [🤗 Object](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-object-dense) · [🤗 Goal](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-goal-dense) |
+
+For the other four pairs the dense model is the upstream release: `pi05_libero` (`gs://openpi-assets/checkpoints/pi05_libero`),
+[InternVLA-A1-3B-RoboTwin](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin),
+[Motus_robotwin2](https://huggingface.co/motus-robotics/Motus_robotwin2) and
+[lingbot-va-posttrain-robotwin](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin)
+([lingbot-va-posttrain-libero-long](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long) for LIBERO-Long).
+
+**Using a checkpoint**
+
+- Evaluate it under the pattern it was trained with (the flags are in the next section): the mask is applied inside
+  attention at forward time and is not stored in the weights. The deployment checkpoint needs no flag; its depth is in
+  its own metadata.
+- InternVLA-A1 loads by repo id (`--ckpt Songyao-Jin/<name>`). π0.5, Motus and LingBot-VA: download the repo and point the
+  launcher at the directory.
+- LingBot-VA repos hold `transformer/` only; link `vae/`, `text_encoder/` and `tokenizer/` from the upstream checkpoint
+  next to it.
 
 <a id="quick-start"></a>
 
