@@ -456,7 +456,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 16:02:41
++++ b/README.md	2026-11-30 16:54:20
 @@ -1,153 +1,140 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
@@ -537,8 +537,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Paper | Flags | Removed blocks |
 +|---|---|---|
 +| Dense | `--fusion dense` (default) | none |
-+| Early-half fusion (N = 14) | `--fusion early --fusion_layers 14` | Act→Und, Act→Gen and Gen→Und of layers 14–27 (42 blocks) |
-+| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the same blocks of layers N–27 |
++| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | Act→Und, Act→Gen and Gen→Und of layers N–27 |
++| Early-half fusion (N = 14, the paper's setting) | `--fusion early --fusion_layers 14` | the same blocks of layers 14–27 (42 blocks) |
 +| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
  
 -- **Simulation:** State-of-the-art results on RoboTwin 2.0 Benchmark (averaged over 50 tasks)

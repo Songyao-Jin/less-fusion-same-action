@@ -37,8 +37,8 @@ them cross-expert.
 | Paper | Flags | Removed blocks |
 |---|---|---|
 | Dense | `--fusion dense` (default) | none |
-| Early-half fusion (N = 14) | `--fusion early --fusion_layers 14` | Act→Und, Act→Gen and Gen→Und of layers 14–27 (42 blocks) |
-| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the same blocks of layers N–27 |
+| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | Act→Und, Act→Gen and Gen→Und of layers N–27 |
+| Early-half fusion (N = 14, the paper's setting) | `--fusion early --fusion_layers 14` | the same blocks of layers 14–27 (42 blocks) |
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
 
 The same flags go to training (`lerobot_train_with_fusion_mask.py`) and evaluation (`--args.fusion ...` in the

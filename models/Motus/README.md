@@ -35,8 +35,8 @@ within-expert attention, the six off-diagonal ones are cross-expert attention.
 | Paper | Flags | Removed blocks |
 |---|---|---|
 | Dense | `--fusion dense` (default) | none |
-| Early-half fusion (N = 15) | `--fusion early --fusion_layers 15` | the 6 cross-expert blocks of layers 15–29 (90 blocks) |
-| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the cross-expert blocks of layers N–29 |
+| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the 6 cross-expert blocks of layers N–29 |
+| Early-half fusion (N = 15, the paper's setting) | `--fusion early --fusion_layers 15` | the same blocks of layers 15–29 (90 blocks) |
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
 
 The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`

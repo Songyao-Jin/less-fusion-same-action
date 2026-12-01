@@ -41,7 +41,8 @@ Mixture-of-Transformers (MoT) robot policies typically maintain dense expert con
 ## 🎬 Rollouts
 
 InternVLA-A1 on RoboTwin 2.0, three policies from the same initial scene: dense, fine-tuned with a random mask that
-keeps half of the attention blocks, and early-half fusion.
+keeps half of the attention blocks, and early-layer fusion in its early-half setting (cross-expert attention only
+in the first half of the layers).
 
 <table align="center">
 <tr><td align="center"><img src="assets/rollout_handover_block.gif" width="100%"><br><em>handover_block</em></td></tr>
@@ -74,8 +75,8 @@ the same delta as a unified diff.
 
 | Policy | Benchmark | Variant | Checkpoint |
 |---|---|---|---|
-| InternVLA-A1 | RoboTwin 2.0 | Early-half fusion (N = 14) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
-| LingBot-VA | RoboTwin 2.0 | Early-half fusion (N = 15) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
+| InternVLA-A1 | RoboTwin 2.0 | Early-layer fusion, N = 14 (early-half) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
+| LingBot-VA | RoboTwin 2.0 | Early-layer fusion, N = 15 (early-half) | [🤗 huggingface.co/TODO](https://huggingface.co/TODO) |
 
 Evaluate a checkpoint under the pattern it was trained with (see below); the mask is applied inside attention at
 forward time and is not stored in the weights.
@@ -132,9 +133,11 @@ patch -p1 < ../patches/InternVLA-A1.patch
 
 ## 🛠️ Training and Evaluation
 
-The paper's three variants are the same three settings in every code base:
+The paper's three variants are the same three settings in every code base: **Dense** (the native connectivity),
+**Early-layer fusion** (cross-expert attention only in the first N layers; the paper's main setting keeps the first
+half, *early-half fusion*) and **Random** (half of each expert's attention blocks, drawn from a seed):
 
-| Policy | Layers | Dense | Early-half fusion (N = ⌊layers / 2⌋) | Random (ρ = 0.5) |
+| Policy | Layers | Dense | Early-layer fusion (early-half: N = ⌊layers / 2⌋) | Random (ρ = 0.5) |
 |---|:-:|---|---|---|
 | π0.5 | 18 | `PI05_FUSION=dense` | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` |
 | InternVLA-A1 | 28 | `--fusion dense` | `--fusion early --fusion_layers 14` | `--fusion random --random_seed <seed>` |
@@ -193,12 +196,13 @@ Per-setting and per-suite numbers are in the paper.
 ## ⚡ Efficient Deployment
 
 <div align="center">
-  <img src="assets/early_fusion_overview.png" alt="Early-half fusion at deployment" width="100%">
+  <img src="assets/early_fusion_overview.png" alt="Early-layer fusion at deployment" width="100%">
 </div>
 
-With early-half fusion the late layers of the conditioning experts are never read by the action expert, so they are
+With early-layer fusion the late layers of the conditioning experts are never read by the action expert, so they are
 dropped from the deployed model (the Und stack of π0.5, the Und and Gen stacks of InternVLA-A1); in LingBot-VA the
-late layers no longer need the historical KV cache. Measured on one NVIDIA L40S, eager PyTorch, batch size 1:
+late layers no longer need the historical KV cache. Measured for the early-half setting on one NVIDIA L40S, eager
+PyTorch, batch size 1:
 
 <div align="center">
 

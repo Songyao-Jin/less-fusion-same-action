@@ -38,8 +38,8 @@ the weights.
 | Paper | `LINGBOT_FUSION` | Parameters | Effect |
 |---|---|---|---|
 | Dense | `dense` (default) | – | native attention |
-| Early-half fusion (N = 15) | `early` | `LINGBOT_FUSION_LAYERS=15` | layers 15–29: a token attends only the tokens of its own expert in its own chunk (no cross-expert attention, no earlier chunks); layers 0–14 are untouched and still carry the history |
-| Early-layer fusion, N layers | `early` | `LINGBOT_FUSION_LAYERS=N` | layers N–29 likewise |
+| Early-layer fusion, N layers | `early` | `LINGBOT_FUSION_LAYERS=N` | layers N–29: a token attends only the tokens of its own expert in its own chunk (no cross-expert attention, no earlier chunks); layers 0–(N−1) are untouched and still carry the history |
+| Early-half fusion (N = 15, the paper's setting) | `early` | `LINGBOT_FUSION_LAYERS=15` | layers 15–29 as above |
 | Random (ρ = 0.5) | `random` | `LINGBOT_RANDOM_SEED=<seed>` | in every layer each query expert keeps exactly one of the two key experts, drawn from the seed (60 of the 120 (layer, query expert, key expert) pairs); a query whose kept expert has no keys yet (first chunk) falls back to its own block |
 
 In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`

@@ -14,7 +14,7 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 
 | Where | What |
 |---|---|
-| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-half fusion / Random), configured by the `PI05_FUSION*` environment variables and applied by the same code in training and serving |
+| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-layer fusion / Random), configured by the `PI05_FUSION*` environment variables and applied by the same code in training and serving |
 | `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/models_pytorch/gemma_pytorch.py`, `src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py` | Per-layer attention masks in the training (joint) and inference (KV-cache) paths |
 | `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`, `OPENPI_EMA_DECAY`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS` (TF32 matmuls, cudnn.benchmark and DDP static_graph at 8 ranks), a multi-rank overwrite fix, fail-fast check of the fusion variables |
 | `scripts/serve_policy.py` | Fail-fast check of the fusion variables |
@@ -33,8 +33,8 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 | Paper | `PI05_FUSION` | Parameters | Removed blocks |
 |---|---|---|---|
 | Dense | `dense` (default) | – | none |
-| Early-half fusion (N = 9) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
 | Early-layer fusion, N layers | `early` | `PI05_FUSION_LAYERS=N` | cross block of layers N–17 |
+| Early-half fusion (N = 9, the paper's setting) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
 | Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED=<seed>` | one of the two blocks in every layer, drawn from the seed |
 
 The mask is applied at forward time and is not stored in the checkpoint: serve and evaluate a checkpoint with the
