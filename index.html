@@ -214,7 +214,7 @@ footer p + p { margin-top: 6px; }
 <section class="section" id="abstract">
   <h2>Abstract</h2>
   <div class="prose abstract">
-    <p>Mixture-of-Transformers (MoT) robot policies typically maintain dense expert connectivity across network depth, yet it remains unclear how much of this connectivity is actually necessary for downstream adaptation. We conduct a systematic empirical study of expert connectivity redundancy by sparsifying pretrained MoT policies during fine-tuning across multiple architectures and robot manipulation benchmarks. We find that substantial portions of dense expert connectivity can be removed while largely preserving downstream performance, and that different sparse masks with matched budgets achieve similar results, suggesting that no particular subset of expert connections is uniquely indispensable. Motivated by this flexibility, we introduce a structured pruning pattern that concentrates cross-expert connectivity in the early layers of the network. Using early-half fusion as a representative configuration, this design maintains comparable task success while enabling practical deployment simplifications, including truncation of unused conditioning layers and reduction of historical KV-cache storage in autoregressive policies. Deployment measurements further show reductions in loaded parameters, GPU memory, and per-chunk latency. Together, our results suggest that dense expert connectivity in pretrained MoT robot policies is substantially redundant, and that structured pruning provides a simple path toward more efficient deployment of MoT-based robot policies.</p>
+    <p>Mixture-of-Transformers (MoT) robot policies typically maintain dense expert connectivity across network depth, yet it remains unclear how much of this connectivity is actually necessary for downstream adaptation. We conduct a systematic empirical study of expert connectivity redundancy by sparsifying pretrained MoT policies during fine-tuning across multiple architectures and robot manipulation benchmarks. We find that substantial portions of dense expert connectivity can be removed while largely preserving downstream performance, and that different sparse masks with matched budgets achieve similar results, suggesting that no particular subset of expert connections is uniquely indispensable. Motivated by this flexibility, we introduce a structured pruning pattern that concentrates cross-expert connectivity in the early layers of the network. Using early-half fusion as a representative configuration, this design maintains comparable task success while enabling practical deployment simplifications, including truncation of unused conditioning layers and reduction of historical KV-cache storage in autoregressive policies. Deployment measurements further show reductions in loaded parameters, GPU memory, and per-chunk latency. Together, our results suggest that dense expert connectivity in pretrained MoT robot policies is substantially redundant, and that structured pruning provides a simple path toward more efficient deployment without training a new model from scratch.</p>
   </div>
   <div class="findings">
     <div class="finding u">
@@ -248,77 +248,140 @@ footer p + p { margin-top: 6px; }
 </section>
 
 <section class="section" id="models">
-  <h2>Four MoT policies, three connectivity settings</h2>
-  <p class="lead">Every policy runs several expert streams through a shared joint attention in each layer: an understanding expert on image and text (Und), a visual-generation expert on video frames (Gen / Video) and an action expert on noisy actions. We keep the architectures and weights, and change only which key blocks a query stream may read in each layer. The mask is applied at forward time in both fine-tuning and inference, and the Und stream is never sparsified.</p>
+  <h2>Four MoT policies</h2>
+  <p class="lead">Every policy runs several expert streams through a shared attention in each layer: an understanding stream on image and text (Und), a visual-generation stream on video frames (Gen or Video) and an action stream on noisy actions. In each layer a query stream natively reads a fixed set of key blocks, its own and some of the others', and this native connectivity is what the paper sparsifies. Sparsification only removes native attention paths and never adds connections; architectures, weights and training recipes stay the same, and the masks are applied at forward time in both fine-tuning and inference.</p>
   <figure class="fig">
     <div class="frame"><img src="static/images/architecture_overview.png" width="2400" height="740" alt="The four studied MoT policies: pi0.5 (Und, Action), InternVLA-A1 (Und, Gen, Action), Motus (Und, Video, Action) and LingBot-VA (Video, Action on a shared backbone), each fused by joint attention in every layer."></div>
     <figcaption class="cap">The four architectures differ in expert composition, attention connectivity, denoising mechanism and backbone parameterization. Dashed arrows denote iterative denoising; LingBot-VA shares backbone parameters across its Video and Action streams.</figcaption>
   </figure>
   <div class="tscroll">
     <table>
-      <thead><tr><th>Policy</th><th>Expert streams</th><th class="num">Layers L</th><th class="num">Early-half N</th><th>Random (ρ = 0.5)</th></tr></thead>
+      <thead><tr><th>Policy</th><th>Expert streams</th><th class="num">Layers L</th><th>Native attention in each layer</th><th>Sparsified query streams</th></tr></thead>
       <tbody>
-        <tr><td class="model">π0.5</td><td><span class="chip u">Und</span> <span class="chip a">Action</span></td><td class="num">18</td><td class="num">9</td><td>one of the two Action blocks removed in every layer</td></tr>
-        <tr><td class="model">InternVLA-A1</td><td><span class="chip u">Und</span> <span class="chip g">Gen</span> <span class="chip a">Action</span></td><td class="num">28</td><td class="num">14</td><td>half of the Action and half of the Gen blocks across depth</td></tr>
-        <tr><td class="model">Motus</td><td><span class="chip u">Und</span> <span class="chip g">Video</span> <span class="chip a">Action</span></td><td class="num">30</td><td class="num">15</td><td>half of each query expert's blocks across depth</td></tr>
-        <tr><td class="model">LingBot-VA</td><td><span class="chip g">Video</span> <span class="chip a">Action</span> (shared backbone)</td><td class="num">30</td><td class="num">15</td><td>each query expert keeps one of the two key experts per layer</td></tr>
+        <tr><td class="model">π0.5</td><td><span class="chip u">Und</span> <span class="chip a">Action</span></td><td class="num">18</td><td>Und reads Und; Action reads Und and Action</td><td>Action</td></tr>
+        <tr><td class="model">InternVLA-A1</td><td><span class="chip u">Und</span> <span class="chip g">Gen</span> <span class="chip a">Action</span></td><td class="num">28</td><td>causal: Und reads Und; Gen reads Und and Gen; Action reads Und, Gen and Action</td><td>Gen, Action</td></tr>
+        <tr><td class="model">Motus</td><td><span class="chip u">Und</span> <span class="chip g">Video</span> <span class="chip a">Action</span></td><td class="num">30</td><td>joint: every stream reads Und, Video and Action</td><td>Und, Video, Action</td></tr>
+        <tr><td class="model">LingBot-VA</td><td><span class="chip g">Video</span> <span class="chip a">Action</span> (shared backbone)</td><td class="num">30</td><td>Video reads Video; Action reads Video and Action; both also read the KV cache of preceding chunks</td><td>Video, Action</td></tr>
       </tbody>
     </table>
-    <p class="tnote"><b>Dense</b> is the native connectivity. <b>Early-layer fusion</b> keeps the native connectivity in the first N layers and only within-expert attention in layers ≥ N; early-half fusion, N = ⌊L/2⌋, is the configuration reported in the paper. <b>Random</b> removes half of the sparsifiable blocks under a fixed seed; the mask is drawn once and kept fixed through fine-tuning and inference.</p>
+    <p class="tnote">Und in π0.5 and InternVLA-A1 reads only itself, so it is left unchanged: removing its single block would leave it without keys. The paper compares three connectivity settings on every policy, the dense policy and the two sparse settings described in the next two sections.</p>
   </div>
 </section>
 
-<section class="section" id="results">
-  <h2>Results</h2>
-  <p class="lead">Each sparse variant starts from the dense checkpoint and is fine-tuned under its mask with the dense recipe. Success rates are task averages on a 0–100 scale; the percentage under a sparse entry is its retention relative to Dense.</p>
-
-  <p class="tcap">RoboTwin 2.0 <span class="n">· 50 bimanual tasks, 100 episodes per task; Easy = clean, Hard = domain-randomized scenes; Random is the mean of three independently drawn masks</span></p>
+<section class="section" id="random">
+  <h2>Random sparsification reveals redundancy</h2>
+  <p class="lead">Starting from each dense checkpoint, we remove half of every sparsified query stream's native attention blocks at random (retention ratio ρ = 0.5), enforced across depth, with within-expert and cross-expert blocks equally eligible and every query keeping at least one block in every layer. The mask is drawn once from a seed, kept fixed through fine-tuning and inference, and the policy is fine-tuned under it with the dense recipe. There is no search for a good mask: on RoboTwin 2.0 three independent masks (A, B, C) are drawn per policy, on LIBERO one mask is reused across the four suites.</p>
   <div class="tscroll">
     <table>
-      <thead><tr><th>Policy</th><th>Setting</th><th class="num">Dense</th><th class="num">Random</th><th class="num">Early-half fusion</th></tr></thead>
+      <thead><tr><th>Policy</th><th>Random mask</th><th class="num">Blocks removed</th></tr></thead>
       <tbody>
-        <tr><td class="model" rowspan="3">π0.5</td><td class="sub">Easy</td><td class="num">80.20</td><td class="num">78.79</td><td class="num">77.66</td></tr>
-        <tr><td class="sub">Hard</td><td class="num">80.50</td><td class="num">81.63</td><td class="num">79.54</td></tr>
-        <tr><td class="sub">Avg.</td><td class="num best">80.35</td><td class="num">80.21<span class="ret">99.8%</span></td><td class="num">78.60<span class="ret">97.8%</span></td></tr>
-        <tr><td class="model" rowspan="3">InternVLA-A1</td><td class="sub">Easy</td><td class="num">88.52</td><td class="num">87.03</td><td class="num">87.74</td></tr>
-        <tr><td class="sub">Hard</td><td class="num">88.80</td><td class="num">87.11</td><td class="num">87.64</td></tr>
-        <tr><td class="sub">Avg.</td><td class="num best">88.66</td><td class="num">87.07<span class="ret">98.2%</span></td><td class="num">87.69<span class="ret">98.9%</span></td></tr>
-        <tr><td class="model" rowspan="3">Motus</td><td class="sub">Easy</td><td class="num">87.72</td><td class="num">87.51</td><td class="num">86.16</td></tr>
-        <tr><td class="sub">Hard</td><td class="num">85.40</td><td class="num">86.67</td><td class="num">84.82</td></tr>
-        <tr><td class="sub">Avg.</td><td class="num">86.56</td><td class="num best">87.09<span class="ret">100.6%</span></td><td class="num">85.49<span class="ret">98.8%</span></td></tr>
-        <tr><td class="model" rowspan="3">LingBot-VA</td><td class="sub">Easy</td><td class="num">91.52</td><td class="num">86.98</td><td class="num">92.76</td></tr>
-        <tr><td class="sub">Hard</td><td class="num">90.86</td><td class="num">87.75</td><td class="num">92.34</td></tr>
-        <tr><td class="sub">Avg.</td><td class="num">91.19</td><td class="num">87.36<span class="ret">95.8%</span></td><td class="num best">92.55<span class="ret">101.5%</span></td></tr>
+        <tr><td class="model">π0.5</td><td>Action keeps one of its two key blocks (Und or Action) in every layer</td><td class="num">18 of 36</td></tr>
+        <tr><td class="model">InternVLA-A1</td><td>Gen keeps half of its 56 blocks and Action half of its 84, each across depth</td><td class="num">70 of 140</td></tr>
+        <tr><td class="model">Motus</td><td>Und, Video and Action each keep half of their 90 blocks across depth</td><td class="num">135 of 270</td></tr>
+        <tr><td class="model">LingBot-VA</td><td>Video and Action each keep one key expert per layer, including that expert's historical KV</td><td class="num">60 of 120</td></tr>
       </tbody>
     </table>
   </div>
 
-  <p class="tcap">LIBERO <span class="n">· four suites, 10 tasks each, 50 episodes per task; one random mask is reused across the suites</span></p>
+  <p class="tcap">RoboTwin 2.0 <span class="n">· 50 bimanual tasks, 100 episodes per task; Easy = clean, Hard = domain-randomized scenes; A, B, C are three independently drawn masks</span></p>
+  <div class="tscroll">
+    <table>
+      <thead><tr><th>Policy</th><th>Setting</th><th class="num">Dense</th><th class="num">Mask A</th><th class="num">Mask B</th><th class="num">Mask C</th><th class="num">Mean</th></tr></thead>
+      <tbody>
+        <tr><td class="model" rowspan="3">π0.5</td><td class="sub">Easy</td><td class="num">80.20</td><td class="num">78.34</td><td class="num">78.38</td><td class="num">79.66</td><td class="num">78.79</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">80.50</td><td class="num">81.22</td><td class="num">81.28</td><td class="num">82.38</td><td class="num">81.63</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">80.35</td><td class="num">79.78</td><td class="num">79.83</td><td class="num">81.02</td><td class="num">80.21<span class="ret">99.8%</span></td></tr>
+        <tr><td class="model" rowspan="3">InternVLA-A1</td><td class="sub">Easy</td><td class="num">88.52</td><td class="num">87.80</td><td class="num">87.34</td><td class="num">85.94</td><td class="num">87.03</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">88.80</td><td class="num">87.48</td><td class="num">87.14</td><td class="num">86.72</td><td class="num">87.11</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">88.66</td><td class="num">87.64</td><td class="num">87.24</td><td class="num">86.33</td><td class="num">87.07<span class="ret">98.2%</span></td></tr>
+        <tr><td class="model" rowspan="3">Motus</td><td class="sub">Easy</td><td class="num">87.72</td><td class="num">88.16</td><td class="num">87.04</td><td class="num">87.32</td><td class="num">87.51</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">85.40</td><td class="num">87.32</td><td class="num">87.02</td><td class="num">85.68</td><td class="num">86.67</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num">86.56</td><td class="num">87.74</td><td class="num">87.03</td><td class="num">86.50</td><td class="num best">87.09<span class="ret">100.6%</span></td></tr>
+        <tr><td class="model" rowspan="3">LingBot-VA</td><td class="sub">Easy</td><td class="num">91.52</td><td class="num">86.89</td><td class="num">87.10</td><td class="num">86.94</td><td class="num">86.98</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">90.86</td><td class="num">87.22</td><td class="num">88.30</td><td class="num">87.72</td><td class="num">87.75</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">91.19</td><td class="num">87.06</td><td class="num">87.70</td><td class="num">87.33</td><td class="num">87.36<span class="ret">95.8%</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="tcap">LIBERO <span class="n">· four suites, 10 tasks each, 50 episodes per task; one random mask reused across the suites</span></p>
   <div class="tscroll">
     <table>
       <thead><tr><th>Policy</th><th>Variant</th><th class="num">Spatial</th><th class="num">Object</th><th class="num">Goal</th><th class="num">Long</th><th class="num">Average</th></tr></thead>
       <tbody>
-        <tr><td class="model" rowspan="3">π0.5</td><td class="sub">Dense</td><td class="num">98.6</td><td class="num">99.4</td><td class="num">97.6</td><td class="num">91.4</td><td class="num">96.75</td></tr>
+        <tr><td class="model" rowspan="2">π0.5</td><td class="sub">Dense</td><td class="num">98.6</td><td class="num">99.4</td><td class="num">97.6</td><td class="num">91.4</td><td class="num">96.75</td></tr>
         <tr><td class="sub">Random</td><td class="num">99.2</td><td class="num">98.8</td><td class="num">98.4</td><td class="num">92.6</td><td class="num best">97.25<span class="ret">100.5%</span></td></tr>
-        <tr><td class="sub">Early-half fusion</td><td class="num">98.6</td><td class="num">97.4</td><td class="num">97.4</td><td class="num">92.8</td><td class="num">96.55<span class="ret">99.8%</span></td></tr>
-        <tr><td class="model" rowspan="3">InternVLA-A1</td><td class="sub">Dense</td><td class="num">94.0</td><td class="num">99.6</td><td class="num">94.2</td><td class="num">90.0</td><td class="num best">94.45</td></tr>
+        <tr><td class="model" rowspan="2">InternVLA-A1</td><td class="sub">Dense</td><td class="num">94.0</td><td class="num">99.6</td><td class="num">94.2</td><td class="num">90.0</td><td class="num best">94.45</td></tr>
         <tr><td class="sub">Random</td><td class="num">91.4</td><td class="num">99.6</td><td class="num">91.8</td><td class="num">92.6</td><td class="num">93.85<span class="ret">99.4%</span></td></tr>
-        <tr><td class="sub">Early-half fusion</td><td class="num">88.0</td><td class="num">97.6</td><td class="num">94.0</td><td class="num">84.8</td><td class="num">91.10<span class="ret">96.5%</span></td></tr>
-        <tr><td class="model" rowspan="3">Motus</td><td class="sub">Dense</td><td class="num">98.8</td><td class="num">99.2</td><td class="num">94.6</td><td class="num">94.8</td><td class="num best">96.85</td></tr>
+        <tr><td class="model" rowspan="2">Motus</td><td class="sub">Dense</td><td class="num">98.8</td><td class="num">99.2</td><td class="num">94.6</td><td class="num">94.8</td><td class="num best">96.85</td></tr>
         <tr><td class="sub">Random</td><td class="num">99.4</td><td class="num">98.6</td><td class="num">95.8</td><td class="num">90.6</td><td class="num">96.10<span class="ret">99.2%</span></td></tr>
-        <tr><td class="sub">Early-half fusion</td><td class="num">99.0</td><td class="num">98.4</td><td class="num">92.8</td><td class="num">94.4</td><td class="num">96.15<span class="ret">99.3%</span></td></tr>
-        <tr><td class="model" rowspan="3">LingBot-VA</td><td class="sub">Dense</td><td class="num">98.4</td><td class="num">98.2</td><td class="num">96.4</td><td class="num">96.0</td><td class="num best">97.25</td></tr>
+        <tr><td class="model" rowspan="2">LingBot-VA</td><td class="sub">Dense</td><td class="num">98.4</td><td class="num">98.2</td><td class="num">96.4</td><td class="num">96.0</td><td class="num best">97.25</td></tr>
         <tr><td class="sub">Random</td><td class="num">95.8</td><td class="num">96.8</td><td class="num">94.0</td><td class="num">90.6</td><td class="num">94.30<span class="ret">97.0%</span></td></tr>
+      </tbody>
+    </table>
+    <p class="tnote">Success rates are task averages on a 0–100 scale; the percentage under a sparse entry is its retention relative to Dense, and bold marks the better of the two. With half of the blocks removed, the random masks retain 95.8–100.6% of the dense success rate on RoboTwin 2.0 and 97.0–100.5% on LIBERO. The three masks of a policy keep different sets of blocks yet span at most 1.3 points (π0.5 79.78–81.02, InternVLA-A1 86.33–87.64, Motus 86.50–87.74, LingBot-VA 87.06–87.70): the connections are interchangeable, none of them is essential. The paper also reports π0.5 on RoboCasa365 and MolmoSpaces and repeated evaluations of the LIBERO results.</p>
+  </div>
+</section>
+
+<section class="section" id="early">
+  <h2>Early-layer fusion exploits the redundancy</h2>
+  <p class="lead">If no particular block is essential, the sparsity can be arranged to suit deployment instead of being drawn at random. Early-layer fusion keeps the native connectivity in the first N layers and leaves only within-expert attention in layers ≥ N, so that all cross-expert fusion happens early. The paper uses early-half fusion, N = ⌊L/2⌋, as the representative configuration. It removes cross-expert blocks only and keeps every within-expert block, so its budget differs from the random masks (it removes the expected number of cross-expert blocks under random sparsification, and none of the within-expert ones); as in the paper, it is evaluated against the dense policy, not against the random masks. The sparse policy is fine-tuned from the dense checkpoint under its mask with the dense recipe.</p>
+  <div class="tscroll">
+    <table>
+      <thead><tr><th>Policy</th><th class="num">Layers L</th><th class="num">Early-half N</th><th>Attention in layers ≥ N</th><th class="num">Blocks removed</th><th class="num">Random mask, for reference</th></tr></thead>
+      <tbody>
+        <tr><td class="model">π0.5</td><td class="num">18</td><td class="num">9</td><td>Action reads Action only; Und unchanged</td><td class="num">9</td><td class="num">18</td></tr>
+        <tr><td class="model">InternVLA-A1</td><td class="num">28</td><td class="num">14</td><td>Gen reads Gen, Action reads Action; Und unchanged</td><td class="num">42</td><td class="num">70</td></tr>
+        <tr><td class="model">Motus</td><td class="num">30</td><td class="num">15</td><td>Und, Video and Action each read only themselves</td><td class="num">90</td><td class="num">135</td></tr>
+        <tr><td class="model">LingBot-VA</td><td class="num">30</td><td class="num">15</td><td>each query reads only same-expert tokens of the current chunk; no historical KV, not even its own</td><td class="num">30</td><td class="num">60</td></tr>
+      </tbody>
+    </table>
+    <p class="tnote">Blocks removed are counts of expert-level attention blocks; the additional temporal restriction of LingBot-VA is not reflected in the count.</p>
+  </div>
+
+  <p class="tcap">RoboTwin 2.0 <span class="n">· 50 bimanual tasks, 100 episodes per task; Easy = clean, Hard = domain-randomized scenes</span></p>
+  <div class="tscroll">
+    <table>
+      <thead><tr><th>Policy</th><th>Setting</th><th class="num">Dense</th><th class="num">Early-half fusion</th></tr></thead>
+      <tbody>
+        <tr><td class="model" rowspan="3">π0.5</td><td class="sub">Easy</td><td class="num">80.20</td><td class="num">77.66</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">80.50</td><td class="num">79.54</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">80.35</td><td class="num">78.60<span class="ret">97.8%</span></td></tr>
+        <tr><td class="model" rowspan="3">InternVLA-A1</td><td class="sub">Easy</td><td class="num">88.52</td><td class="num">87.74</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">88.80</td><td class="num">87.64</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">88.66</td><td class="num">87.69<span class="ret">98.9%</span></td></tr>
+        <tr><td class="model" rowspan="3">Motus</td><td class="sub">Easy</td><td class="num">87.72</td><td class="num">86.16</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">85.40</td><td class="num">84.82</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num best">86.56</td><td class="num">85.49<span class="ret">98.8%</span></td></tr>
+        <tr><td class="model" rowspan="3">LingBot-VA</td><td class="sub">Easy</td><td class="num">91.52</td><td class="num">92.76</td></tr>
+        <tr><td class="sub">Hard</td><td class="num">90.86</td><td class="num">92.34</td></tr>
+        <tr><td class="sub">Avg.</td><td class="num">91.19</td><td class="num best">92.55<span class="ret">101.5%</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="tcap">LIBERO <span class="n">· four suites, 10 tasks each, 50 episodes per task</span></p>
+  <div class="tscroll">
+    <table>
+      <thead><tr><th>Policy</th><th>Variant</th><th class="num">Spatial</th><th class="num">Object</th><th class="num">Goal</th><th class="num">Long</th><th class="num">Average</th></tr></thead>
+      <tbody>
+        <tr><td class="model" rowspan="2">π0.5</td><td class="sub">Dense</td><td class="num">98.6</td><td class="num">99.4</td><td class="num">97.6</td><td class="num">91.4</td><td class="num best">96.75</td></tr>
+        <tr><td class="sub">Early-half fusion</td><td class="num">98.6</td><td class="num">97.4</td><td class="num">97.4</td><td class="num">92.8</td><td class="num">96.55<span class="ret">99.8%</span></td></tr>
+        <tr><td class="model" rowspan="2">InternVLA-A1</td><td class="sub">Dense</td><td class="num">94.0</td><td class="num">99.6</td><td class="num">94.2</td><td class="num">90.0</td><td class="num best">94.45</td></tr>
+        <tr><td class="sub">Early-half fusion</td><td class="num">88.0</td><td class="num">97.6</td><td class="num">94.0</td><td class="num">84.8</td><td class="num">91.10<span class="ret">96.5%</span></td></tr>
+        <tr><td class="model" rowspan="2">Motus</td><td class="sub">Dense</td><td class="num">98.8</td><td class="num">99.2</td><td class="num">94.6</td><td class="num">94.8</td><td class="num best">96.85</td></tr>
+        <tr><td class="sub">Early-half fusion</td><td class="num">99.0</td><td class="num">98.4</td><td class="num">92.8</td><td class="num">94.4</td><td class="num">96.15<span class="ret">99.3%</span></td></tr>
+        <tr><td class="model" rowspan="2">LingBot-VA</td><td class="sub">Dense</td><td class="num">98.4</td><td class="num">98.2</td><td class="num">96.4</td><td class="num">96.0</td><td class="num best">97.25</td></tr>
         <tr><td class="sub">Early-half fusion</td><td class="num">97.6</td><td class="num">99.2</td><td class="num">97.6</td><td class="num">93.6</td><td class="num">97.00<span class="ret">99.7%</span></td></tr>
       </tbody>
     </table>
-    <p class="tnote">Bold marks the best variant per policy. The paper also reports π0.5 on RoboCasa365 and MolmoSpaces, three random masks per model with their spread, and repeated evaluations of the LIBERO results.</p>
+    <p class="tnote">Early-half fusion retains 97.8–101.5% of the dense success rate on RoboTwin 2.0 and 96.5–99.8% on LIBERO. The largest drop is InternVLA-A1 on LIBERO (91.10 against 94.45), the largest gain LingBot-VA on RoboTwin 2.0 (92.55 against 91.19). With cross-expert fusion confined to the lower half, the upper half of the conditioning experts and of the historical KV cache becomes removable at deployment, which the next section measures.</p>
   </div>
 </section>
 
 <section class="section" id="deployment">
   <h2>Efficient deployment with early-layer fusion</h2>
-  <p class="lead">Early-layer fusion keeps cross-expert attention only in the first N layers. Above that depth the conditioning experts are never read by the action expert, so their upper layers can be dropped from the deployed model. With early-half fusion (N = ⌊L/2⌋), the configuration evaluated throughout the paper, this removes half of the Und stack of π0.5, half of the Und and Gen stacks of InternVLA-A1 and half of the Und stack of Motus. LingBot-VA keeps all backbone layers, but its upper layers no longer attend to earlier chunks, which halves the historical KV cache. None of this changes the fine-tuned weights.</p>
+  <p class="lead">Above the fusion depth N the conditioning experts are never read by the action expert, so their upper layers can be dropped from the deployed model. With early-half fusion (N = ⌊L/2⌋), the configuration evaluated throughout the paper, this removes half of the Und stack of π0.5, half of the Und and Gen stacks of InternVLA-A1 and half of the Und stack of Motus. LingBot-VA keeps all backbone layers, but its upper layers no longer attend to earlier chunks, which halves the historical KV cache. None of this changes the fine-tuned weights.</p>
   <figure class="fig">
     <div class="frame"><img src="static/images/early_fusion_overview.png" width="2400" height="923" alt="Early-half fusion in the four policies: faded blocks and scissors mark the conditioning layers and historical KV entries removed at deployment."></div>
     <figcaption class="cap">Faded blocks and scissors mark the components or cached states removed at deployment. Conditioning layers are truncated in π0.5, InternVLA-A1 and Motus; LingBot-VA retains all layers but drops the historical KV cache of its upper half.</figcaption>
