@@ -1,0 +1,104 @@
+# Motus x LIBERO, cross-only random sparsification arm (Less Fusion, Same Action, Appendix F.2).
+# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
+# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
+# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
+# The mask is selected at launch: --fusion random_cross --random_seed <seed>.
+
+common:
+  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
+  state_dim: 8           # LIBERO: eef_pos(3) + axis-angle(3) + gripper_qpos(2)
+  num_video_frames: 8    # Number of video frames to predict (unchanged)
+  video_height: 384      # Motus canvas, unchanged (every Motus config uses 384x320)
+  video_width: 320
+  global_downsample_rate: 1     # LIBERO: frames are already single 20 Hz control steps
+  video_action_freq_ratio: 4    # LIBERO: 8 frames x 4 = 32-action chunk (1.6 s @ 20 Hz), video at 5 Hz (paper Table 11)
+
+dataset:
+  type: "robotwin"                 # same loader (RobotWinTaskDataset); the converter emits its native layout
+  dataset_dir: "/path/to/libero_processed"
+  data_mode: "clean"               # LIBERO: converter writes everything under clean/
+  task_mode: "multi"               # all 40 LIBERO tasks, sampled uniformly per task
+  task_name: null
+  max_episodes: null
+  image_aug: false
+  params:
+    state_action_split: 8          # LIBERO: qpos rows are [state(8) | action_{t-1}(7)] (libero_common.make_qpos_rows)
+
+model:
+  wan:
+    config_path: "pretrained_models/Wan2.2-TI2V-5B"
+    checkpoint_path: "pretrained_models/Wan2.2-TI2V-5B"
+    vae_path: "pretrained_models/Wan2.2-TI2V-5B/Wan2.2_VAE.pth"
+    precision: "bfloat16"
+  vlm:
+    checkpoint_path: "pretrained_models/Qwen3-VL-2B-Instruct"
+    precision: "bfloat16"
+    frozen: true
+  action_expert:
+    hidden_size: 1024
+    ffn_dim_multiplier: 4
+    norm_eps: 1e-5
+  und_expert:
+    hidden_size: 512
+    ffn_dim_multiplier: 4
+    norm_eps: 1e-5
+    vlm:
+      input_dim: 2048
+      projector_type: "mlp3x_silu"
+  time_distribution:
+    timestep_sample_method: "logit_normal"
+    sigmoid_scale: 1.0
+    min_t: 0.0
+    max_t: 1.0
+  inference:
+    num_inference_timesteps: 10
+  loss_weights:
+    video_loss_weight: 1.0
+    action_loss_weight: 1.0
+  ema:
+    enabled: false
+    update_after_step: 0
+    inv_gamma: 1.0
+    power: 0.75
+    min_value: 0.0
+    max_value: 0.9999
+
+training:
+  batch_size: 8                       # 8 GPUs x 8 x 4 accumulation = 256 effective (the eager joint attention needs the smaller micro-batch)
+  gradient_accumulation_steps: 4      # 8 GPUs x 8 x 4 = 256
+  max_steps: 15000                    # optimizer updates, from the dense run's 15k checkpoint
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  scheduler_type: "linear"
+  warmup_steps: 200
+  cycle_length: 5000000               # near-constant learning rate over the run
+  f_max: 0.99
+  f_min: 0.4
+  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
+  use_amp: true
+  find_unused_parameters: false
+
+system:
+  checkpoint_dir: "checkpoints"   # train.py appends <config name>/<run_name>
+  log_level: "INFO"
+  log_interval: 1
+  save_interval: 1000
+  val_interval: 500
+  num_workers: 16
+  pin_memory: true
+
+logging:
+  report_to: "tensorboard"
+  wandb_project: "motus_libero"
+  tensorboard_log_dir: "tensorboard_logs"
+  run_name: null
+
+resume:
+  checkpoint_path: null   # set to .../checkpoint_step_N to resume
+  reset_scheduler: false
+
+# Weights only from the dense run's 15k checkpoint (optimizer, schedule and step counter start fresh);
+# filter_action_io: false keeps its trained LIBERO action encoder / decoder.
+finetune:
+  checkpoint_path: "checkpoints/libero/<dense run>/checkpoint_step_15000/pytorch_model"
+  filter_action_io: false

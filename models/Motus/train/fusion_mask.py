@@ -17,6 +17,9 @@ Patterns:
          random (retention ratio 0.5), at most 2 per layer so every query row keeps at least one block.
          Within- and cross-expert blocks both take part in the draw. Deterministic from the seed alone
          (`random.Random(seed)`, no torch RNG), so every rank and the evaluation build the same mask.
+  random_cross (random_seed): the cross-only random control of the paper's Appendix F.2: for every query
+         expert, 30 of its 60 cross-expert blocks are removed at random over all 30 layers (90 blocks in
+         total, the cross-expert budget of early-half fusion); within-expert blocks are never removed.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ L_A_DEFAULT = 21
 NUM_LAYERS = 30
 NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 
-MODES = ("dense", "early", "random")
+MODES = ("dense", "early", "random", "random_cross")
 
 
 def layout_from_config(common) -> Tuple[int, int]:
@@ -79,6 +82,9 @@ SELF_REGION = {"Qv": "V", "Qa": "A", "Qu": "U"}
 
 # random: removed blocks per query expert = half of its 90 (layer, key expert) blocks.
 RANDOM_COUNTS = {"Qv": 45, "Qa": 45, "Qu": 45}
+# random_cross: removed CROSS-expert blocks per query expert = half of its 60, i.e. 90 in total = the cross-expert
+# budget of early-half fusion (15 layers x 6 cross-expert blocks).
+RANDOM_CROSS_COUNTS = {"Qv": 30, "Qa": 30, "Qu": 30}
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +143,40 @@ def build_random_cell_mask(seed: int,
     return cell
 
 
+def build_random_cross_cell_mask(seed: int,
+                                 counts: Dict[str, int] = None) -> Dict[Tuple[int, str, str], bool]:
+    """Cross-only random sparsification (Appendix F.2): remove `counts[q]` of each query expert's 60 cross-expert
+    blocks at random, sampled over all layers; the within-expert block is never removed, so every row keeps it.
+
+    Deterministic: a single `random.Random(seed)` consumed in the fixed Q_EXPERTS order (Qv, Qa, Qu).
+    """
+    counts = counts if counts is not None else RANDOM_CROSS_COUNTS
+    missing = [q for q in Q_EXPERTS if q not in counts]
+    if missing:
+        raise ValueError(f"random_cross counts missing experts {missing}; need {Q_EXPERTS}.")
+    rng = random.Random(seed)
+    cell: Dict[Tuple[int, str, str], bool] = {
+        (L, q, k): False for L in range(NUM_LAYERS) for q in Q_EXPERTS for k in K_MODES
+    }
+    for q in Q_EXPERTS:
+        n_target = int(counts[q])
+        cands = [(L, k) for L in range(NUM_LAYERS) for k in K_MODES if k != SELF_REGION[q]]   # the 60 cross blocks
+        if not (0 <= n_target <= len(cands)):
+            raise ValueError(f"random_cross count for {q}={n_target} out of range [0, {len(cands)}].")
+        rng.shuffle(cands)
+        for (L, k) in cands[:n_target]:
+            cell[(L, q, k)] = True
+    return cell
+
+
 def build_cell_mask(mode: str, fusion_layers: int = 15, random_seed: int = 42) -> Dict[Tuple[int, str, str], bool]:
     if mode == "early":
         return build_early_cell_mask(fusion_layers)
     if mode == "random":
         return build_random_cell_mask(random_seed)
-    raise ValueError(f"mode must be 'early' or 'random' (dense installs nothing), got {mode!r}")
+    if mode == "random_cross":
+        return build_random_cross_cell_mask(random_seed)
+    raise ValueError(f"mode must be 'early', 'random' or 'random_cross' (dense installs nothing), got {mode!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +269,7 @@ def install_fusion_mask(model: nn.Module,
                         is_main_process: bool = True) -> None:
     """Install the sparsification mask on every WAN block's trimodal self-attention.
 
-    mode: "early" (uses fusion_layers) or "random" (uses random_seed); "dense" is a no-op.
+    mode: "early" (uses fusion_layers), "random" or "random_cross" (both use random_seed); "dense" is a no-op.
 
     Path assumption: `model.video_model.wan_model.blocks` is a ModuleList of NUM_LAYERS WanAttentionBlocks,
     each carrying `.self_attn` (WanSelfAttention). Must be called on the *bare* model, before
@@ -266,7 +300,7 @@ def install_fusion_mask(model: nn.Module,
         blk.self_attn._attn_score_modifier = modifier
 
     if is_main_process:
-        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"random(seed={random_seed})"
+        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
         logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
         log_report(cell_mask)
 

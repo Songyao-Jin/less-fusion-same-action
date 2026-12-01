@@ -24,6 +24,7 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 
 ## 📰 News
 
+- **2026.12** Checkpoints released on Hugging Face ([collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77)); the paper's results are indexed on Papers with Code.
 - **2026.11** Paper on [arXiv](https://arxiv.org/abs/2611.37247); code for π0.5, InternVLA-A1, Motus and LingBot-VA released.
 
 <a id="abstract"></a>
@@ -112,6 +113,10 @@ For the other four pairs the dense model is the upstream release: `pi05_libero` 
 [lingbot-va-posttrain-robotwin](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin)
 ([lingbot-va-posttrain-libero-long](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long) for LIBERO-Long).
 
+**Control arm of Appendix F.2.** The cross-only random arm of Motus × LIBERO (Table 22) is
+[🤗 less-fusion-motus-libero-random-cross](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross); evaluate it
+with `--fusion random_cross --random_seed 42` (see the Motus README).
+
 **Using a checkpoint**
 
 - Evaluate it under the pattern it was trained with (the flags are in the next section): the mask is applied inside
@@ -182,7 +187,7 @@ half, *early-half fusion*) and **Random** (half of each expert's attention block
 |---|:-:|---|---|---|
 | π0.5 | 18 | `PI05_FUSION=dense` | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` |
 | InternVLA-A1 | 28 | `--fusion dense` | `--fusion early --fusion_layers 14` | `--fusion random --random_seed <seed>` |
-| Motus | 30 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` |
+| Motus | 30 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` (`random_cross`: the cross-only control of Appendix F.2) |
 | LingBot-VA | 30 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
 π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command

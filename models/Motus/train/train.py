@@ -606,10 +606,10 @@ def main():
 
     # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward
     # time and is NOT stored in the checkpoint: evaluate with the same --fusion settings.
-    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random"],
+    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"],
                         help="dense: native connectivity (default). early: the first --fusion_layers layers keep "
                              "cross-expert attention, deeper layers keep only within-expert attention. random: "
-                             "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed).")
+                             "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed). random_cross: the cross-only control of Appendix F.2, 30 of each query expert's 60 cross-expert blocks removed at random (--random_seed), within-expert blocks kept.")
     parser.add_argument("--fusion_layers", type=int, default=15,
                         help="early: number of layers that keep the native connectivity (15 of 30 = early-half fusion).")
     parser.add_argument("--random_seed", type=int, default=42,

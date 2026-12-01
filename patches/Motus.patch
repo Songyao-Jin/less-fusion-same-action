@@ -19,8 +19,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-12-01 01:04:50
-@@ -1,201 +1,124 @@
++++ b/README.md	2026-12-01 14:36:40
+@@ -1,201 +1,132 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
@@ -76,7 +76,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +| `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
 +| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
 +| `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
-+| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random}.yaml` | The paper's arms |
++| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random,_random_cross}.yaml` | The paper's arms (and the cross-only random control of Appendix F.2) |
 +| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
 +| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
 +| `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
@@ -105,6 +105,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the 6 cross-expert blocks of layers N–29 |
 +| Early-half fusion (N = 15, the paper's setting) | `--fusion early --fusion_layers 15` | the same blocks of layers 15–29 (90 blocks) |
 +| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
++| Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
  
 -## Updates
 +The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
@@ -206,6 +207,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +bash scripts/less_fusion/train_libero.sh dense  libero_dense
 +bash scripts/less_fusion/train_libero.sh early  libero_early15
 +bash scripts/less_fusion/train_libero.sh random libero_random
++bash scripts/less_fusion/train_libero.sh random_cross libero_random_cross   # the cross-only control of Appendix F.2 (Table 22)
  ```
  
 -**Update config paths** in your embodiment-specific config file (e.g., `configs/robotwin.yaml`, `configs/ac_one.yaml`, or other embodiment configs):
@@ -221,7 +223,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -```
 +The 15k dense checkpoint is released as
 +[`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
-+set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run.
++set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run. The cross-only
++random arm of Table 22 is released as
++[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross)
++(evaluate it with `--args.fusion random_cross --args.random_seed 42`).
  
 -## Data Format
 +## Evaluation
@@ -306,8 +311,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
  ```
  
 -Thank you!
-+## Tests
++`--extra-args` carries the arm's pattern: `--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`
++or `--args.fusion random_cross --args.random_seed 42`; omit it for a dense checkpoint.
  
++## Tests
++
 +`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
 +mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
@@ -874,6 +882,114 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 +# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
 +# The mask is selected at launch: --fusion random --random_seed <seed>.
++
++common:
++  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
++  state_dim: 8           # LIBERO: eef_pos(3) + axis-angle(3) + gripper_qpos(2)
++  num_video_frames: 8    # Number of video frames to predict (unchanged)
++  video_height: 384      # Motus canvas, unchanged (every Motus config uses 384x320)
++  video_width: 320
++  global_downsample_rate: 1     # LIBERO: frames are already single 20 Hz control steps
++  video_action_freq_ratio: 4    # LIBERO: 8 frames x 4 = 32-action chunk (1.6 s @ 20 Hz), video at 5 Hz (paper Table 11)
++
++dataset:
++  type: "robotwin"                 # same loader (RobotWinTaskDataset); the converter emits its native layout
++  dataset_dir: "/path/to/libero_processed"
++  data_mode: "clean"               # LIBERO: converter writes everything under clean/
++  task_mode: "multi"               # all 40 LIBERO tasks, sampled uniformly per task
++  task_name: null
++  max_episodes: null
++  image_aug: false
++  params:
++    state_action_split: 8          # LIBERO: qpos rows are [state(8) | action_{t-1}(7)] (libero_common.make_qpos_rows)
++
++model:
++  wan:
++    config_path: "pretrained_models/Wan2.2-TI2V-5B"
++    checkpoint_path: "pretrained_models/Wan2.2-TI2V-5B"
++    vae_path: "pretrained_models/Wan2.2-TI2V-5B/Wan2.2_VAE.pth"
++    precision: "bfloat16"
++  vlm:
++    checkpoint_path: "pretrained_models/Qwen3-VL-2B-Instruct"
++    precision: "bfloat16"
++    frozen: true
++  action_expert:
++    hidden_size: 1024
++    ffn_dim_multiplier: 4
++    norm_eps: 1e-5
++  und_expert:
++    hidden_size: 512
++    ffn_dim_multiplier: 4
++    norm_eps: 1e-5
++    vlm:
++      input_dim: 2048
++      projector_type: "mlp3x_silu"
++  time_distribution:
++    timestep_sample_method: "logit_normal"
++    sigmoid_scale: 1.0
++    min_t: 0.0
++    max_t: 1.0
++  inference:
++    num_inference_timesteps: 10
++  loss_weights:
++    video_loss_weight: 1.0
++    action_loss_weight: 1.0
++  ema:
++    enabled: false
++    update_after_step: 0
++    inv_gamma: 1.0
++    power: 0.75
++    min_value: 0.0
++    max_value: 0.9999
++
++training:
++  batch_size: 8                       # 8 GPUs x 8 x 4 accumulation = 256 effective (the eager joint attention needs the smaller micro-batch)
++  gradient_accumulation_steps: 4      # 8 GPUs x 8 x 4 = 256
++  max_steps: 15000                    # optimizer updates, from the dense run's 15k checkpoint
++  learning_rate: 5.0e-5
++  weight_decay: 0.01
++  scheduler_type: "linear"
++  warmup_steps: 200
++  cycle_length: 5000000               # near-constant learning rate over the run
++  f_max: 0.99
++  f_min: 0.4
++  grad_clip_norm: 0.5   # not applied under the DeepSpeed launcher (see train/train.py); the paper's runs used no clipping
++  use_amp: true
++  find_unused_parameters: false
++
++system:
++  checkpoint_dir: "checkpoints"   # train.py appends <config name>/<run_name>
++  log_level: "INFO"
++  log_interval: 1
++  save_interval: 1000
++  val_interval: 500
++  num_workers: 16
++  pin_memory: true
++
++logging:
++  report_to: "tensorboard"
++  wandb_project: "motus_libero"
++  tensorboard_log_dir: "tensorboard_logs"
++  run_name: null
++
++resume:
++  checkpoint_path: null   # set to .../checkpoint_step_N to resume
++  reset_scheduler: false
++
++# Weights only from the dense run's 15k checkpoint (optimizer, schedule and step counter start fresh);
++# filter_action_io: false keeps its trained LIBERO action encoder / decoder.
++finetune:
++  checkpoint_path: "checkpoints/libero/<dense run>/checkpoint_step_15000/pytorch_model"
++  filter_action_io: false
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_random_cross.yaml b/configs/libero_random_cross.yaml
+--- a/configs/libero_random_cross.yaml	1969-12-31 16:00:00
++++ b/configs/libero_random_cross.yaml	2026-12-01 14:34:53
+@@ -0,0 +1,104 @@
++# Motus x LIBERO, cross-only random sparsification arm (Less Fusion, Same Action, Appendix F.2).
++# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
++# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
++# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
++# The mask is selected at launch: --fusion random_cross --random_seed <seed>.
 +
 +common:
 +  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
@@ -2496,7 +2612,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "PARENT=${RUN_DIR}"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/inference_libero_eval.py b/inference/libero/inference_libero_eval.py
 --- a/inference/libero/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/inference/libero/inference_libero_eval.py	2026-11-30 15:36:14
++++ b/inference/libero/inference_libero_eval.py	2026-12-01 14:34:53
 @@ -0,0 +1,422 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for Motus (in-process; the same protocol as the InternVLA-A1 evaluator of this repository).
@@ -2594,7 +2710,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    # ---- expert-connectivity sparsification (MUST reproduce the mask the checkpoint trained with) ----
 +    # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged
 +    # model and the comparison is void. The mask is applied at forward time, not stored in the weights.
-+    fusion: str = "dense"                    # dense | early | random
++    fusion: str = "dense"                    # dense | early | random | random_cross
 +    fusion_layers: int = 15                  # early: layers >= fusion_layers keep only within-expert attention
 +    random_seed: int = 42                    # random: seed of the mask
 +    # ---- misc ----
@@ -2656,7 +2772,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    # attention.py reads MOTUS_FUSION_MASK lazily at call time: setting it here (after the model is
 +    # built) still routes the trimodal joint self-attention to the eager path.
 +    os.environ["MOTUS_FUSION_MASK"] = "1"
-+    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"random(seed={args.random_seed})"
++    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"{args.fusion}(seed={args.random_seed})"
 +    print(f"Fusion: {desc}  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
 +    return {"fusion": args.fusion, "fusion_layers": args.fusion_layers, "random_seed": args.random_seed,
 +            "fusion_L_v": L_v, "fusion_L_a": L_a}
@@ -3923,8 +4039,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "[eval_pool_v2] DONE. Output at: $OUT_DIR"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/fusion_mask.py b/inference/robotwin/Motus/fusion_mask.py
 --- a/inference/robotwin/Motus/fusion_mask.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/fusion_mask.py	2026-11-29 23:46:36
-@@ -0,0 +1,292 @@
++++ b/inference/robotwin/Motus/fusion_mask.py	2026-12-01 14:34:53
+@@ -0,0 +1,326 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -3944,6 +4060,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +         random (retention ratio 0.5), at most 2 per layer so every query row keeps at least one block.
 +         Within- and cross-expert blocks both take part in the draw. Deterministic from the seed alone
 +         (`random.Random(seed)`, no torch RNG), so every rank and the evaluation build the same mask.
++  random_cross (random_seed): the cross-only random control of the paper's Appendix F.2: for every query
++         expert, 30 of its 60 cross-expert blocks are removed at random over all 30 layers (90 blocks in
++         total, the cross-expert budget of early-half fusion); within-expert blocks are never removed.
 +"""
 +
 +from __future__ import annotations
@@ -3968,7 +4087,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +NUM_LAYERS = 30
 +NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 +
-+MODES = ("dense", "early", "random")
++MODES = ("dense", "early", "random", "random_cross")
 +
 +
 +def layout_from_config(common) -> Tuple[int, int]:
@@ -4006,6 +4125,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +# random: removed blocks per query expert = half of its 90 (layer, key expert) blocks.
 +RANDOM_COUNTS = {"Qv": 45, "Qa": 45, "Qu": 45}
++# random_cross: removed CROSS-expert blocks per query expert = half of its 60, i.e. 90 in total = the cross-expert
++# budget of early-half fusion (15 layers x 6 cross-expert blocks).
++RANDOM_CROSS_COUNTS = {"Qv": 30, "Qa": 30, "Qu": 30}
 +
 +
 +# ---------------------------------------------------------------------------
@@ -4064,12 +4186,40 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    return cell
 +
 +
++def build_random_cross_cell_mask(seed: int,
++                                 counts: Dict[str, int] = None) -> Dict[Tuple[int, str, str], bool]:
++    """Cross-only random sparsification (Appendix F.2): remove `counts[q]` of each query expert's 60 cross-expert
++    blocks at random, sampled over all layers; the within-expert block is never removed, so every row keeps it.
++
++    Deterministic: a single `random.Random(seed)` consumed in the fixed Q_EXPERTS order (Qv, Qa, Qu).
++    """
++    counts = counts if counts is not None else RANDOM_CROSS_COUNTS
++    missing = [q for q in Q_EXPERTS if q not in counts]
++    if missing:
++        raise ValueError(f"random_cross counts missing experts {missing}; need {Q_EXPERTS}.")
++    rng = random.Random(seed)
++    cell: Dict[Tuple[int, str, str], bool] = {
++        (L, q, k): False for L in range(NUM_LAYERS) for q in Q_EXPERTS for k in K_MODES
++    }
++    for q in Q_EXPERTS:
++        n_target = int(counts[q])
++        cands = [(L, k) for L in range(NUM_LAYERS) for k in K_MODES if k != SELF_REGION[q]]   # the 60 cross blocks
++        if not (0 <= n_target <= len(cands)):
++            raise ValueError(f"random_cross count for {q}={n_target} out of range [0, {len(cands)}].")
++        rng.shuffle(cands)
++        for (L, k) in cands[:n_target]:
++            cell[(L, q, k)] = True
++    return cell
++
++
 +def build_cell_mask(mode: str, fusion_layers: int = 15, random_seed: int = 42) -> Dict[Tuple[int, str, str], bool]:
 +    if mode == "early":
 +        return build_early_cell_mask(fusion_layers)
 +    if mode == "random":
 +        return build_random_cell_mask(random_seed)
-+    raise ValueError(f"mode must be 'early' or 'random' (dense installs nothing), got {mode!r}")
++    if mode == "random_cross":
++        return build_random_cross_cell_mask(random_seed)
++    raise ValueError(f"mode must be 'early', 'random' or 'random_cross' (dense installs nothing), got {mode!r}")
 +
 +
 +# ---------------------------------------------------------------------------
@@ -4162,7 +4312,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +                        is_main_process: bool = True) -> None:
 +    """Install the sparsification mask on every WAN block's trimodal self-attention.
 +
-+    mode: "early" (uses fusion_layers) or "random" (uses random_seed); "dense" is a no-op.
++    mode: "early" (uses fusion_layers), "random" or "random_cross" (both use random_seed); "dense" is a no-op.
 +
 +    Path assumption: `model.video_model.wan_model.blocks` is a ModuleList of NUM_LAYERS WanAttentionBlocks,
 +    each carrying `.self_attn` (WanSelfAttention). Must be called on the *bare* model, before
@@ -4193,7 +4343,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +        blk.self_attn._attn_score_modifier = modifier
 +
 +    if is_main_process:
-+        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"random(seed={random_seed})"
++        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
 +        logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
 +        log_report(cell_mask)
 +
@@ -4219,7 +4369,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
 --- a/inference/robotwin/Motus/inference_runner.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/inference_runner.py	2026-11-30 15:36:14
++++ b/inference/robotwin/Motus/inference_runner.py	2026-12-01 14:34:53
 @@ -0,0 +1,607 @@
 +"""
 +Multi-pair Motus eval runner.
@@ -4248,7 +4398,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +      --vlm-path /path/to/Qwen3-VL-2B-Instruct \\
 +      --test-num 100 \\
 +      --seed 42 \\
-+      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42]
++      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
 +
 +Behaviour:
 +  - Skips any (task_config, task_name) already present in <output_dir>/results.jsonl
@@ -4304,7 +4454,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    p.add_argument("--policy-name", default="Motus")
 +    # Expert-connectivity sparsification at eval: MUST match what the checkpoint was trained with
 +    # (the mask is applied at forward time, not stored in the weights). Same flags as train/train.py.
-+    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random"])
++    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"])
 +    p.add_argument("--fusion_layers", type=int, default=15, help="early: layers >= this keep only within-expert attention")
 +    p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
 +    return p.parse_args()
@@ -4956,21 +5106,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/mo
          self,
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/train_libero.sh b/scripts/less_fusion/train_libero.sh
 --- a/scripts/less_fusion/train_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/train_libero.sh	2026-11-29 23:52:27
-@@ -0,0 +1,26 @@
++++ b/scripts/less_fusion/train_libero.sh	2026-12-01 14:34:53
+@@ -0,0 +1,28 @@
 +#!/bin/bash
 +# Motus x LIBERO (paper Table 12): the dense reference and the two sparse arms.
 +#   dense  : 30k optimizer updates from the released Stage-2 Motus checkpoint (configs/libero.yaml; effective batch 256 =
 +#            8 GPUs x 16 x 2, lr 5e-5 near-constant, warm-up 200). The paper's Dense row is this run's 30k checkpoint.
-+#   early / random : 15k optimizer updates from the dense run's 15k checkpoint, weights only (configs/libero_early.yaml /
-+#            configs/libero_random.yaml: finetune.checkpoint_path -> <dense run>/checkpoint_step_15000/pytorch_model;
++#   early / random / random_cross : 15k optimizer updates from the dense run's 15k checkpoint, weights only
++#            (configs/libero_{early,random,random_cross}.yaml: finetune.checkpoint_path -> <dense run>/checkpoint_step_15000/pytorch_model;
 +#            effective batch 256 = 8 GPUs x 8 x 4 because the eager joint attention needs the smaller micro-batch).
++#            random_cross is the cross-only random control of Appendix F.2 (Table 22).
 +# Data: data/libero/libero_converter.py (HF lerobot/libero -> Motus layout), path in the configs' dataset_dir.
 +#
-+# usage: bash scripts/less_fusion/train_libero.sh <dense|early|random> <run_name> [gpus=0,1,2,3,4,5,6,7]
-+# env:   FUSION_LAYERS (early, default 15), RANDOM_SEED (random, default 42), MASTER_PORT, REPORT_TO, CUDA_HOME
++# usage: bash scripts/less_fusion/train_libero.sh <dense|early|random|random_cross> <run_name> [gpus=0,1,2,3,4,5,6,7]
++# env:   FUSION_LAYERS (early, default 15), RANDOM_SEED (random / random_cross, default 42), MASTER_PORT, REPORT_TO, CUDA_HOME
 +set -euo pipefail
-+FUSION=${1:?dense|early|random}; RUN=${2:?run_name}; GPUS=${3:-0,1,2,3,4,5,6,7}
++FUSION=${1:?dense|early|random|random_cross}; RUN=${2:?run_name}; GPUS=${3:-0,1,2,3,4,5,6,7}
 +cd "$(dirname "$0")/../.."   # repo root
 +export CUDA_VISIBLE_DEVICES=$GPUS; NGPU=$(echo "$GPUS" | tr ',' '\n' | wc -l)
 +export CUDA_HOME=${CUDA_HOME:-${CONDA_PREFIX:-/usr/local/cuda}}
@@ -4978,7 +5129,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +  dense)  CONFIG=configs/libero.yaml;        FLAGS="--fusion dense" ;;
 +  early)  CONFIG=configs/libero_early.yaml;  FLAGS="--fusion early --fusion_layers ${FUSION_LAYERS:-15}"; export MOTUS_FUSION_MASK=1 ;;
 +  random) CONFIG=configs/libero_random.yaml; FLAGS="--fusion random --random_seed ${RANDOM_SEED:-42}";   export MOTUS_FUSION_MASK=1 ;;
-+  *) echo "fusion must be dense, early or random (got '$FUSION')"; exit 2 ;;
++  random_cross) CONFIG=configs/libero_random_cross.yaml; FLAGS="--fusion random_cross --random_seed ${RANDOM_SEED:-42}"; export MOTUS_FUSION_MASK=1 ;;
++  *) echo "fusion must be dense, early, random or random_cross (got '$FUSION')"; exit 2 ;;
 +esac
 +[ "$NGPU" -eq 8 ] || echo "note: the configs assume 8 GPUs (effective batch 256); adjust gradient_accumulation_steps for $NGPU GPUs"
 +echo "[$(date -u)] fusion=$FUSION run=$RUN config=$CONFIG gpus=$GPUS flags=$FLAGS"
@@ -5015,8 +5167,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +    train/train.py --deepspeed configs/zero1.json --config "$CONFIG" --run_name "$RUN" --report_to "${REPORT_TO:-tensorboard}" $FLAGS
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/fusion_mask.py b/train/fusion_mask.py
 --- a/train/fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/fusion_mask.py	2026-11-29 23:42:00
-@@ -0,0 +1,292 @@
++++ b/train/fusion_mask.py	2026-12-01 14:34:53
+@@ -0,0 +1,326 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -5036,6 +5188,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +         random (retention ratio 0.5), at most 2 per layer so every query row keeps at least one block.
 +         Within- and cross-expert blocks both take part in the draw. Deterministic from the seed alone
 +         (`random.Random(seed)`, no torch RNG), so every rank and the evaluation build the same mask.
++  random_cross (random_seed): the cross-only random control of the paper's Appendix F.2: for every query
++         expert, 30 of its 60 cross-expert blocks are removed at random over all 30 layers (90 blocks in
++         total, the cross-expert budget of early-half fusion); within-expert blocks are never removed.
 +"""
 +
 +from __future__ import annotations
@@ -5060,7 +5215,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +NUM_LAYERS = 30
 +NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 +
-+MODES = ("dense", "early", "random")
++MODES = ("dense", "early", "random", "random_cross")
 +
 +
 +def layout_from_config(common) -> Tuple[int, int]:
@@ -5098,6 +5253,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +
 +# random: removed blocks per query expert = half of its 90 (layer, key expert) blocks.
 +RANDOM_COUNTS = {"Qv": 45, "Qa": 45, "Qu": 45}
++# random_cross: removed CROSS-expert blocks per query expert = half of its 60, i.e. 90 in total = the cross-expert
++# budget of early-half fusion (15 layers x 6 cross-expert blocks).
++RANDOM_CROSS_COUNTS = {"Qv": 30, "Qa": 30, "Qu": 30}
 +
 +
 +# ---------------------------------------------------------------------------
@@ -5156,12 +5314,40 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    return cell
 +
 +
++def build_random_cross_cell_mask(seed: int,
++                                 counts: Dict[str, int] = None) -> Dict[Tuple[int, str, str], bool]:
++    """Cross-only random sparsification (Appendix F.2): remove `counts[q]` of each query expert's 60 cross-expert
++    blocks at random, sampled over all layers; the within-expert block is never removed, so every row keeps it.
++
++    Deterministic: a single `random.Random(seed)` consumed in the fixed Q_EXPERTS order (Qv, Qa, Qu).
++    """
++    counts = counts if counts is not None else RANDOM_CROSS_COUNTS
++    missing = [q for q in Q_EXPERTS if q not in counts]
++    if missing:
++        raise ValueError(f"random_cross counts missing experts {missing}; need {Q_EXPERTS}.")
++    rng = random.Random(seed)
++    cell: Dict[Tuple[int, str, str], bool] = {
++        (L, q, k): False for L in range(NUM_LAYERS) for q in Q_EXPERTS for k in K_MODES
++    }
++    for q in Q_EXPERTS:
++        n_target = int(counts[q])
++        cands = [(L, k) for L in range(NUM_LAYERS) for k in K_MODES if k != SELF_REGION[q]]   # the 60 cross blocks
++        if not (0 <= n_target <= len(cands)):
++            raise ValueError(f"random_cross count for {q}={n_target} out of range [0, {len(cands)}].")
++        rng.shuffle(cands)
++        for (L, k) in cands[:n_target]:
++            cell[(L, q, k)] = True
++    return cell
++
++
 +def build_cell_mask(mode: str, fusion_layers: int = 15, random_seed: int = 42) -> Dict[Tuple[int, str, str], bool]:
 +    if mode == "early":
 +        return build_early_cell_mask(fusion_layers)
 +    if mode == "random":
 +        return build_random_cell_mask(random_seed)
-+    raise ValueError(f"mode must be 'early' or 'random' (dense installs nothing), got {mode!r}")
++    if mode == "random_cross":
++        return build_random_cross_cell_mask(random_seed)
++    raise ValueError(f"mode must be 'early', 'random' or 'random_cross' (dense installs nothing), got {mode!r}")
 +
 +
 +# ---------------------------------------------------------------------------
@@ -5254,7 +5440,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +                        is_main_process: bool = True) -> None:
 +    """Install the sparsification mask on every WAN block's trimodal self-attention.
 +
-+    mode: "early" (uses fusion_layers) or "random" (uses random_seed); "dense" is a no-op.
++    mode: "early" (uses fusion_layers), "random" or "random_cross" (both use random_seed); "dense" is a no-op.
 +
 +    Path assumption: `model.video_model.wan_model.blocks` is a ModuleList of NUM_LAYERS WanAttentionBlocks,
 +    each carrying `.self_attn` (WanSelfAttention). Must be called on the *bare* model, before
@@ -5285,7 +5471,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +        blk.self_attn._attn_score_modifier = modifier
 +
 +    if is_main_process:
-+        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"random(seed={random_seed})"
++        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
 +        logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
 +        log_report(cell_mask)
 +
@@ -5311,8 +5497,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/test_fusion_mask.py b/train/test_fusion_mask.py
 --- a/train/test_fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/test_fusion_mask.py	2026-11-30 15:36:14
-@@ -0,0 +1,144 @@
++++ b/train/test_fusion_mask.py	2026-12-01 14:35:51
+@@ -0,0 +1,164 @@
 +#!/usr/bin/env python
 +"""Checks for train/fusion_mask.py (no GPU, no model: pure mask algebra).
 +
@@ -5325,7 +5511,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +     the bug it guards against.
 +  4. random: 45/90 blocks per expert, <= 2 per (layer, expert) row, deterministic, seed-dependent; the seed-42
 +     and seed-7 masks are pinned by hash as generator references.
-+  5. No query row is entirely -inf and softmax has no NaN, in either mode, on all 30 layers.
++  4b. random_cross (Appendix F.2): 30 of each expert's 60 cross-expert blocks, within-expert blocks never removed,
++     90 blocks in total = the early-half budget; seed-42 and seed-7 masks pinned by hash.
++  5. No query row is entirely -inf and softmax has no NaN, in any mode, on all 30 layers.
 +  6. The hook records the observed sequence length on the module it ran on.
 +  7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
 +"""
@@ -5343,7 +5531,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +
 +from fusion_mask import (  # noqa: E402
 +    K_MODES, NUM_LAYERS, Q_EXPERTS, SELF_REGION,
-+    build_early_cell_mask, build_random_cell_mask, make_modifier, layout_from_config,
++    build_early_cell_mask, build_random_cell_mask, build_random_cross_cell_mask, make_modifier, layout_from_config,
 +)
 +
 +ROBOTWIN_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 2, "video_height": 384, "video_width": 320}
@@ -5354,6 +5542,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +REFERENCE_HASHES = {
 +    42: "dc444ea37538d4df80272378641e8384751a87edf6a0e24d55b1c4d7a3f8616f",
 +    7: "2445ff4d82c74121da851a600ab3eb5b28dcfb9e52032f2a29f5956c131beb0f",
++}
++# random_cross: seed 42 is the mask of the paper's Appendix F.2 arm; seed 7 a second pinned reference.
++REFERENCE_HASHES_CROSS = {
++    42: "f5bd95a931fb999667cbaf98e62aca7b92c6deeedfe6baf777107c66a63c6c62",
++    7: "c721ba409df30c8a53eb28062366ee51685c73bf9b2e9c104ffbf460cd99c52c",
 +}
 +
 +
@@ -5431,10 +5624,23 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +        ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
 +                    mask_hash(build_random_cell_mask(seed)) == ref)
 +
++    print(f"4b. random_cross seed={SEED}")
++    c1, c2, c3 = build_random_cross_cell_mask(SEED), build_random_cross_cell_mask(SEED), build_random_cross_cell_mask(SEED + 1)
++    per_cross = {q: sum(1 for L in range(NUM_LAYERS) for k in K_MODES if c1[(L, q, k)]) for q in Q_EXPERTS}
++    ok &= check(f"per-expert removed {per_cross} == 30/60 cross-expert blocks each (90 total = early-half budget)",
++                all(v == 30 for v in per_cross.values()))
++    ok &= check("no within-expert block removed",
++                not any(c1[(L, q, SELF_REGION[q])] for L in range(NUM_LAYERS) for q in Q_EXPERTS))
++    ok &= check("same seed -> identical mask; different seed -> different mask", c1 == c2 and c1 != c3)
++    for seed, ref in REFERENCE_HASHES_CROSS.items():
++        ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
++                    mask_hash(build_random_cross_cell_mask(seed)) == ref)
++
 +    print("5. NaN safety (every query row keeps >= 1 finite key)")
 +    rnd = make_modifier(m1, L_v=L_v, L_a=L_a)
++    cross = make_modifier(c1, L_v=L_v, L_a=L_a)
 +    both_ok = True
-+    for name, mod in (("early", early), ("random", rnd)):
++    for name, mod in (("early", early), ("random", rnd), ("random_cross", cross)):
 +        for L in range(NUM_LAYERS):
 +            out = apply(mod, L, L_total)
 +            if not torch.isfinite(out).any(dim=-1).all().item():
@@ -5443,7 +5649,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +            if not torch.isfinite(torch.softmax(out.float(), dim=-1)).all().item():
 +                both_ok = False
 +                print(f"       {name} layer {L}: softmax produced NaN")
-+    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, both modes", both_ok)
++    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, all modes", both_ok)
 +
 +    print("6. evaluation copy is byte-identical")
 +    train_copy = HERE / "fusion_mask.py"
@@ -5459,7 +5665,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/train.py b/train/train.py
 --- a/train/train.py	2026-01-05 08:43:59
-+++ b/train/train.py	2026-11-30 15:37:42
++++ b/train/train.py	2026-12-01 14:34:53
 @@ -23,7 +23,7 @@
  from torch.utils.tensorboard import SummaryWriter
  import wandb
@@ -5747,10 +5953,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +
 +    # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward
 +    # time and is NOT stored in the checkpoint: evaluate with the same --fusion settings.
-+    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random"],
++    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"],
 +                        help="dense: native connectivity (default). early: the first --fusion_layers layers keep "
 +                             "cross-expert attention, deeper layers keep only within-expert attention. random: "
-+                             "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed).")
++                             "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed). random_cross: the cross-only control of Appendix F.2, 30 of each query expert's 60 cross-expert blocks removed at random (--random_seed), within-expert blocks kept.")
 +    parser.add_argument("--fusion_layers", type=int, default=15,
 +                        help="early: number of layers that keep the native connectivity (15 of 30 = early-half fusion).")
 +    parser.add_argument("--random_seed", type=int, default=42,

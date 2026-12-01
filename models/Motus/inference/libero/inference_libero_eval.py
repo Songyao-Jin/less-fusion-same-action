@@ -94,7 +94,7 @@ class InferenceArgs:
     # ---- expert-connectivity sparsification (MUST reproduce the mask the checkpoint trained with) ----
     # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged
     # model and the comparison is void. The mask is applied at forward time, not stored in the weights.
-    fusion: str = "dense"                    # dense | early | random
+    fusion: str = "dense"                    # dense | early | random | random_cross
     fusion_layers: int = 15                  # early: layers >= fusion_layers keep only within-expert attention
     random_seed: int = 42                    # random: seed of the mask
     # ---- misc ----
@@ -156,7 +156,7 @@ def install_fusion(policy, args) -> dict:
     # attention.py reads MOTUS_FUSION_MASK lazily at call time: setting it here (after the model is
     # built) still routes the trimodal joint self-attention to the eager path.
     os.environ["MOTUS_FUSION_MASK"] = "1"
-    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"random(seed={args.random_seed})"
+    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"{args.fusion}(seed={args.random_seed})"
     print(f"Fusion: {desc}  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
     return {"fusion": args.fusion, "fusion_layers": args.fusion_layers, "random_seed": args.random_seed,
             "fusion_L_v": L_v, "fusion_L_a": L_a}

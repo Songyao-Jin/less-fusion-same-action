@@ -25,7 +25,7 @@ CLI:
       --vlm-path /path/to/Qwen3-VL-2B-Instruct \\
       --test-num 100 \\
       --seed 42 \\
-      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42]
+      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
 
 Behaviour:
   - Skips any (task_config, task_name) already present in <output_dir>/results.jsonl
@@ -81,7 +81,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--policy-name", default="Motus")
     # Expert-connectivity sparsification at eval: MUST match what the checkpoint was trained with
     # (the mask is applied at forward time, not stored in the weights). Same flags as train/train.py.
-    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random"])
+    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"])
     p.add_argument("--fusion_layers", type=int, default=15, help="early: layers >= this keep only within-expert attention")
     p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
     return p.parse_args()

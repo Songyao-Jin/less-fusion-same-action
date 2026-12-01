@@ -19,7 +19,7 @@ documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream 
 | `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
 | `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
 | `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
-| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random}.yaml` | The paper's arms |
+| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random,_random_cross}.yaml` | The paper's arms (and the cross-only random control of Appendix F.2) |
 | `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
 | `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
 | `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
@@ -38,6 +38,7 @@ within-expert attention, the six off-diagonal ones are cross-expert attention.
 | Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the 6 cross-expert blocks of layers N–29 |
 | Early-half fusion (N = 15, the paper's setting) | `--fusion early --fusion_layers 15` | the same blocks of layers 15–29 (90 blocks) |
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
+| Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
 
 The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
 through `paths_config.yml`, `inference/libero/inference_libero_eval.py` through `--args.fusion ...`). The mask lives
@@ -84,11 +85,15 @@ names below.
 bash scripts/less_fusion/train_libero.sh dense  libero_dense
 bash scripts/less_fusion/train_libero.sh early  libero_early15
 bash scripts/less_fusion/train_libero.sh random libero_random
+bash scripts/less_fusion/train_libero.sh random_cross libero_random_cross   # the cross-only control of Appendix F.2 (Table 22)
 ```
 
 The 15k dense checkpoint is released as
 [`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
-set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run.
+set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run. The cross-only
+random arm of Table 22 is released as
+[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross)
+(evaluate it with `--args.fusion random_cross --args.random_seed 42`).
 
 ## Evaluation
 
@@ -117,6 +122,9 @@ The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on t
 MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new \
     --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"
 ```
+
+`--extra-args` carries the arm's pattern: `--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`
+or `--args.fusion random_cross --args.random_seed 42`; omit it for a dense checkpoint.
 
 ## Tests
 

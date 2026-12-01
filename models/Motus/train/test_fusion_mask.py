@@ -10,7 +10,9 @@
      the bug it guards against.
   4. random: 45/90 blocks per expert, <= 2 per (layer, expert) row, deterministic, seed-dependent; the seed-42
      and seed-7 masks are pinned by hash as generator references.
-  5. No query row is entirely -inf and softmax has no NaN, in either mode, on all 30 layers.
+  4b. random_cross (Appendix F.2): 30 of each expert's 60 cross-expert blocks, within-expert blocks never removed,
+     90 blocks in total = the early-half budget; seed-42 and seed-7 masks pinned by hash.
+  5. No query row is entirely -inf and softmax has no NaN, in any mode, on all 30 layers.
   6. The hook records the observed sequence length on the module it ran on.
   7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
 """
@@ -28,7 +30,7 @@ sys.path.insert(0, str(HERE))
 
 from fusion_mask import (  # noqa: E402
     K_MODES, NUM_LAYERS, Q_EXPERTS, SELF_REGION,
-    build_early_cell_mask, build_random_cell_mask, make_modifier, layout_from_config,
+    build_early_cell_mask, build_random_cell_mask, build_random_cross_cell_mask, make_modifier, layout_from_config,
 )
 
 ROBOTWIN_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 2, "video_height": 384, "video_width": 320}
@@ -39,6 +41,11 @@ FUSION_LAYERS, SEED = 15, 42
 REFERENCE_HASHES = {
     42: "dc444ea37538d4df80272378641e8384751a87edf6a0e24d55b1c4d7a3f8616f",
     7: "2445ff4d82c74121da851a600ab3eb5b28dcfb9e52032f2a29f5956c131beb0f",
+}
+# random_cross: seed 42 is the mask of the paper's Appendix F.2 arm; seed 7 a second pinned reference.
+REFERENCE_HASHES_CROSS = {
+    42: "f5bd95a931fb999667cbaf98e62aca7b92c6deeedfe6baf777107c66a63c6c62",
+    7: "c721ba409df30c8a53eb28062366ee51685c73bf9b2e9c104ffbf460cd99c52c",
 }
 
 
@@ -116,10 +123,23 @@ def main() -> None:
         ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
                     mask_hash(build_random_cell_mask(seed)) == ref)
 
+    print(f"4b. random_cross seed={SEED}")
+    c1, c2, c3 = build_random_cross_cell_mask(SEED), build_random_cross_cell_mask(SEED), build_random_cross_cell_mask(SEED + 1)
+    per_cross = {q: sum(1 for L in range(NUM_LAYERS) for k in K_MODES if c1[(L, q, k)]) for q in Q_EXPERTS}
+    ok &= check(f"per-expert removed {per_cross} == 30/60 cross-expert blocks each (90 total = early-half budget)",
+                all(v == 30 for v in per_cross.values()))
+    ok &= check("no within-expert block removed",
+                not any(c1[(L, q, SELF_REGION[q])] for L in range(NUM_LAYERS) for q in Q_EXPERTS))
+    ok &= check("same seed -> identical mask; different seed -> different mask", c1 == c2 and c1 != c3)
+    for seed, ref in REFERENCE_HASHES_CROSS.items():
+        ok &= check(f"seed {seed} reproduces the pinned reference mask (hash {ref[:12]}...)",
+                    mask_hash(build_random_cross_cell_mask(seed)) == ref)
+
     print("5. NaN safety (every query row keeps >= 1 finite key)")
     rnd = make_modifier(m1, L_v=L_v, L_a=L_a)
+    cross = make_modifier(c1, L_v=L_v, L_a=L_a)
     both_ok = True
-    for name, mod in (("early", early), ("random", rnd)):
+    for name, mod in (("early", early), ("random", rnd), ("random_cross", cross)):
         for L in range(NUM_LAYERS):
             out = apply(mod, L, L_total)
             if not torch.isfinite(out).any(dim=-1).all().item():
@@ -128,7 +148,7 @@ def main() -> None:
             if not torch.isfinite(torch.softmax(out.float(), dim=-1)).all().item():
                 both_ok = False
                 print(f"       {name} layer {L}: softmax produced NaN")
-    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, both modes", both_ok)
+    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, all modes", both_ok)
 
     print("6. evaluation copy is byte-identical")
     train_copy = HERE / "fusion_mask.py"
