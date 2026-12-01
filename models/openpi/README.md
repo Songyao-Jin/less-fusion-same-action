@@ -89,6 +89,10 @@ INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/
 INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/less_fusion/train_robotwin.sh random pi05_robotwin_random
 ```
 
+The Dense reference is released as
+[`Songyao-Jin/less-fusion-pi05-robotwin-dense`](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense): download it
+(`huggingface_hub.snapshot_download`) and pass that directory as `INIT` to train the sparse arms without the dense run.
+
 ### LIBERO
 
 Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from it and run 30k steps of the

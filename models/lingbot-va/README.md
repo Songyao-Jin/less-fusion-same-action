@@ -97,7 +97,9 @@ One run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GP
 steps, the same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long: Dense is the released
 `lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on `libero-long-lerobot`.
 Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's data, and the sparse
-arms start from that run's 4k checkpoint:
+arms start from that run's 4k checkpoint. The three dense references are released as
+[`Songyao-Jin/less-fusion-lingbot-va-libero-{spatial,object,goal}-dense`](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77):
+download one and pass the directory (it holds `transformer/`) as `LINGBOT_INIT` to skip the dense run.
 
 ```bash
 # Spatial, Object, Goal: dense reference, then the sparse arms from its 4k checkpoint

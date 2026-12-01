@@ -1,7 +1,7 @@
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-05-12 11:51:34
-+++ b/README.md	2026-11-30 22:33:01
-@@ -1,46 +1,160 @@
++++ b/README.md	2026-12-01 01:04:50
+@@ -1,46 +1,164 @@
 -# openpi
 -This is the openpi fork repo for running RoboCasa benchmark experiments. This fork is based on the original [openpi code](https://github.com/Physical-Intelligence/openpi) from the Physical Intelligence team.
 +# π0.5 (openpi) with sparsified expert connectivity
@@ -102,6 +102,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -cd openpi
 -pip install -e .
 -pip install -e packages/openpi-client/
++
++The Dense reference is released as
++[`Songyao-Jin/less-fusion-pi05-robotwin-dense`](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense): download it
++(`huggingface_hub.snapshot_download`) and pass that directory as `INIT` to train the sparse arms without the dense run.
 +
 +### LIBERO
 +

@@ -86,6 +86,10 @@ bash scripts/less_fusion/train_libero.sh early  libero_early15
 bash scripts/less_fusion/train_libero.sh random libero_random
 ```
 
+The 15k dense checkpoint is released as
+[`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
+set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run.
+
 ## Evaluation
 
 Both evaluators print the installed mask and check after the first evaluated task that the hook fired with the

@@ -94,6 +94,10 @@ HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/04000
     bash scripts/less_fusion/train_libero.sh random
 ```
 
+The dense 40k checkpoint is released as
+[`Songyao-Jin/less-fusion-internvla-a1-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense);
+`PRETRAINED_PATH=Songyao-Jin/less-fusion-internvla-a1-libero-dense` starts the sparse arms from it without the dense run.
+
 ### Checkpoints
 
 Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,

@@ -19,8 +19,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-11-30 16:54:20
-@@ -1,201 +1,120 @@
++++ b/README.md	2026-12-01 01:04:50
+@@ -1,201 +1,124 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
@@ -219,43 +219,46 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -    checkpoint_path: "./pretrained_models/Qwen3-VL-2B-Instruct"
 -    config_path: "./pretrained_models/Qwen3-VL-2B-Instruct"
 -```
-+## Evaluation
++The 15k dense checkpoint is released as
++[`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
++set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run.
  
 -## Data Format
++## Evaluation
+ 
+-Motus supports three types of datasets with specific directory structures for optimal training and inference.
 +Both evaluators print the installed mask and check after the first evaluated task that the hook fired with the
 +expected sequence layout.
  
--Motus supports three types of datasets with specific directory structures for optimal training and inference.
-+### RoboTwin 2.0
- 
 -**📖 See detailed guide:** [**Data Format Guide**](DATA_FORMAT.md)
-+Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
-+`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
-+`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
++### RoboTwin 2.0
  
 -**Quick Overview:**
 -- **RoboTwin 2.0**: Simulation data with clean/randomized splits
 -- **Real-World**: AC-One, Aloha-Agilex-2 robot data
-+```bash
-+bash inference/robotwin/Motus/eval_pool_v2.sh
-+```
++Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
++`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
++`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
  
 -**Data Conversion Tools:**
 -- [RoboTwin Dataset Converter](data/robotwin2/robotwin_data_convert/README.md)
 -- [Multi-Camera Concatenation](data/utils/multi_camera_concat.py)
++```bash
++bash inference/robotwin/Motus/eval_pool_v2.sh
++```
+ 
+-## Running Inference
 +The runner adds this repository to the path itself; nothing is copied into the RoboTwin checkout. 100 episodes per
 +task and setting (`demo_clean`, `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
  
--## Running Inference
-+### LIBERO
- 
 -**📖 See detailed guide:** [**Inference Guide**](INFERENCE.md)
-+The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training dependencies.
-+50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`:
++### LIBERO
  
 -- **RoboTwin 2.0**: [Evaluation Setup](inference/robotwin/Motus/README.md)
 -- **Real-World**: Minimal inference without robot environment
--
++The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training dependencies.
++50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`:
+ 
 -## Training
 -
 -Motus follows a **three-stage training pipeline**:

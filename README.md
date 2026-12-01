@@ -96,13 +96,14 @@ paper's numbers and the evaluation command.
 | InternVLA-A1 × RoboTwin 2.0 | [🤗 less-fusion-internvla-a1-robotwin-early14-deploy](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14-deploy) | The early-half arm (N = 14) with Und / Gen truncated to 14 layers: 2.30B parameters, evaluated without any fusion flag. The full early-half weights are [🤗 less-fusion-internvla-a1-robotwin-early14](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-robotwin-early14). |
 | LingBot-VA × RoboTwin 2.0 | [🤗 less-fusion-lingbot-va-robotwin-early15](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-robotwin-early15) | The early-half arm (N = 15). Serve it with `LINGBOT_STRUCTURAL_CUT=1` to drop the historical KV cache of layers ≥ 15; the weights are the same on both paths. |
 
-**Dense checkpoints we trained**, the dense references of the paper and the starting points of the sparse arms:
+**Dense checkpoints** for the benchmarks where upstream releases none, so that the sparse arms can be trained from the
+same starting points as in the paper without re-running the dense fine-tuning:
 π0.5 × RoboTwin 2.0 [🤗 less-fusion-pi05-robotwin-dense](https://huggingface.co/Songyao-Jin/less-fusion-pi05-robotwin-dense) ·
 InternVLA-A1 × LIBERO [🤗 less-fusion-internvla-a1-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense) ·
 Motus × LIBERO [🤗 less-fusion-motus-libero-dense](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense) ·
 LingBot-VA × LIBERO [🤗 Spatial](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-spatial-dense) / [🤗 Object](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-object-dense) / [🤗 Goal](https://huggingface.co/Songyao-Jin/less-fusion-lingbot-va-libero-goal-dense).
-
-The other dense references are the upstream releases: `pi05_libero` (`gs://openpi-assets/checkpoints/pi05_libero`),
+The policy READMEs show where each launcher takes them. For the other benchmarks the dense model is the upstream
+release: `pi05_libero` (`gs://openpi-assets/checkpoints/pi05_libero`),
 [InternVLA-A1-3B-RoboTwin](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin),
 [Motus_robotwin2](https://huggingface.co/motus-robotics/Motus_robotwin2),
 [lingbot-va-posttrain-robotwin](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) and
