@@ -247,16 +247,27 @@ class BaseModelConfig(abc.ABC):
             # Deployment build (Pi0Config.prefix_num_layers): a full checkpoint still carries the dropped PaliGemma
             # layers. Load non-strictly, refuse anything MISSING (that would be a layer left at its random
             # initialisation) and log what stayed on disk.
+            n_prefix = int(train_config.model.prefix_num_layers)
             missing, unexpected = safetensors.torch.load_model(model, weight_path, strict=False)
             if missing:
                 raise RuntimeError(
-                    f"prefix_num_layers={train_config.model.prefix_num_layers}: {len(missing)} parameters of the model "
-                    f"are not in {weight_path}, e.g. {sorted(missing)[:3]}"
+                    f"prefix_num_layers={n_prefix}: {len(missing)} parameters of the model are not in {weight_path}, "
+                    f"e.g. {sorted(missing)[:3]}"
                 )
-            logger.info(
-                "[deploy] PaliGemma text stack built with %d layers: %d tensors of the checkpoint are not part of this "
-                "model (dropped layers), e.g. %s", train_config.model.prefix_num_layers, len(unexpected), sorted(unexpected)[:2],
-            )
+            prefix = "paligemma_with_expert.paligemma.model.language_model.layers."
+            stray = [k for k in unexpected
+                     if not (k.startswith(prefix) and k[len(prefix):].split(".", 1)[0].isdigit()
+                             and int(k[len(prefix):].split(".", 1)[0]) >= n_prefix)]
+            if stray:
+                raise RuntimeError(
+                    f"prefix_num_layers={n_prefix}: {len(stray)} tensors of {weight_path} belong to no parameter of the "
+                    f"model and are not dropped PaliGemma text layers, e.g. {sorted(stray)[:3]}"
+                )
+            if unexpected:
+                logger.info(
+                    "[deploy] PaliGemma text stack built with %d layers: %d tensors of the checkpoint (text layers >= %d) "
+                    "are not loaded", n_prefix, len(unexpected), n_prefix,
+                )
         else:
             safetensors.torch.load_model(model, weight_path)
         return model

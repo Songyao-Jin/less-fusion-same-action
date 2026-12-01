@@ -13,8 +13,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-04-28 23:34:14
-+++ b/README.md	2026-11-30 21:49:41
-@@ -1,581 +1,187 @@
++++ b/README.md	2026-11-30 22:29:09
+@@ -1,581 +1,189 @@
 -<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
 +# LingBot-VA with sparsified expert connectivity
  
@@ -376,7 +376,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +Under early-layer fusion with N layers (`layer_cutoff = N`) the self-attention layers ≥ N attend only the current
 +chunk's own tokens, so their KV-cache pools, which hold the history of observed and generated frames and actions, are
 +never read. With `structural_cut` the server allocates no pool for those layers and stops the cache-writing passes
-+over observed frames before them; the layers attend their own keys and values, the same key set the mask leaves
++over observed frames and executed actions before them; the layers attend their own keys and values, the same key set the mask leaves
 +visible, so the actions are the same (up to one bf16 ulp of accumulation order once the history exceeds 2048 keys)
 +with half the historical KV cache and shorter cache-writing passes. The weights are unchanged: the released early-half
 +checkpoint serves both paths.
@@ -399,9 +399,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -
 -```bash
 -huggingface-cli download --repo-type dataset robbyant/robotwin-clean-and-aug-lerobot --local-dir /path/to/your/dataset
-+# in-process bench: the mask against the structural cut on the same checkpoint (one GPU, no simulator, 40 chunks)
-+python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15
++# equivalence: the mask against the structural cut in one process (replayed VAE / T5, math SDPA kernel; one GPU, no simulator)
 +python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_equiv --sides mask,struct --math-sdpa --chunks 8
++# latency and memory: one side per process, production kernels, 40 chunks
++python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_mask --sides mask
++python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_struct --sides struct
  ```
  
 -### Custom Dataset Preparation
@@ -1324,14 +1326,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 Binary files a/assets/teaser.mp4 and b/assets/teaser.mp4 differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
 --- a/deploy/bench.py	1969-12-31 16:00:00
-+++ b/deploy/bench.py	2026-11-30 21:57:27
-@@ -0,0 +1,297 @@
++++ b/deploy/bench.py	2026-11-30 22:37:15
+@@ -0,0 +1,298 @@
 +#!/usr/bin/env python
 +"""Deployment bench for LingBot-VA under early-layer fusion: the fusion mask vs the structural KV-cache cut.
 +
 +In-process, no websocket, no simulator. Drives VA_Server exactly as the RoboTwin client does: _reset(prompt), chunk 0
 +_infer(first observation), then per chunk _compute_kv_cache(key frames, state) + _infer. Observations are seeded
-+synthetic frames with the RoboTwin camera keys; the noise is seeded.
++synthetic frames under the config's camera keys and image size; the noise is seeded.
 +
 +Sides (same process, one after the other, the model freed in between):
 +  mask    the checkpoint as evaluated in the paper: layer_cutoff from transformer/config.json, additive -inf on the
@@ -1372,12 +1374,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +
 +REPO = Path(__file__).resolve().parents[1]
 +sys.path.insert(0, str(REPO / "wan_va"))
-+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 +
 +import wan_va_server as WS  # noqa: E402
 +from configs import VA_CONFIGS  # noqa: E402
 +
-+CAM_KEYS = ["observation.images.cam_high", "observation.images.cam_left_wrist", "observation.images.cam_right_wrist"]
 +INSTRUCTION = "Use the left arm to open the medium-sized rectangular microwave with textured top."
 +
 +
@@ -1389,11 +1389,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    return x / 2**20
 +
 +
-+def make_obs(rng, h, w, state_dim=14):
-+    o = {k: rng.randint(0, 256, (h, w, 3), dtype=np.uint8) for k in CAM_KEYS}
-+    o["observation.state"] = rng.randn(state_dim).astype(np.float32).tolist()
-+    o["task"] = INSTRUCTION
-+    return o
++def make_obs(rng, h, w, cam_keys):
++    """One observation as the server's _encode_obs reads it: an HxWx3 uint8 frame per camera key."""
++    return {k: rng.randint(0, 256, (h, w, 3), dtype=np.uint8) for k in cam_keys}
 +
 +
 +def build_server(ckpt: str, structural: bool, out_dir: str, config_name: str):
@@ -1402,7 +1400,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    cfg.local_rank = 0
 +    cfg.save_root = out_dir
 +    cfg.save_debug_pt = False
-+    # T5-XXL (~11 GB bf16) is only used at _reset; keeping it resident put the mask side at 42 GB on a 44 GB card.
++    # T5-XXL (~11 GB bf16) is only used at _reset; keeping it resident does not fit next to the transformer on a 48 GB card.
 +    # Offload VAE and T5 at load, then move only the VAEs back to the GPU after the prompt is encoded (run_side).
 +    cfg.enable_offload = True
 +    cfg.structural_cut = structural
@@ -1509,9 +1507,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    probe = KeyLenProbe(srv.transformer)
 +    rng = np.random.RandomState(args.seed)
 +    K = args.chunks
-+    # The client appends an observation every (action_per_frame // 4) executed steps, i.e. FOUR raw frames per latent
-+    # frame: 4 key frames on the first chunk (the initial frame is the other latent frame), 8 afterwards.
-+    obs_seq = [make_obs(rng, args.height, args.width) for _ in range(8 * K + 2)]
++    # The VAE compresses time 4x, so a chunk of frame_chunk_size latent frames takes 4 * frame_chunk_size raw frames;
++    # the first chunk takes 4 fewer because the initial observation is its first latent frame (RoboTwin: 4 then 8,
++    # LIBERO: 12 then 16).
++    per_chunk = 4 * cfg.frame_chunk_size
++    h, w = args.height or cfg.height, args.width or cfg.width
++    obs_seq = [make_obs(rng, h, w, list(cfg.obs_cam_keys)) for _ in range(per_chunk * K + 2)]
 +
 +    chunks = []
 +    torch.manual_seed(args.seed * 1000)
@@ -1521,7 +1522,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    log(f"[chunk 0] infer {t_inf:.0f} ms  action {np.asarray(action).shape}")
 +    oi = 1
 +    for c in range(1, K + 1):
-+        nkf = 4 if c == 1 else 8
++        nkf = per_chunk - (4 if c == 1 else 0)
 +        key_frames = obs_seq[oi:oi + nkf]
 +        oi += nkf
 +        probe.reset()
@@ -1581,11 +1582,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +def main():
 +    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 +    ap.add_argument("--ckpt", required=True, help="checkpoint dir with transformer/ (layer_cutoff set) + vae/ + text_encoder/ + tokenizer/")
-+    ap.add_argument("--config", default="robotwin", help="server config: robotwin | libero")
++    ap.add_argument("--config", default="robotwin", help="server config: robotwin | libero (camera keys, chunk sizes and image size come from it)")
 +    ap.add_argument("--sides", default="mask,struct", help="comma list of mask | struct | struct_full, run in this order")
 +    ap.add_argument("--chunks", type=int, default=40)
-+    ap.add_argument("--height", type=int, default=480)
-+    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--height", type=int, default=0, help="raw frame height (0 = the config's height)")
++    ap.add_argument("--width", type=int, default=0, help="raw frame width (0 = the config's width)")
 +    ap.add_argument("--seed", type=int, default=0)
 +    ap.add_argument("--out-dir", required=True)
 +    ap.add_argument("--tag", default="")
@@ -1595,6 +1596,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    if args.math_sdpa:
 +        torch.backends.cuda.enable_flash_sdp(False)
 +        torch.backends.cuda.enable_mem_efficient_sdp(False)
++        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
++            torch.backends.cuda.enable_cudnn_sdp(False)
 +        torch.backends.cuda.enable_math_sdp(True)
 +        log("[sdpa ] math kernel only on every side (equivalence mode, not for timing)")
 +    sides = [s for s in args.sides.split(",") if s]
@@ -1638,8 +1641,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
  
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/eval_pool_libero.sh b/scripts/less_fusion/eval_pool_libero.sh
 --- a/scripts/less_fusion/eval_pool_libero.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/eval_pool_libero.sh	2026-11-30 15:36:14
-@@ -0,0 +1,176 @@
++++ b/scripts/less_fusion/eval_pool_libero.sh	2026-11-30 22:29:08
+@@ -0,0 +1,182 @@
 +#!/bin/bash
 +# LingBot-VA x LIBERO evaluation pool (the paper's LIBERO numbers): one resident policy server per GPU
 +# (wan_va/wan_va_server.py, config libero_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of LIBERO clients
@@ -1652,7 +1655,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +#        benchmark: libero_spatial | libero_object | libero_goal | libero_10 (= LIBERO-Long)
 +# env:   GPUS (default 0,1,2,3,4,5,6,7), PY (python of the environment running server and client; default python),
 +#        OUT_TAG (label of the output dir, default <benchmark>), TASK_LIST ("3 7": only these task indices, e.g. to
-+#        split a benchmark across hosts), START_PORT (29556), MASTER_PORT (29661), RESUME_DIR
++#        split a benchmark across hosts), START_PORT (29556), MASTER_PORT (29661), RESUME_DIR,
++#        LINGBOT_STRUCTURAL_CUT=1 (deployment path of an early-layer fusion checkpoint: no KV pools for layers >= layer_cutoff)
 +# Two instances can share a host when they get disjoint GPUS, START_PORT/MASTER_PORT ranges and OUT_TAGs.
 +# The checkpoint dir needs transformer/ + vae/ + text_encoder/ + tokenizer/ (the last three can be symlinks to the released
 +# checkpoint). The fusion pattern is restored from transformer/config.json (layer_cutoff / pruning_mode / random_seed).
@@ -1698,12 +1702,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +fi
 +QUEUE=("${PENDING[@]}")
 +FUSION_INFO=$("$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('layer_cutoff=%s pruning_mode=%s random_seed=%s' % (c.get('layer_cutoff'), c.get('pruning_mode','none'), c.get('random_seed')))" "$LINGBOT_EVAL_CKPT/transformer/config.json")
++if [ "${LINGBOT_STRUCTURAL_CUT:-0}" = 1 ]; then
++    "$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get('layer_cutoff') is not None else 1)" "$LINGBOT_EVAL_CKPT/transformer/config.json" \
++        || { echo "LINGBOT_STRUCTURAL_CUT=1 needs an early-layer fusion checkpoint (layer_cutoff in transformer/config.json); $LINGBOT_EVAL_CKPT has none"; exit 1; }
++fi
 +{
 +    echo "=== RUN_INFO (LIBERO evaluation pool) ==="
 +    echo "time_start : $(date '+%Y-%m-%d %H:%M:%S')"
 +    echo "mode       : $MODE"
 +    echo "checkpoint : $LINGBOT_EVAL_CKPT"
 +    echo "fusion     : $FUSION_INFO   (from transformer/config.json, restored by the server)"
++    echo "structural_cut: ${LINGBOT_STRUCTURAL_CUT:-0}   (LINGBOT_STRUCTURAL_CUT; 1 = deployment path, KV pools only below layer_cutoff)"
 +    echo "benchmark  : $BENCHMARK   test_num: $TEST_NUM   pending tasks: ${PENDING[*]:-none}"
 +    echo "out_dir    : $OUT_DIR"
 +} | tee -a "$OUT_DIR/RUN_INFO.txt"
@@ -1818,8 +1827,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +echo "DONE: $OUT_DIR/SUMMARY.txt"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/scripts/less_fusion/eval_pool_robotwin.sh b/scripts/less_fusion/eval_pool_robotwin.sh
 --- a/scripts/less_fusion/eval_pool_robotwin.sh	1969-12-31 16:00:00
-+++ b/scripts/less_fusion/eval_pool_robotwin.sh	2026-11-30 15:36:14
-@@ -0,0 +1,166 @@
++++ b/scripts/less_fusion/eval_pool_robotwin.sh	2026-11-30 22:29:08
+@@ -0,0 +1,172 @@
 +#!/bin/bash
 +# LingBot-VA x RoboTwin 2.0 evaluation pool (the paper's RoboTwin numbers): one resident policy server per GPU
 +# (wan_va/wan_va_server.py, config robotwin_fusion_eval, checkpoint from LINGBOT_EVAL_CKPT) and a pool of RoboTwin
@@ -1831,7 +1840,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +#        bash scripts/less_fusion/eval_pool_robotwin.sh [test_num=100] [seed=0] [resume_dir]
 +# env:   GPUS (default 0,1,2,3,4,5,6,7), TASK_CONFIG (demo_clean | demo_randomized, default demo_clean),
 +#        RESULT_PREFIX (default results_<TASK_CONFIG>), PY (python of the environment running server and client; default
-+#        python), START_PORT (29556), MASTER_PORT (29661), CLIENT_TIMEOUT (seconds per task, default 14400)
++#        python), START_PORT (29556), MASTER_PORT (29661), CLIENT_TIMEOUT (seconds per task, default 14400),
++#        LINGBOT_STRUCTURAL_CUT=1 (deployment path of an early-layer fusion checkpoint: no KV pools for layers >= layer_cutoff)
 +# The checkpoint dir needs transformer/ + vae/ + text_encoder/ + tokenizer/ (the last three can be symlinks to the released
 +# checkpoint). The fusion pattern is restored from transformer/config.json (layer_cutoff / pruning_mode / random_seed).
 +# Results land under the RoboTwin checkout (the client chdirs there): <ROBOTWIN_ROOT>/<RESULT_PREFIX>_<timestamp>/ with
@@ -1865,12 +1875,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +fi
 +mkdir -p "$RESULT_DIR" logs visualization
 +FUSION_INFO=$("$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('layer_cutoff=%s pruning_mode=%s random_seed=%s' % (c.get('layer_cutoff'), c.get('pruning_mode','none'), c.get('random_seed')))" "$LINGBOT_EVAL_CKPT/transformer/config.json")
++if [ "${LINGBOT_STRUCTURAL_CUT:-0}" = 1 ]; then
++    "$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get('layer_cutoff') is not None else 1)" "$LINGBOT_EVAL_CKPT/transformer/config.json" \
++        || { echo "LINGBOT_STRUCTURAL_CUT=1 needs an early-layer fusion checkpoint (layer_cutoff in transformer/config.json); $LINGBOT_EVAL_CKPT has none"; exit 1; }
++fi
 +{
 +    echo "=== RUN_INFO (RoboTwin 2.0 evaluation pool) ==="
 +    echo "time_start   : $(date '+%Y-%m-%d %H:%M:%S')"
 +    echo "mode         : $RUN_MODE"
 +    echo "checkpoint   : $LINGBOT_EVAL_CKPT"
 +    echo "fusion       : $FUSION_INFO   (from transformer/config.json, restored by the server)"
++    echo "structural_cut: ${LINGBOT_STRUCTURAL_CUT:-0}   (LINGBOT_STRUCTURAL_CUT; 1 = deployment path, KV pools only below layer_cutoff)"
 +    echo "task_config  : $TASK_CONFIG"
 +    echo "test_num     : $TEST_NUM"
 +    echo "rollout_seed : $SEED   (RoboTwin rollout seed, not the mask seed above)"
@@ -2395,8 +2410,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_structural_cut.py b/tests/test_structural_cut.py
 --- a/tests/test_structural_cut.py	1969-12-31 16:00:00
-+++ b/tests/test_structural_cut.py	2026-11-30 21:49:05
-@@ -0,0 +1,105 @@
++++ b/tests/test_structural_cut.py	2026-11-30 22:29:09
+@@ -0,0 +1,146 @@
 +"""CPU checks for the structural KV-cache cut of LingBot-VA (deployment under early-layer fusion; no data, no GPU).
 +
 +    python tests/test_structural_cut.py
@@ -2407,6 +2422,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +     structural_skip_cache_write=False it runs every block. The pools of layers < cutoff are written either way.
 +  4. A prediction pass (update_cache=1) runs the cut layers without a pool: no error, no "attention called without a
 +     KV cache" warning, finite output. clear_pred_cache / clear_cache tolerate the missing pools.
++  5. Same outputs as the mask: with identical weights, a model with pools everywhere (layers >= cutoff masked to the
++     current chunk) and the structural model agree on a write / denoise / predict / clear / write / predict sequence
++     in both the video and the action path.
 +"""
 +import os
 +import sys
@@ -2432,10 +2450,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +    return WanTransformer3DModel(**args).eval()
 +
 +
-+def inputs():
-+    torch.manual_seed(0)
-+    grid = torch.stack([torch.zeros(L), torch.arange(L) // 2, torch.arange(L) % 2]).long()[None]   # [B, 3, L]
++def inputs(frame=0, seed=0):
++    """Video-path input: one latent frame with frame index `frame` (4 tokens)."""
++    torch.manual_seed(seed)
++    grid = torch.stack([torch.full((L,), float(frame)), torch.arange(L) // 2, torch.arange(L) % 2]).long()[None]   # [B, 3, L]
 +    return {"noisy_latents": torch.randn(B, 48, F, H, W), "timesteps": torch.full((B, F), 500.0),
++            "text_emb": torch.randn(B, TXT, 16), "grid_id": grid}
++
++
++A = 2   # action tokens per call
++
++
++def action_inputs(frame=0, seed=0):
++    """Action-path input: A action tokens (action_mode=True: [B, action_dim, A, 1, 1], one token per frame slot)."""
++    torch.manual_seed(seed)
++    grid = torch.stack([torch.full((A,), float(frame)), torch.zeros(A), torch.zeros(A)]).long()[None]
++    return {"noisy_latents": torch.randn(B, 30, A, 1, 1), "timesteps": torch.full((B, A), 300.0),
 +            "text_emb": torch.randn(B, TXT, 16), "grid_id": grid}
 +
 +
@@ -2497,6 +2527,32 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +    model.clear_cache("pos")
 +    print("4. update_cache=1 runs layers >= cutoff without a pool: no error, no '[fusion]' warning, finite output; "
 +          "clear_pred_cache / clear_cache fine ✓")
++
++    # 5. same outputs as the mask (identical weights, fp32)
++    torch.manual_seed(1)
++    mask_m = build(structural_cut=False)
++    struct_m = build(structural_cut=True)
++    struct_m.load_state_dict(mask_m.state_dict())
++    outs = {}
++    for name, m in (("mask", mask_m), ("struct", struct_m)):
++        m.create_empty_cache("pos", attn_window=4, latent_token_per_chunk=L, action_token_per_chunk=A,
++                             device=torch.device("cpu"), dtype=torch.float32, batch_size=B)
++        o = []
++        with torch.no_grad():
++            m(inputs(frame=0), update_cache=2, cache_name="pos")                                   # observed chunk 0
++            o.append(m(inputs(frame=1, seed=1), update_cache=0, cache_name="pos"))                 # a video denoising step
++            o.append(m(inputs(frame=1, seed=1), update_cache=1, cache_name="pos"))                 # the video prediction, kept
++            o.append(m(action_inputs(frame=1, seed=2), update_cache=0, cache_name="pos", action_mode=True))   # an action step
++            o.append(m(action_inputs(frame=1, seed=2), update_cache=1, cache_name="pos", action_mode=True))   # the action prediction
++            m.clear_pred_cache("pos")
++            m(inputs(frame=1, seed=3), update_cache=2, cache_name="pos")                           # observed chunk 1
++            m(action_inputs(frame=1, seed=4), update_cache=2, cache_name="pos", action_mode=True)  # executed actions
++            o.append(m(inputs(frame=2, seed=5), update_cache=1, cache_name="pos"))
++            o.append(m(action_inputs(frame=2, seed=6), update_cache=1, cache_name="pos", action_mode=True))
++        outs[name] = o
++    diffs = [float((a - b).abs().max()) for a, b in zip(outs["mask"], outs["struct"])]
++    assert max(diffs) < 1e-4, diffs
++    print(f"5. mask vs structural on the same weights, 6 video / action outputs: max |d| = {max(diffs):.1e} ✓")
 +    print("all checks passed")
 +
 +
@@ -2527,8 +2583,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
 +}
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wan_va/configs/less_fusion.py b/wan_va/configs/less_fusion.py
 --- a/wan_va/configs/less_fusion.py	1969-12-31 16:00:00
-+++ b/wan_va/configs/less_fusion.py	2026-11-30 21:15:16
-@@ -0,0 +1,96 @@
++++ b/wan_va/configs/less_fusion.py	2026-11-30 22:29:08
+@@ -0,0 +1,97 @@
 +"""Configs for the paper's LingBot-VA arms ("Less Fusion, Same Action") on RoboTwin 2.0 and LIBERO.
 +
 +Everything that changes between runs comes from environment variables, so one training config and one evaluation
@@ -2553,7 +2609,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
 +    LINGBOT_EVAL_CKPT     checkpoint dir with transformer/ + vae/ + text_encoder/ + tokenizer/                (required)
 +    LINGBOT_STRUCTURAL_CUT=1  deployment under early-layer fusion: an early (layer_cutoff) checkpoint is served without
 +                          the KV pools of layers >= layer_cutoff and with cache-writing passes stopped there (the same
-+                          actions as the mask, see deploy/README.md); refused for dense and random checkpoints
++                          actions as the mask, see README.md "Deployment under early-layer fusion"); refused for dense
++                          and random checkpoints
 +"""
 +import copy
 +import os
@@ -3121,7 +3178,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wan_va/modules/model.py b/wan_va/modules/model.py
 --- a/wan_va/modules/model.py	2026-04-28 23:34:14
-+++ b/wan_va/modules/model.py	2026-11-30 21:47:57
++++ b/wan_va/modules/model.py	2026-11-30 22:29:08
 @@ -1,5 +1,7 @@
  # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 +import logging
@@ -3718,13 +3775,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
                                 )
  
          for block in self.blocks:
-@@ -857,13 +1188,28 @@
+@@ -857,13 +1188,29 @@
              latent_time_steps, dtype=latent_hidden_states.dtype)
          timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
  
 -        for block in self.blocks:
-+        # structural_cut: a pass over OBSERVED frames (update_cache == 2, from VA_Server._compute_kv_cache) runs only
-+        # for its K/V writes (the caller discards the output) and blocks >= layer_cutoff own no KV pool. From there on
++        # structural_cut: a pass over OBSERVED frames or executed actions (update_cache == 2, from
++        # VA_Server._compute_kv_cache) runs only for its K/V writes (the caller discards the output) and blocks >=
++        # layer_cutoff own no KV pool. From there on
 +        # the pass changes nothing, so it stops before them: the caches, and therefore every later prediction, are the
 +        # same as running all blocks.
 +        stop_at = (self.config.layer_cutoff
@@ -3973,7 +4031,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          cmd = torch.tensor(
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wan_va/wan_va_server.py b/wan_va/wan_va_server.py
 --- a/wan_va/wan_va_server.py	2026-04-28 23:34:14
-+++ b/wan_va/wan_va_server.py	2026-11-30 21:15:16
++++ b/wan_va/wan_va_server.py	2026-11-30 22:33:14
 @@ -47,6 +47,7 @@
          self.dtype = job_config.param_dtype
          self.device = torch.device(f"cuda:{job_config.local_rank}")
@@ -3999,7 +4057,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
          shard_fn = shard_model
          self.transformer = _configure_model(model=self.transformer,
                                              shard_fn=shard_fn,
-@@ -562,8 +570,9 @@
+@@ -409,6 +417,10 @@
+                                             device=self.device,
+                                             batch_size = 2 if self.use_cfg else 1
+                                             )
++        if getattr(self.transformer, "structural_cut", False):
++            n_pools = sum(1 for b in self.transformer.blocks if b.attn1.attn_caches.get(self.cache_name) is not None)
++            logger.info(f"[structural_cut] KV pools allocated for {n_pools}/{len(self.transformer.blocks)} blocks "
++                        f"(layers >= {self.transformer.config.layer_cutoff} have none)")
+ 
+         self.action_mask = torch.zeros([self.job_config.action_dim]).bool()
+         self.action_mask[self.job_config.used_action_channel_ids] = True
+@@ -562,8 +574,9 @@
  
          actions[:, ~self.action_mask] *= 0
  
@@ -4011,7 +4080,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/wa
  
          actions = self.postprocess_action(actions)
          torch.cuda.empty_cache()
-@@ -572,7 +581,8 @@
+@@ -572,7 +585,8 @@
      def _compute_kv_cache(self, obs):
          ### optional async save obs for debug
          self.transformer.clear_pred_cache(self.cache_name)

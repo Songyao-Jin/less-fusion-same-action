@@ -133,19 +133,25 @@ def main() -> None:
     if args.dry_run:
         return
 
+    if out_dir.exists() and not out_dir.is_dir():
+        sys.exit(f"{out_dir} exists and is not a directory")
     if out_dir.exists() and any(out_dir.iterdir()):
         sys.exit(f"{out_dir} exists and is not empty")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for entry in src_dir.iterdir():
-        if entry.name == "model.safetensors":
+    # Serving needs model.safetensors and assets/ (normalization statistics). A training step directory also holds
+    # optimizer.pt (tens of GB) and metadata.pt (the training config with local paths); neither belongs in a
+    # deployment checkpoint, nor does a second *.safetensors file (e.g. the raw weights next to an EMA copy).
+    for entry in sorted(src_dir.iterdir()):
+        if entry.name == "model.safetensors" or entry.resolve() == out_dir.resolve():
             continue
-        if entry.suffix == ".safetensors":
-            print(f"[copy] skipping {entry.name} (only model.safetensors is part of the deployment checkpoint)")
-            continue
-        if entry.is_dir():
+        if entry.name == "assets" and entry.is_dir():
             shutil.copytree(entry, out_dir / entry.name, symlinks=True)
-        else:
+            print("[copy] assets/")
+        elif entry.is_file() and entry.suffix not in (".safetensors", ".pt", ".pth", ".bin", ".ckpt"):
             shutil.copy2(entry, out_dir / entry.name)
+            print(f"[copy] {entry.name}")
+        else:
+            print(f"[copy] skipping {entry.name} (not part of the deployment checkpoint)")
 
     out_weights = out_dir / "model.safetensors"
     expected = write_truncated(weights, out_weights, kept, header, metadata, data_start)

@@ -22,7 +22,8 @@ Evaluation:
     LINGBOT_EVAL_CKPT     checkpoint dir with transformer/ + vae/ + text_encoder/ + tokenizer/                (required)
     LINGBOT_STRUCTURAL_CUT=1  deployment under early-layer fusion: an early (layer_cutoff) checkpoint is served without
                           the KV pools of layers >= layer_cutoff and with cache-writing passes stopped there (the same
-                          actions as the mask, see deploy/README.md); refused for dense and random checkpoints
+                          actions as the mask, see README.md "Deployment under early-layer fusion"); refused for dense
+                          and random checkpoints
 """
 import copy
 import os

@@ -477,8 +477,8 @@ class PI0Pytorch(nn.Module):
         n_heads = attn0.config.num_attention_heads
         bsz, suf_len = suffix_embs.shape[0], suffix_embs.shape[1]
         per_layer = mask4d.dim() == 5
-        full_mask = mask4d[0] if per_layer else mask4d
-        self_mask = full_mask[:, :, :, -suf_len:]
+        if not per_layer:
+            full_mask, self_mask = mask4d, mask4d[:, :, :, -suf_len:]
 
         hidden = suffix_embs
         if attn0.q_proj.weight.dtype == torch.bfloat16:

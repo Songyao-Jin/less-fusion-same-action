@@ -45,9 +45,11 @@ if _COMMON_DIR not in sys.path:
 from a1_eval_utils import (  # noqa: E402
     build_policy_and_transforms,
     parse_task_pairs,
+    resolve_ckpt_dir,
 )
 from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
     FusionSpec,
+    check_spec_for_checkpoint,
     fusion_meta_fields,
     install_eval_mask,
     uninstall_eval_mask,
@@ -342,6 +344,7 @@ def main(args: InferenceArgs):
     if not args.ckpt_path:
         raise ValueError("Must provide --args.ckpt_path")
     spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)   # fails fast on a typo
+    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
 
     # ---- Run directory (fresh or resumed) ----
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

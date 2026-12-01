@@ -23,7 +23,7 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 | `robotwin/` | RoboTwin 2.0 evaluation adapter (`policy_pi05_ws`, a websocket client policy for RoboTwin's harness) |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
 | `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
-| `src/openpi/models/pi0_config.py` (`prefix_num_layers`), `src/openpi/models/model.py`, `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/policies/policy_config.py` | Deployment under early-layer fusion: the PaliGemma text stack built with N layers, the action expert at full depth with its layers ≥ N attending only the action tokens (`PI0Pytorch._expert_tower_structural`); the depth is read from the checkpoint's `structural_prune.json` or `PI05_PREFIX_LAYERS`; `sample_actions` split into a conditioning and a denoising stage |
+| `src/openpi/models/pi0_config.py` (`prefix_num_layers`), `src/openpi/models/model.py`, `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/models_pytorch/gemma_pytorch.py`, `src/openpi/policies/policy_config.py` | Deployment under early-layer fusion: the PaliGemma text stack built with N layers, the action expert at full depth with its layers ≥ N attending only the action tokens (`PI0Pytorch._expert_tower_structural`); the depth is read from the checkpoint's `structural_prune.json` or `PI05_PREFIX_LAYERS`; `sample_actions` split into a conditioning and a denoising stage |
 | `deploy/truncate_checkpoint.py`, `deploy/bench.py`, `tests/truncate_checkpoint_check.py` | Deployment checkpoint (pure Python), latency / memory bench and the equivalence gates against the masked full model |
 
 ## Fusion patterns: paper ↔ code

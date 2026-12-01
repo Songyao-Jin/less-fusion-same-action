@@ -10,7 +10,8 @@
 #        benchmark: libero_spatial | libero_object | libero_goal | libero_10 (= LIBERO-Long)
 # env:   GPUS (default 0,1,2,3,4,5,6,7), PY (python of the environment running server and client; default python),
 #        OUT_TAG (label of the output dir, default <benchmark>), TASK_LIST ("3 7": only these task indices, e.g. to
-#        split a benchmark across hosts), START_PORT (29556), MASTER_PORT (29661), RESUME_DIR
+#        split a benchmark across hosts), START_PORT (29556), MASTER_PORT (29661), RESUME_DIR,
+#        LINGBOT_STRUCTURAL_CUT=1 (deployment path of an early-layer fusion checkpoint: no KV pools for layers >= layer_cutoff)
 # Two instances can share a host when they get disjoint GPUS, START_PORT/MASTER_PORT ranges and OUT_TAGs.
 # The checkpoint dir needs transformer/ + vae/ + text_encoder/ + tokenizer/ (the last three can be symlinks to the released
 # checkpoint). The fusion pattern is restored from transformer/config.json (layer_cutoff / pruning_mode / random_seed).
@@ -56,12 +57,17 @@ if [ -n "${TASK_LIST:-}" ]; then
 fi
 QUEUE=("${PENDING[@]}")
 FUSION_INFO=$("$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('layer_cutoff=%s pruning_mode=%s random_seed=%s' % (c.get('layer_cutoff'), c.get('pruning_mode','none'), c.get('random_seed')))" "$LINGBOT_EVAL_CKPT/transformer/config.json")
+if [ "${LINGBOT_STRUCTURAL_CUT:-0}" = 1 ]; then
+    "$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get('layer_cutoff') is not None else 1)" "$LINGBOT_EVAL_CKPT/transformer/config.json" \
+        || { echo "LINGBOT_STRUCTURAL_CUT=1 needs an early-layer fusion checkpoint (layer_cutoff in transformer/config.json); $LINGBOT_EVAL_CKPT has none"; exit 1; }
+fi
 {
     echo "=== RUN_INFO (LIBERO evaluation pool) ==="
     echo "time_start : $(date '+%Y-%m-%d %H:%M:%S')"
     echo "mode       : $MODE"
     echo "checkpoint : $LINGBOT_EVAL_CKPT"
     echo "fusion     : $FUSION_INFO   (from transformer/config.json, restored by the server)"
+    echo "structural_cut: ${LINGBOT_STRUCTURAL_CUT:-0}   (LINGBOT_STRUCTURAL_CUT; 1 = deployment path, KV pools only below layer_cutoff)"
     echo "benchmark  : $BENCHMARK   test_num: $TEST_NUM   pending tasks: ${PENDING[*]:-none}"
     echo "out_dir    : $OUT_DIR"
 } | tee -a "$OUT_DIR/RUN_INFO.txt"

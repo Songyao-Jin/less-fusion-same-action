@@ -95,7 +95,7 @@ ASSUME_YES=0
 parse_new_flags() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --ckpt)          CKPT="$2"; shift 2 ;;
+            --ckpt)          CKPT="$2"; [[ -d "$CKPT" ]] && CKPT="$(cd "$CKPT" && pwd)"; shift 2 ;;   # workers chdir: keep it absolute
             --fusion)
                 FUSION="$2"
                 case "$FUSION" in
@@ -165,7 +165,10 @@ if [[ "${SUBCMD}" == "new" ]]; then
     python3 - "$PARENT" "$CKPT" "$FUSION" "$FUSION_LAYERS" "$RANDOM_SEED" "$TEST_NUM" \
         "${CONFIG_LIST[*]}" "${TASK_INDICES_STR}" "${TAG}" <<'PY'
 import json, sys
+import os
 parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag = sys.argv[1:10]
+cfg_path = os.path.join(ckpt, "config.json")
+structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
 meta = {
     "meta_version": 3,
     "tag": tag,
@@ -176,7 +179,10 @@ meta = {
     "test_num": int(tn),
     "task_configs": cfgs.split(),
     "task_indices": [int(i) for i in idxs.split()],
+    "structural_backbone_layers": structural or None,   # deployment checkpoint: early-layer fusion built in, no mask
 }
+if structural:
+    print(f"[deploy] checkpoint keeps {structural} Und/Gen layers: early-layer fusion with N = {structural} is built in, no mask is installed")
 with open(f"{parent}/run_meta.json", "w") as f:
     json.dump(meta, f, indent=2)
 PY

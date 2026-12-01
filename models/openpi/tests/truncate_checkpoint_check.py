@@ -4,7 +4,8 @@
 
   1. PaliGemma text layers >= N are removed, every other tensor (expert, SigLIP, projections) is kept byte for byte
      with its dtype and shape, data offsets stay contiguous and the file size matches the header.
-  2. structural_prune.json carries prefix_num_layers = N; assets/ is copied; other *.safetensors files are not.
+  2. structural_prune.json carries prefix_num_layers = N; assets/ is copied; other *.safetensors files, optimizer.pt
+     and metadata.pt are not.
   3. An already-truncated directory and an N outside [1, depth-1] are refused.
 """
 import json
@@ -57,6 +58,8 @@ def synthetic_checkpoint(root: Path) -> dict:
     (root / "assets").mkdir()
     (root / "assets" / "norm_stats.json").write_text("{}")
     (root / "model_raw.safetensors").write_bytes(b"\x08" + b"\x00" * 7 + b"{}      ")
+    (root / "optimizer.pt").write_bytes(b"\x00" * 16)
+    (root / "metadata.pt").write_bytes(b"\x00" * 16)
     return {k: v[2] for k, v in tensors.items()}
 
 
@@ -100,7 +103,8 @@ def main():
         marker = json.loads((dst / tc.MARKER).read_text())
         assert marker["prefix_num_layers"] == N, marker
         assert (dst / "assets" / "norm_stats.json").exists() and not (dst / "model_raw.safetensors").exists()
-        print(f"2. {tc.MARKER} prefix_num_layers={N}; assets/ copied; model_raw.safetensors skipped ✓")
+        assert not (dst / "optimizer.pt").exists() and not (dst / "metadata.pt").exists()
+        print(f"2. {tc.MARKER} prefix_num_layers={N}; assets/ copied; model_raw.safetensors / optimizer.pt / metadata.pt skipped ✓")
 
         run([dst, tmp / "again", "--layers", 1], expect_ok=False)
         run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)

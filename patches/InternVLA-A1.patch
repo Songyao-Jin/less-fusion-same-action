@@ -456,8 +456,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/LI
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 21:30:30
-@@ -1,153 +1,173 @@
++++ b/README.md	2026-11-30 22:37:15
+@@ -1,153 +1,175 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
@@ -727,9 +727,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
  
 -## Contact
 -If you have any questions, feel free to submit GitHub issues or email jiazeng.ai@gmail.com.
-+The full checkpoint stays the one to fine-tune or to evaluate under the mask; the deployment checkpoint is inference
++The full checkpoint stays the one to fine-tune, to evaluate under the mask or to decode images with
++(`decode_image` needs the full Gen tower and is refused on a truncated build); the deployment checkpoint is inference
 +only (the joint training forward refuses it). N is not tied to 14: a checkpoint trained with another `--fusion_layers`
-+is truncated at its own N.
++is truncated at its own N. The RoboTwin pool passes `--ckpt` to workers that change directory, so give it an absolute
++path or a Hugging Face repo id.
  
 -## Acknowledgments
 +## Tests
@@ -903,8 +905,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
 --- a/deploy/bench.py	1969-12-31 16:00:00
-+++ b/deploy/bench.py	2026-11-30 21:24:08
-@@ -0,0 +1,516 @@
++++ b/deploy/bench.py	2026-11-30 22:37:15
+@@ -0,0 +1,515 @@
 +#!/usr/bin/env python
 +"""Deployment bench for InternVLA-A1 under early-layer fusion: accounting, memory, latency and action dumps.
 +
@@ -940,7 +942,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +import time
 +from pathlib import Path
 +
-+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 +os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 +
 +import numpy as np
@@ -1423,8 +1424,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/check_equivalence.py b/deploy/check_equivalence.py
 --- a/deploy/check_equivalence.py	1969-12-31 16:00:00
-+++ b/deploy/check_equivalence.py	2026-11-30 21:24:08
-@@ -0,0 +1,234 @@
++++ b/deploy/check_equivalence.py	2026-11-30 22:37:15
+@@ -0,0 +1,238 @@
 +#!/usr/bin/env python
 +"""Equivalence gates for the InternVLA-A1 deployment under early-layer fusion (one GPU, no simulator).
 +
@@ -1521,9 +1522,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    return worst, exact, worst <= atol
 +
 +
-+def free(*objs):
-+    for o in objs:
-+        del o
++def release():
++    """Call after the caller has dropped its own references (a helper cannot delete its caller's locals)."""
 +    gc.collect()
 +    torch.cuda.empty_cache()
 +
@@ -1561,6 +1561,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +
 +    # ------------------------------------------------------------------ gate A: HF path vs structural loop
 +    A, cfg = build(ck, 0)
++    if int(getattr(cfg, "backbone_num_layers", 0) or 0):
++        sys.exit(f"--ckpt must be the full checkpoint (this one has backbone_num_layers={cfg.backbone_num_layers}); "
++                 "pass the truncated one as --truncated")
 +    NL = len(A.model.qwen3_vl_with_expert.act_expert.layers)
 +    rep = EmbedReplay(A.model)
 +    probe = B.Probe(A, noise_for(cfg))
@@ -1596,7 +1599,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    csA = B.cache_stats(probe.pkv)
 +    print(f"[ref   ] masked full-depth: lengths {lengths}, cache layers={csA['layers']} bytes={B.mib(csA['bytes']):.1f} MiB", flush=True)
 +    FM.uninstall_eval_mask(A, install)
-+    free(A, probe, rep)
++    A = probe = rep = install = None
++    release()
 +
 +    S, cfgS = build(ck, N)
 +    accS = B.accounting(S, ck)
@@ -1633,7 +1637,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +        repS.start_replay(e_ref)
 +        a_mem = run_once(S, inputs)
 +        repS.stop_replay()
-+        free(S, probeS, repS)
++        S = probeS = repS = None
++        release()
 +        tk = U.resolve_ckpt_dir(args.truncated)
 +        T, cfgT = build(tk, 0)
 +        accT = B.accounting(T, tk)
@@ -1661,8 +1666,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/truncate_checkpoint.py b/deploy/truncate_checkpoint.py
 --- a/deploy/truncate_checkpoint.py	1969-12-31 16:00:00
-+++ b/deploy/truncate_checkpoint.py	2026-11-30 21:19:49
-@@ -0,0 +1,170 @@
++++ b/deploy/truncate_checkpoint.py	2026-11-30 22:37:15
+@@ -0,0 +1,176 @@
 +#!/usr/bin/env python
 +"""Write the deployment checkpoint of an InternVLA-A1 policy trained under early-layer fusion.
 +
@@ -1808,19 +1813,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    if args.dry_run:
 +        return
 +
++    if out_dir.exists() and not out_dir.is_dir():
++        sys.exit(f"{out_dir} exists and is not a directory")
 +    if out_dir.exists() and any(out_dir.iterdir()):
 +        sys.exit(f"{out_dir} exists and is not empty")
 +    out_dir.mkdir(parents=True, exist_ok=True)
-+    for entry in src_dir.iterdir():
-+        if entry.name in ("model.safetensors", "config.json"):
++    # Evaluation needs model.safetensors, config.json and stats.json. train_config.json is the training run's own
++    # record (local dataset and output paths) and the optimizer / training state of a lerobot checkpoint live next
++    # to pretrained_model/, so neither ends up in the deployment checkpoint.
++    for entry in sorted(src_dir.iterdir()):
++        if entry.name in ("model.safetensors", "config.json") or entry.resolve() == out_dir.resolve():
 +            continue
-+        if entry.suffix == ".safetensors":
-+            print(f"[copy] skipping {entry.name} (only model.safetensors is part of the deployment checkpoint)")
++        if entry.name == "train_config.json" or entry.suffix in (".safetensors", ".pt", ".pth", ".bin", ".ckpt"):
++            print(f"[copy] skipping {entry.name} (not part of the deployment checkpoint)")
 +            continue
 +        if entry.is_dir():
 +            shutil.copytree(entry, out_dir / entry.name, symlinks=True)
 +        else:
 +            shutil.copy2(entry, out_dir / entry.name)
++        print(f"[copy] {entry.name}")
 +    config["backbone_num_layers"] = layers
 +    (out_dir / "config.json").write_text(json.dumps(config, indent=4) + "\n")
 +
@@ -1897,8 +1908,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +`<suite>/NN_<task>/{success,failure}_<k>.mp4`.
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/eval_pool_libero.sh b/evaluation/LIBERO/eval_pool_libero.sh
 --- a/evaluation/LIBERO/eval_pool_libero.sh	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-11-30 02:39:00
-@@ -0,0 +1,470 @@
++++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-11-30 22:37:15
+@@ -0,0 +1,476 @@
 +#!/usr/bin/env bash
 +###############################################################################
 +# eval_pool_libero.sh -- per-task pool scheduler for the LIBERO evaluation of InternVLA-A1.
@@ -2002,7 +2013,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +parse_new_flags() {
 +    while [[ $# -gt 0 ]]; do
 +        case "$1" in
-+            --ckpt)          CKPT="$2"; shift 2 ;;
++            --ckpt)          CKPT="$2"; [[ -d "$CKPT" ]] && CKPT="$(cd "$CKPT" && pwd)"; shift 2 ;;
 +            --fusion)
 +                FUSION="$2"
 +                case "$FUSION" in
@@ -2083,7 +2094,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    python3 - "$PARENT" "$CKPT" "$FUSION" "$FUSION_LAYERS" "$RANDOM_SEED" "$TEST_NUM" \
 +        "${CONFIG_LIST[*]}" "${TASK_INDICES_STR}" "${TAG}" "${SAVE_VIDEOS}" "${EXTRA_ARGS}" "${LIBERO_ROOT}" <<'PY'
 +import json, sys
++import os
 +parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag, save_videos, extra_args, libero_root = sys.argv[1:13]
++cfg_path = os.path.join(ckpt, "config.json")
++structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
 +meta = {
 +    "meta_version": 3,
 +    "benchmark": "libero",
@@ -2098,7 +2112,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    "save_videos": bool(int(save_videos)),
 +    "extra_args": extra_args,
 +    "libero_root": libero_root,
++    "structural_backbone_layers": structural or None,   # deployment checkpoint: early-layer fusion built in, no mask
 +}
++if structural:
++    print(f"[deploy] checkpoint keeps {structural} Und/Gen layers: early-layer fusion with N = {structural} is built in, no mask is installed")
 +with open(f"{parent}/run_meta.json", "w") as f:
 +    json.dump(meta, f, indent=2)
 +PY
@@ -2371,8 +2388,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +fi
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/inference_libero_eval.py b/evaluation/LIBERO/inference_libero_eval.py
 --- a/evaluation/LIBERO/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 21:30:30
-@@ -0,0 +1,675 @@
++++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 22:37:15
+@@ -0,0 +1,679 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
@@ -2449,6 +2466,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +)
 +from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
 +    FusionSpec,
++    check_spec_for_checkpoint,
 +    check_sequence_lengths,
 +    fusion_meta_fields,
 +    install_eval_mask,
@@ -2763,7 +2781,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +        self.num_forwards += 1
 +        if (not self.lengths_checked) and self.install is not None and self.install.spec.active:
 +            observed = check_sequence_lengths(self.install)
-+            print(f"[fusion] sequence layout seen by the mask: {observed}", flush=True)
++            what = "sequence layout (deployment checkpoint, no mask)" if self.install.structural_layers else "sequence layout seen by the mask"
++            print(f"[fusion] {what}: {observed}", flush=True)
 +            self.lengths_checked = True
 +        chunk = postprocess_chunk(
 +            action_pred, self.unnormalize_fn, self.action_stats, self.action_dim,
@@ -2885,6 +2904,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +            raise ValueError(f"unknown suite {s!r} in task_configs (allowed: {sorted(MAX_STEPS)})")
 +
 +    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # fails fast on a typo, before the slow policy load
++
++    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
 +
 +    # ---- Run directory (fresh or resumed) ----
 +    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -3157,8 +3178,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/eval_pool.sh b/evaluation/RoboTwin/eval_pool.sh
 --- a/evaluation/RoboTwin/eval_pool.sh	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 15:36:14
-@@ -0,0 +1,436 @@
++++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 22:37:15
+@@ -0,0 +1,442 @@
 +#!/usr/bin/env bash
 +###############################################################################
 +# eval_pool.sh -- per-task pool scheduler for the RoboTwin 2.0 evaluation of InternVLA-A1.
@@ -3256,7 +3277,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +parse_new_flags() {
 +    while [[ $# -gt 0 ]]; do
 +        case "$1" in
-+            --ckpt)          CKPT="$2"; shift 2 ;;
++            --ckpt)          CKPT="$2"; [[ -d "$CKPT" ]] && CKPT="$(cd "$CKPT" && pwd)"; shift 2 ;;   # workers chdir: keep it absolute
 +            --fusion)
 +                FUSION="$2"
 +                case "$FUSION" in
@@ -3326,7 +3347,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    python3 - "$PARENT" "$CKPT" "$FUSION" "$FUSION_LAYERS" "$RANDOM_SEED" "$TEST_NUM" \
 +        "${CONFIG_LIST[*]}" "${TASK_INDICES_STR}" "${TAG}" <<'PY'
 +import json, sys
++import os
 +parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag = sys.argv[1:10]
++cfg_path = os.path.join(ckpt, "config.json")
++structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
 +meta = {
 +    "meta_version": 3,
 +    "tag": tag,
@@ -3337,7 +3361,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    "test_num": int(tn),
 +    "task_configs": cfgs.split(),
 +    "task_indices": [int(i) for i in idxs.split()],
++    "structural_backbone_layers": structural or None,   # deployment checkpoint: early-layer fusion built in, no mask
 +}
++if structural:
++    print(f"[deploy] checkpoint keeps {structural} Und/Gen layers: early-layer fusion with N = {structural} is built in, no mask is installed")
 +with open(f"{parent}/run_meta.json", "w") as f:
 +    json.dump(meta, f, indent=2)
 +PY
@@ -3597,8 +3624,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +fi
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/inference_full_eval.py b/evaluation/RoboTwin/inference_full_eval.py
 --- a/evaluation/RoboTwin/inference_full_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 21:30:30
-@@ -0,0 +1,479 @@
++++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 22:37:15
+@@ -0,0 +1,482 @@
 +#!/usr/bin/env python
 +"""RoboTwin 2.0 evaluation of InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
@@ -3646,9 +3673,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +from a1_eval_utils import (  # noqa: E402
 +    build_policy_and_transforms,
 +    parse_task_pairs,
++    resolve_ckpt_dir,
 +)
 +from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
 +    FusionSpec,
++    check_spec_for_checkpoint,
 +    fusion_meta_fields,
 +    install_eval_mask,
 +    uninstall_eval_mask,
@@ -3943,6 +3972,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    if not args.ckpt_path:
 +        raise ValueError("Must provide --args.ckpt_path")
 +    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)   # fails fast on a typo
++    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
 +
 +    # ---- Run directory (fresh or resumed) ----
 +    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -4332,8 +4362,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          """Validate and set up input/output features."""
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 21:15:16
-@@ -0,0 +1,442 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 22:37:15
+@@ -0,0 +1,466 @@
 +"""Sparsified expert connectivity for InternVLA-A1 ("Less Fusion, Same Action").
 +
 +InternVLA-A1 fuses three experts with one layer-aligned joint attention: at layer L the Act expert's queries read the
@@ -4702,6 +4732,35 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    return TrainingInstall(spec=spec, num_layers=num_layers, skip=skip, lengths=lengths)
 +
 +
++def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers) -> None:
++    if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
++        raise ValueError(
++            f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
++            f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
++            f"default dense flag, or early with fusion_layers = {n_backbone}"
++        )
++
++
++def backbone_layers_of(ckpt_dir) -> int:
++    """backbone_num_layers recorded in <ckpt_dir>/config.json: 0 for a full checkpoint, N for a deployment checkpoint."""
++    import json
++    import os
++
++    path = os.path.join(str(ckpt_dir), "config.json")
++    if not os.path.exists(path):
++        return 0
++    with open(path) as f:
++        return int(json.load(f).get("backbone_num_layers", 0) or 0)
++
++
++def check_spec_for_checkpoint(spec: FusionSpec, ckpt_dir) -> int:
++    """Before loading: refuse a pattern a deployment checkpoint cannot be evaluated under. Returns its depth (0 = full)."""
++    n_backbone = backbone_layers_of(ckpt_dir)
++    if n_backbone:
++        _refuse_for_deployment(spec, n_backbone, "the Act expert's")
++    return n_backbone
++
++
 +def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> EvalInstall:
 +    """Evaluation: each expert runs its own forward (sample_actions), so the post-softmax modifiers are attached to
 +    the Act and Gen experts' attention modules."""
@@ -4711,12 +4770,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    if n_backbone < num_layers:
 +        # Deployment checkpoint (QwenA1Config.backbone_num_layers): Und/Gen keep layers 0..n_backbone-1 and Act layers
 +        # >= n_backbone attend only the action tokens, i.e. early-layer fusion with N = n_backbone is structural.
-+        if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
-+            raise ValueError(
-+                f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
-+                f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
-+                f"default dense flag, or early with fusion_layers = {n_backbone}"
-+            )
++        _refuse_for_deployment(spec, n_backbone, num_layers)
 +        install = EvalInstall(spec=FusionSpec("early", n_backbone), num_layers=num_layers, lengths=SequenceLengths(),
 +                              structural_layers=n_backbone)
 +        capture_sequence_lengths(policy.model, install.lengths)   # recorded for run_meta.json only
@@ -4778,7 +4832,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    return fields
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-02-27 00:15:23
-+++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-11-30 21:15:16
++++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-11-30 22:37:15
 @@ -202,6 +202,15 @@
      return outputs_embeds
  
@@ -4874,7 +4928,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          )
  
          if not os.path.exists(f"{HF_HOME}/hub/Cosmos-Tokenizer-CI8x8/encoder.jit"):
-@@ -826,6 +870,27 @@
+@@ -812,6 +856,11 @@
+         """Do a full inference forward and compute the action."""
+         if num_steps is None:
+             num_steps = self.config.num_inference_steps
++        if decode_image and self.qwen3_vl_with_expert.structural_prune:
++            raise RuntimeError(
++                "decode_image needs the full Gen tower: this model was built with backbone_num_layers "
++                f"({len(self.qwen3_vl_with_expert.gen_expert.layers)} Gen layers); use the full checkpoint for image decoding"
++            )
+ 
+         bsize = state.shape[0]
+         device = state.device
+@@ -826,6 +875,27 @@
              )  # Use config max_action_dim for internal processing
              noise = self.sample_noise(actions_shape, device)
  
@@ -4902,7 +4968,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
              pixel_values, image_grid_thw, lang_tokens, lang_masks
          )
-@@ -855,7 +920,20 @@
+@@ -855,7 +925,20 @@
          middle_att_2d_masks = make_att_2d_masks(middle_pad_masks, middle_att_masks)
          full_att_2d_masks = torch.cat([prefix_pad_2d_masks, middle_att_2d_masks], dim=2)
  
@@ -4924,7 +4990,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
  
          full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
          self.qwen3_vl_with_expert.gen_expert.config._attn_implementation = "eager"  # noqa: SLF001
-@@ -870,7 +948,15 @@
+@@ -870,7 +953,15 @@
  
          max_position_ids = middle_position_ids.max(dim=-1, keepdim=True).values
          curr_pad_masks = torch.cat([prefix_pad_masks, middle_pad_masks], dim=1)
@@ -4940,7 +5006,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          dt = -1.0 / num_steps
          dt = torch.tensor(dt, dtype=torch.float32, device=device)
  
-@@ -888,17 +974,56 @@
+@@ -888,17 +979,56 @@
              )
              x_t = x_t + dt * v_t
              time += dt
@@ -5006,7 +5072,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
  
      def denoise_step(
          self,
-@@ -925,15 +1050,19 @@
+@@ -925,15 +1055,19 @@
          full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
          self.qwen3_vl_with_expert.act_expert.config._attn_implementation = "eager"  # noqa: SLF001
  
@@ -5035,7 +5101,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          suffix_out = suffix_out[:, -self.config.chunk_size :]
          suffix_out = suffix_out.to(dtype=torch.float32)
          return self.action_out_proj(suffix_out)
-@@ -966,6 +1095,38 @@
+@@ -966,6 +1100,38 @@
          self.model.to(config.device)
  
          self.reset()
@@ -5682,7 +5748,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_truncate_checkpoint.py b/tests/test_truncate_checkpoint.py
 --- a/tests/test_truncate_checkpoint.py	1969-12-31 16:00:00
-+++ b/tests/test_truncate_checkpoint.py	2026-11-30 21:19:49
++++ b/tests/test_truncate_checkpoint.py	2026-11-30 22:37:15
 @@ -0,0 +1,123 @@
 +"""Checks for deploy/truncate_checkpoint.py (pure Python, no torch needed; a synthetic checkpoint is built in a temp dir).
 +
@@ -5690,7 +5756,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +
 +  1. Und/Gen layers >= N are removed, every other tensor is kept byte for byte with its dtype and shape, data offsets
 +     stay contiguous and the file size matches the header.
-+  2. config.json gets backbone_num_layers = N; the other files of the directory are copied.
++  2. config.json gets backbone_num_layers = N; stats.json is copied, train_config.json (local paths of the training run) is not.
 +  3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
 +"""
 +import json
@@ -5793,8 +5859,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +
 +        cfg = json.loads((dst / "config.json").read_text())
 +        assert cfg["backbone_num_layers"] == N and cfg["type"] == "qwena1", cfg
-+        assert (dst / "stats.json").exists() and (dst / "train_config.json").exists()
-+        print(f"2. config.json backbone_num_layers={N}, stats.json / train_config.json copied ✓")
++        assert (dst / "stats.json").exists() and not (dst / "train_config.json").exists()
++        print(f"2. config.json backbone_num_layers={N}, stats.json copied, train_config.json skipped ✓")
 +
 +        run([dst, tmp / "again", "--layers", 1], expect_ok=False)          # already truncated
 +        run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)        # N == depth

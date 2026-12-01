@@ -21,8 +21,8 @@ except ImportError:
     _groot_openpi_dataset = None
 
 
-def _apply_structural_prune(train_config: _config.TrainConfig, checkpoint_dir) -> _config.TrainConfig:
-    """Deployment under early-layer fusion (Pi0Config.prefix_num_layers). A truncated PyTorch checkpoint
+def _apply_structural_prune(train_config: _config.TrainConfig, checkpoint_dir, is_pytorch: bool) -> _config.TrainConfig:
+    """Deployment under early-layer fusion (Pi0Config.prefix_num_layers, PyTorch only). A truncated PyTorch checkpoint
     (deploy/truncate_checkpoint.py) carries structural_prune.json = {"prefix_num_layers": N} next to model.safetensors;
     PI05_PREFIX_LAYERS=N requests the same build from a full checkpoint. Both must agree with each other and with a
     value already set on the config."""
@@ -35,6 +35,8 @@ def _apply_structural_prune(train_config: _config.TrainConfig, checkpoint_dir) -
         raise ValueError(
             f"conflicting prefix depths: structural_prune.json={n_file}, PI05_PREFIX_LAYERS={n_env}, config={n_cfg}"
         )
+    if requested and not is_pytorch:
+        raise ValueError("prefix_num_layers (deployment under early-layer fusion) is implemented for PyTorch checkpoints only")
     if not requested or n_cfg:
         return train_config
     if not hasattr(train_config.model, "prefix_num_layers"):
@@ -75,11 +77,11 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
-    train_config = _apply_structural_prune(train_config, checkpoint_dir)
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
+    train_config = _apply_structural_prune(train_config, checkpoint_dir, is_pytorch)
 
     logging.info("Loading model...")
     if is_pytorch:

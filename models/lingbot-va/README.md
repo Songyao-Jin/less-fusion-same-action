@@ -162,7 +162,7 @@ share a host with disjoint GPUs and ports.
 Under early-layer fusion with N layers (`layer_cutoff = N`) the self-attention layers ≥ N attend only the current
 chunk's own tokens, so their KV-cache pools, which hold the history of observed and generated frames and actions, are
 never read. With `structural_cut` the server allocates no pool for those layers and stops the cache-writing passes
-over observed frames before them; the layers attend their own keys and values, the same key set the mask leaves
+over observed frames and executed actions before them; the layers attend their own keys and values, the same key set the mask leaves
 visible, so the actions are the same (up to one bf16 ulp of accumulation order once the history exceeds 2048 keys)
 with half the historical KV cache and shorter cache-writing passes. The weights are unchanged: the released early-half
 checkpoint serves both paths.
@@ -171,9 +171,11 @@ checkpoint serves both paths.
 # the evaluation pools with the structural cut (an early checkpoint; refused for dense and random ones)
 LINGBOT_STRUCTURAL_CUT=1 LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
 
-# in-process bench: the mask against the structural cut on the same checkpoint (one GPU, no simulator, 40 chunks)
-python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15
+# equivalence: the mask against the structural cut in one process (replayed VAE / T5, math SDPA kernel; one GPU, no simulator)
 python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_equiv --sides mask,struct --math-sdpa --chunks 8
+# latency and memory: one side per process, production kernels, 40 chunks
+python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_mask --sides mask
+python deploy/bench.py --ckpt eval_ckpt --config robotwin --out-dir bench_out --tag early15_struct --sides struct
 ```
 
 ## Tests

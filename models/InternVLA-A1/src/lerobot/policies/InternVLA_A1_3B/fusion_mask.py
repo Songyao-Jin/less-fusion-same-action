@@ -366,6 +366,35 @@ def install_training_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = 
     return TrainingInstall(spec=spec, num_layers=num_layers, skip=skip, lengths=lengths)
 
 
+def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers) -> None:
+    if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
+        raise ValueError(
+            f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
+            f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
+            f"default dense flag, or early with fusion_layers = {n_backbone}"
+        )
+
+
+def backbone_layers_of(ckpt_dir) -> int:
+    """backbone_num_layers recorded in <ckpt_dir>/config.json: 0 for a full checkpoint, N for a deployment checkpoint."""
+    import json
+    import os
+
+    path = os.path.join(str(ckpt_dir), "config.json")
+    if not os.path.exists(path):
+        return 0
+    with open(path) as f:
+        return int(json.load(f).get("backbone_num_layers", 0) or 0)
+
+
+def check_spec_for_checkpoint(spec: FusionSpec, ckpt_dir) -> int:
+    """Before loading: refuse a pattern a deployment checkpoint cannot be evaluated under. Returns its depth (0 = full)."""
+    n_backbone = backbone_layers_of(ckpt_dir)
+    if n_backbone:
+        _refuse_for_deployment(spec, n_backbone, "the Act expert's")
+    return n_backbone
+
+
 def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> EvalInstall:
     """Evaluation: each expert runs its own forward (sample_actions), so the post-softmax modifiers are attached to
     the Act and Gen experts' attention modules."""
@@ -375,12 +404,7 @@ def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = prin
     if n_backbone < num_layers:
         # Deployment checkpoint (QwenA1Config.backbone_num_layers): Und/Gen keep layers 0..n_backbone-1 and Act layers
         # >= n_backbone attend only the action tokens, i.e. early-layer fusion with N = n_backbone is structural.
-        if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
-            raise ValueError(
-                f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
-                f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
-                f"default dense flag, or early with fusion_layers = {n_backbone}"
-            )
+        _refuse_for_deployment(spec, n_backbone, num_layers)
         install = EvalInstall(spec=FusionSpec("early", n_backbone), num_layers=num_layers, lengths=SequenceLengths(),
                               structural_layers=n_backbone)
         capture_sequence_lengths(policy.model, install.lengths)   # recorded for run_meta.json only

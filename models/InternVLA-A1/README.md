@@ -161,9 +161,11 @@ python deploy/bench.py --ckpt <full checkpoint>                    # dense
 python deploy/bench.py --ckpt ckpts/early14_deploy                 # early-half, deployed
 ```
 
-The full checkpoint stays the one to fine-tune or to evaluate under the mask; the deployment checkpoint is inference
+The full checkpoint stays the one to fine-tune, to evaluate under the mask or to decode images with
+(`decode_image` needs the full Gen tower and is refused on a truncated build); the deployment checkpoint is inference
 only (the joint training forward refuses it). N is not tied to 14: a checkpoint trained with another `--fusion_layers`
-is truncated at its own N.
+is truncated at its own N. The RoboTwin pool passes `--ckpt` to workers that change directory, so give it an absolute
+path or a Hugging Face repo id.
 
 ## Tests
 

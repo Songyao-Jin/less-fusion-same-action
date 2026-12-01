@@ -94,9 +94,8 @@ def cmp_cache(ca, cb, n, atol):
     return worst, exact, worst <= atol
 
 
-def free(*objs):
-    for o in objs:
-        del o
+def release():
+    """Call after the caller has dropped its own references (a helper cannot delete its caller's locals)."""
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -134,6 +133,9 @@ def main():
 
     # ------------------------------------------------------------------ gate A: HF path vs structural loop
     A, cfg = build(ck, 0)
+    if int(getattr(cfg, "backbone_num_layers", 0) or 0):
+        sys.exit(f"--ckpt must be the full checkpoint (this one has backbone_num_layers={cfg.backbone_num_layers}); "
+                 "pass the truncated one as --truncated")
     NL = len(A.model.qwen3_vl_with_expert.act_expert.layers)
     rep = EmbedReplay(A.model)
     probe = B.Probe(A, noise_for(cfg))
@@ -169,7 +171,8 @@ def main():
     csA = B.cache_stats(probe.pkv)
     print(f"[ref   ] masked full-depth: lengths {lengths}, cache layers={csA['layers']} bytes={B.mib(csA['bytes']):.1f} MiB", flush=True)
     FM.uninstall_eval_mask(A, install)
-    free(A, probe, rep)
+    A = probe = rep = install = None
+    release()
 
     S, cfgS = build(ck, N)
     accS = B.accounting(S, ck)
@@ -206,7 +209,8 @@ def main():
         repS.start_replay(e_ref)
         a_mem = run_once(S, inputs)
         repS.stop_replay()
-        free(S, probeS, repS)
+        S = probeS = repS = None
+        release()
         tk = U.resolve_ckpt_dir(args.truncated)
         T, cfgT = build(tk, 0)
         accT = B.accounting(T, tk)

@@ -4,7 +4,7 @@
 
   1. Und/Gen layers >= N are removed, every other tensor is kept byte for byte with its dtype and shape, data offsets
      stay contiguous and the file size matches the header.
-  2. config.json gets backbone_num_layers = N; the other files of the directory are copied.
+  2. config.json gets backbone_num_layers = N; stats.json is copied, train_config.json (local paths of the training run) is not.
   3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
 """
 import json
@@ -107,8 +107,8 @@ def main():
 
         cfg = json.loads((dst / "config.json").read_text())
         assert cfg["backbone_num_layers"] == N and cfg["type"] == "qwena1", cfg
-        assert (dst / "stats.json").exists() and (dst / "train_config.json").exists()
-        print(f"2. config.json backbone_num_layers={N}, stats.json / train_config.json copied ✓")
+        assert (dst / "stats.json").exists() and not (dst / "train_config.json").exists()
+        print(f"2. config.json backbone_num_layers={N}, stats.json copied, train_config.json skipped ✓")
 
         run([dst, tmp / "again", "--layers", 1], expect_ok=False)          # already truncated
         run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)        # N == depth

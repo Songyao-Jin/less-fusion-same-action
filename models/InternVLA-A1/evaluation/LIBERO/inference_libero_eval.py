@@ -74,6 +74,7 @@ from a1_eval_utils import (  # noqa: E402
 )
 from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
     FusionSpec,
+    check_spec_for_checkpoint,
     check_sequence_lengths,
     fusion_meta_fields,
     install_eval_mask,
@@ -388,7 +389,8 @@ class LiberoEpisodeRunner:
         self.num_forwards += 1
         if (not self.lengths_checked) and self.install is not None and self.install.spec.active:
             observed = check_sequence_lengths(self.install)
-            print(f"[fusion] sequence layout seen by the mask: {observed}", flush=True)
+            what = "sequence layout (deployment checkpoint, no mask)" if self.install.structural_layers else "sequence layout seen by the mask"
+            print(f"[fusion] {what}: {observed}", flush=True)
             self.lengths_checked = True
         chunk = postprocess_chunk(
             action_pred, self.unnormalize_fn, self.action_stats, self.action_dim,
@@ -510,6 +512,8 @@ def main(args: InferenceArgs):
             raise ValueError(f"unknown suite {s!r} in task_configs (allowed: {sorted(MAX_STEPS)})")
 
     spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # fails fast on a typo, before the slow policy load
+
+    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
 
     # ---- Run directory (fresh or resumed) ----
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

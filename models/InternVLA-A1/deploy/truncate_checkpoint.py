@@ -143,19 +143,25 @@ def main() -> None:
     if args.dry_run:
         return
 
+    if out_dir.exists() and not out_dir.is_dir():
+        sys.exit(f"{out_dir} exists and is not a directory")
     if out_dir.exists() and any(out_dir.iterdir()):
         sys.exit(f"{out_dir} exists and is not empty")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for entry in src_dir.iterdir():
-        if entry.name in ("model.safetensors", "config.json"):
+    # Evaluation needs model.safetensors, config.json and stats.json. train_config.json is the training run's own
+    # record (local dataset and output paths) and the optimizer / training state of a lerobot checkpoint live next
+    # to pretrained_model/, so neither ends up in the deployment checkpoint.
+    for entry in sorted(src_dir.iterdir()):
+        if entry.name in ("model.safetensors", "config.json") or entry.resolve() == out_dir.resolve():
             continue
-        if entry.suffix == ".safetensors":
-            print(f"[copy] skipping {entry.name} (only model.safetensors is part of the deployment checkpoint)")
+        if entry.name == "train_config.json" or entry.suffix in (".safetensors", ".pt", ".pth", ".bin", ".ckpt"):
+            print(f"[copy] skipping {entry.name} (not part of the deployment checkpoint)")
             continue
         if entry.is_dir():
             shutil.copytree(entry, out_dir / entry.name, symlinks=True)
         else:
             shutil.copy2(entry, out_dir / entry.name)
+        print(f"[copy] {entry.name}")
     config["backbone_num_layers"] = layers
     (out_dir / "config.json").write_text(json.dumps(config, indent=4) + "\n")
 

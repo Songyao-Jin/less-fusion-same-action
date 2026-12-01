@@ -2,8 +2,8 @@
 """Deployment bench and equivalence gates for pi0.5 (openpi PyTorch) under early-layer fusion.
 
 Builds the policy the way scripts/serve_policy.py does (policy_config.create_trained_policy on a training config),
-feeds an observation shaped like the RoboTwin client (3 cameras, uint8 CHW, 14-dim state, prompt; --obs libero for the
-LIBERO client's two 256x256 cameras and 8-dim state, the default with a LIBERO config) and reports
+feeds an observation shaped like the RoboTwin client (3 cameras of 480x640, uint8 CHW, 14-dim state, prompt; --obs libero
+for the LIBERO client's two 224x224 cameras and 8-dim state, the default with a LIBERO config) and reports
 accounting / memory / KV cache / latency split into the conditioning stage (SigLIP + language embedding + prefix pass)
 and the denoising stage. The PaliGemma text depth comes from the checkpoint (structural_prune.json, written by
 deploy/truncate_checkpoint.py) or from --prefix-layers on a full checkpoint.
@@ -33,7 +33,6 @@ import time
 from pathlib import Path
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import numpy as np
 import torch
@@ -106,11 +105,17 @@ def accounting(model, ckpt: str) -> dict:
     layers = sorted({int(k.split(".language_model.layers.")[1].split(".")[0]) for k in dropped if ".language_model.layers." in k})
     other = [k for k in dropped if ".language_model.layers." not in k]
     pwe = model.paligemma_with_expert
+    # The action expert is a GemmaForCausalLM whose lm_head is never used (the actions come from action_out_proj);
+    # its untied head (257152 x 1024) sits in the checkpoint and in memory but does no work, so it is reported on
+    # its own and left out of the parameter counts.
+    lm_head = getattr(pwe.gemma_expert, "lm_head", None)
+    expert_lm_head = lm_head.weight.numel() if lm_head is not None and getattr(lm_head, "weight", None) is not None else 0
     params = {
         "paligemma_text": sum(p.numel() for p in pwe.paligemma.language_model.parameters()),
         "siglip+proj": sum(p.numel() for n, p in pwe.paligemma.named_parameters() if "language_model" not in n),
-        "expert": sum(p.numel() for p in pwe.gemma_expert.parameters()),
-        "total": sum(p.numel() for p in model.parameters()),
+        "expert": sum(p.numel() for p in pwe.gemma_expert.model.parameters()),
+        "expert_lm_head_unused": expert_lm_head,
+        "total": sum(p.numel() for p in model.parameters()) - expert_lm_head,
     }
     return {
         "depth": {"prefix": len(pwe.paligemma.language_model.layers), "expert": len(pwe.gemma_expert.model.layers)},
@@ -125,6 +130,13 @@ def accounting(model, ckpt: str) -> dict:
 # ----------------------------------------------------------------------------- inputs / hooks
 def obs_kind(args) -> str:
     return args.obs or ("libero" if "libero" in args.config else "robotwin")
+
+
+def obs_size(args) -> tuple[int, int]:
+    """(height, width) of the synthetic frames: what each client sends unless overridden."""
+    if args.height and args.width:
+        return args.height, args.width
+    return (224, 224) if obs_kind(args) == "libero" else (480, 640)
 
 
 def make_obs(seed: int, height: int, width: int, kind: str = "robotwin"):
@@ -299,14 +311,15 @@ def run_bench(args):
     resident = torch.cuda.memory_allocated() - base_alloc
     log(f"[build] depth prefix/expert = {acc['depth']}  load {t_load:.1f}s  {fusion_mask.get_spec().describe()}")
     log(f"[acct ] params text={acc['params']['paligemma_text']/1e6:.1f}M siglip+proj={acc['params']['siglip+proj']/1e6:.1f}M "
-        f"expert={acc['params']['expert']/1e6:.1f}M total={acc['params']['total']/1e6:.1f}M")
+        f"expert={acc['params']['expert']/1e6:.1f}M total={acc['params']['total']/1e6:.1f}M "
+        f"(+{acc['params']['expert_lm_head_unused']/1e6:.0f}M unused expert lm_head in the file, not counted)")
     log(f"[acct ] ckpt tensors={acc['ckpt_tensors']} ({mib(acc['ckpt_bytes_total']):.0f} MiB); not loaded: {acc['dropped_tensors']} tensors, "
         f"{acc['dropped_numel']/1e6:.1f}M params, {mib(acc['dropped_bytes_on_disk']):.0f} MiB; prefix layers={acc['dropped_prefix_layers']} "
         f"other={acc['dropped_other_keys'][:3]} missing={acc['missing_keys'][:3]}")
     log(f"[mem  ] resident after load ({args.dtype}): {mib(resident):.0f} MiB")
 
     hooks = Hooks(model)
-    obs = make_obs(args.seed, args.height, args.width, obs_kind(args))
+    obs = make_obs(args.seed, *obs_size(args), obs_kind(args))
     noise = np.random.RandomState(args.seed).randn(cfg.model.action_horizon, cfg.model.action_dim).astype(np.float32)
     actions = infer(policy, obs, noise)
     log(f"[len  ] {hooks.lengths}  (prefix = 3 x 256 image tokens + prompt / state tokens, suffix = {cfg.model.action_horizon})")
@@ -409,11 +422,16 @@ def _cuda_free():
 
 def run_equiv(args):
     """Each side lives in its own function so the model is released on return (two fp32 pi0.5 models do not fit
-    next to a tenant on a 44 GB card)."""
+    together on a 48 GB card)."""
     det_flags()
     N = args.layers
     report = {"dtype": args.dtype, "layers": N}
-    obs = make_obs(args.seed, args.height, args.width, obs_kind(args))
+    if args.truncated:
+        marker = Path(args.truncated) / "structural_prune.json"
+        n_file = int(json.loads(marker.read_text()).get("prefix_num_layers", 0)) if marker.exists() else 0
+        if n_file != N:
+            sys.exit(f"--truncated {args.truncated} was written with prefix_num_layers={n_file}, but --layers is {N}")
+    obs = make_obs(args.seed, *obs_size(args), obs_kind(args))
     cpu = lambda ts: tuple(t.detach().cpu() for t in ts)  # noqa: E731
 
     def side_gate_a(ck):
@@ -502,8 +520,8 @@ def main():
     ap.add_argument("--matmul-precision", default="", choices=["", "highest", "high"])
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
     ap.add_argument("--obs", default="", choices=["", "robotwin", "libero"], help="observation layout (default: from --config)")
-    ap.add_argument("--height", type=int, default=360)
-    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=0, help="frame height (default: 480 for robotwin, 224 for libero)")
+    ap.add_argument("--width", type=int, default=0, help="frame width (default: 640 for robotwin, 224 for libero)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=30)

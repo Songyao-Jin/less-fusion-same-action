@@ -3,7 +3,7 @@
 
 In-process, no websocket, no simulator. Drives VA_Server exactly as the RoboTwin client does: _reset(prompt), chunk 0
 _infer(first observation), then per chunk _compute_kv_cache(key frames, state) + _infer. Observations are seeded
-synthetic frames with the RoboTwin camera keys; the noise is seeded.
+synthetic frames under the config's camera keys and image size; the noise is seeded.
 
 Sides (same process, one after the other, the model freed in between):
   mask    the checkpoint as evaluated in the paper: layer_cutoff from transformer/config.json, additive -inf on the
@@ -44,12 +44,10 @@ import torch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "wan_va"))
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import wan_va_server as WS  # noqa: E402
 from configs import VA_CONFIGS  # noqa: E402
 
-CAM_KEYS = ["observation.images.cam_high", "observation.images.cam_left_wrist", "observation.images.cam_right_wrist"]
 INSTRUCTION = "Use the left arm to open the medium-sized rectangular microwave with textured top."
 
 
@@ -61,11 +59,9 @@ def mib(x):
     return x / 2**20
 
 
-def make_obs(rng, h, w, state_dim=14):
-    o = {k: rng.randint(0, 256, (h, w, 3), dtype=np.uint8) for k in CAM_KEYS}
-    o["observation.state"] = rng.randn(state_dim).astype(np.float32).tolist()
-    o["task"] = INSTRUCTION
-    return o
+def make_obs(rng, h, w, cam_keys):
+    """One observation as the server's _encode_obs reads it: an HxWx3 uint8 frame per camera key."""
+    return {k: rng.randint(0, 256, (h, w, 3), dtype=np.uint8) for k in cam_keys}
 
 
 def build_server(ckpt: str, structural: bool, out_dir: str, config_name: str):
@@ -74,7 +70,7 @@ def build_server(ckpt: str, structural: bool, out_dir: str, config_name: str):
     cfg.local_rank = 0
     cfg.save_root = out_dir
     cfg.save_debug_pt = False
-    # T5-XXL (~11 GB bf16) is only used at _reset; keeping it resident put the mask side at 42 GB on a 44 GB card.
+    # T5-XXL (~11 GB bf16) is only used at _reset; keeping it resident does not fit next to the transformer on a 48 GB card.
     # Offload VAE and T5 at load, then move only the VAEs back to the GPU after the prompt is encoded (run_side).
     cfg.enable_offload = True
     cfg.structural_cut = structural
@@ -181,9 +177,12 @@ def run_side(args, structural: bool, replay=None, skip_write=True):
     probe = KeyLenProbe(srv.transformer)
     rng = np.random.RandomState(args.seed)
     K = args.chunks
-    # The client appends an observation every (action_per_frame // 4) executed steps, i.e. FOUR raw frames per latent
-    # frame: 4 key frames on the first chunk (the initial frame is the other latent frame), 8 afterwards.
-    obs_seq = [make_obs(rng, args.height, args.width) for _ in range(8 * K + 2)]
+    # The VAE compresses time 4x, so a chunk of frame_chunk_size latent frames takes 4 * frame_chunk_size raw frames;
+    # the first chunk takes 4 fewer because the initial observation is its first latent frame (RoboTwin: 4 then 8,
+    # LIBERO: 12 then 16).
+    per_chunk = 4 * cfg.frame_chunk_size
+    h, w = args.height or cfg.height, args.width or cfg.width
+    obs_seq = [make_obs(rng, h, w, list(cfg.obs_cam_keys)) for _ in range(per_chunk * K + 2)]
 
     chunks = []
     torch.manual_seed(args.seed * 1000)
@@ -193,7 +192,7 @@ def run_side(args, structural: bool, replay=None, skip_write=True):
     log(f"[chunk 0] infer {t_inf:.0f} ms  action {np.asarray(action).shape}")
     oi = 1
     for c in range(1, K + 1):
-        nkf = 4 if c == 1 else 8
+        nkf = per_chunk - (4 if c == 1 else 0)
         key_frames = obs_seq[oi:oi + nkf]
         oi += nkf
         probe.reset()
@@ -253,11 +252,11 @@ def summarize(tag, r):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", required=True, help="checkpoint dir with transformer/ (layer_cutoff set) + vae/ + text_encoder/ + tokenizer/")
-    ap.add_argument("--config", default="robotwin", help="server config: robotwin | libero")
+    ap.add_argument("--config", default="robotwin", help="server config: robotwin | libero (camera keys, chunk sizes and image size come from it)")
     ap.add_argument("--sides", default="mask,struct", help="comma list of mask | struct | struct_full, run in this order")
     ap.add_argument("--chunks", type=int, default=40)
-    ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=0, help="raw frame height (0 = the config's height)")
+    ap.add_argument("--width", type=int, default=0, help="raw frame width (0 = the config's width)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--tag", default="")
@@ -267,6 +266,8 @@ def main():
     if args.math_sdpa:
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(False)
         torch.backends.cuda.enable_math_sdp(True)
         log("[sdpa ] math kernel only on every side (equivalence mode, not for timing)")
     sides = [s for s in args.sides.split(",") if s]

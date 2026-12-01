@@ -1188,8 +1188,9 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             latent_time_steps, dtype=latent_hidden_states.dtype)
         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
 
-        # structural_cut: a pass over OBSERVED frames (update_cache == 2, from VA_Server._compute_kv_cache) runs only
-        # for its K/V writes (the caller discards the output) and blocks >= layer_cutoff own no KV pool. From there on
+        # structural_cut: a pass over OBSERVED frames or executed actions (update_cache == 2, from
+        # VA_Server._compute_kv_cache) runs only for its K/V writes (the caller discards the output) and blocks >=
+        # layer_cutoff own no KV pool. From there on
         # the pass changes nothing, so it stops before them: the caches, and therefore every later prediction, are the
         # same as running all blocks.
         stop_at = (self.config.layer_cutoff

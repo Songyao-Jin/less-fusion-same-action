@@ -856,6 +856,11 @@ class QwenA1(nn.Module):
         """Do a full inference forward and compute the action."""
         if num_steps is None:
             num_steps = self.config.num_inference_steps
+        if decode_image and self.qwen3_vl_with_expert.structural_prune:
+            raise RuntimeError(
+                "decode_image needs the full Gen tower: this model was built with backbone_num_layers "
+                f"({len(self.qwen3_vl_with_expert.gen_expert.layers)} Gen layers); use the full checkpoint for image decoding"
+            )
 
         bsize = state.shape[0]
         device = state.device

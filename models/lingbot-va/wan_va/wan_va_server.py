@@ -417,6 +417,10 @@ class VA_Server:
                                             device=self.device,
                                             batch_size = 2 if self.use_cfg else 1
                                             )
+        if getattr(self.transformer, "structural_cut", False):
+            n_pools = sum(1 for b in self.transformer.blocks if b.attn1.attn_caches.get(self.cache_name) is not None)
+            logger.info(f"[structural_cut] KV pools allocated for {n_pools}/{len(self.transformer.blocks)} blocks "
+                        f"(layers >= {self.transformer.config.layer_cutoff} have none)")
 
         self.action_mask = torch.zeros([self.job_config.action_dim]).bool()
         self.action_mask[self.job_config.used_action_channel_ids] = True
