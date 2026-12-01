@@ -1,0 +1,32 @@
+Less Fusion, Same Action: license notice
+========================================
+
+This repository combines material under three licenses. Each model directory keeps the
+license of its upstream project, and the modifications made for the paper are released
+under that same license.
+
+1. models/openpi/, models/Motus/, models/lingbot-va/ and the corresponding files
+   patches/openpi.patch, patches/Motus.patch, patches/lingbot-va.patch
+
+   Apache License, Version 2.0 (see models/openpi/LICENSE, models/Motus/LICENSE and
+   models/lingbot-va/LICENSE.txt). Copyright of the upstream code remains with its
+   authors (Physical Intelligence and robocasa-benchmark for openpi, the Motus authors,
+   and Robbyant for LingBot-VA). The modifications are
+   Copyright (c) 2026 the authors of "Less Fusion, Same Action".
+
+2. models/InternVLA-A1/, patches/InternVLA-A1.patch and the fine-tuned InternVLA-A1
+   checkpoints released with this work
+
+   Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+   (CC BY-NC-SA 4.0), following upstream InternVLA-A1 (see models/InternVLA-A1/LICENSE).
+   Non-commercial use only; derivative works must be shared under the same license.
+
+3. Everything else in this repository (README.md, CITATION.cff and the figures, logo
+   and rollout videos under assets/)
+
+   Creative Commons Attribution 4.0 International (CC BY 4.0),
+   https://creativecommons.org/licenses/by/4.0/
+   Copyright (c) 2026 the authors of "Less Fusion, Same Action".
+
+The RoboTwin 2.0, LIBERO and ALOHA git submodules are separate projects distributed under
+their own licenses.
