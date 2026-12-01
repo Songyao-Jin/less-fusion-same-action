@@ -1326,8 +1326,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 Binary files a/assets/teaser.mp4 and b/assets/teaser.mp4 differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
 --- a/deploy/bench.py	1969-12-31 16:00:00
-+++ b/deploy/bench.py	2026-11-30 22:37:15
-@@ -0,0 +1,298 @@
++++ b/deploy/bench.py	2026-11-30 22:58:15
+@@ -0,0 +1,297 @@
 +#!/usr/bin/env python
 +"""Deployment bench for LingBot-VA under early-layer fusion: the fusion mask vs the structural KV-cache cut.
 +
@@ -1363,7 +1363,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +import copy
 +import gc
 +import json
-+import os
 +import statistics
 +import sys
 +import time

@@ -8,7 +8,6 @@
   3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
 """
 import json
-import os
 import struct
 import subprocess
 import sys
