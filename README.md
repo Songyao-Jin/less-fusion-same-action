@@ -24,8 +24,9 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 
 ## 📰 News
 
-- **2026.12** Checkpoints released on Hugging Face ([collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77)). The paper's results are indexed on [Papers with Code](https://paperswithcode.co/paper/2611.37247), where the Motus cross-only random arm (Appendix F.2) ranks 4th on [LIBERO-Spatial](https://paperswithcode.co/benchmark/libero-spatial?task=robotics&eval=51632).
-- **2026.11** Paper on [arXiv](https://arxiv.org/abs/2611.37247); code for π0.5, InternVLA-A1, Motus and LingBot-VA released.
+- **2026.12** 🤗 Checkpoints released on Hugging Face: [collection](https://huggingface.co/collections/Songyao-Jin/less-fusion-same-action-6b0e85b186dd80488c05bb77).
+- **2026.12** 🏆 The paper's results are indexed on [Papers with Code](https://paperswithcode.co/paper/2611.37247); the Motus cross-only random arm (Appendix F.2) ranks 4th on [LIBERO-Spatial](https://paperswithcode.co/benchmark/libero-spatial?task=robotics&eval=51632).
+- **2026.11** 📄 Paper on [arXiv](https://arxiv.org/abs/2611.37247) · 💻 code for π0.5, InternVLA-A1, Motus and LingBot-VA released.
 
 <a id="abstract"></a>
 
