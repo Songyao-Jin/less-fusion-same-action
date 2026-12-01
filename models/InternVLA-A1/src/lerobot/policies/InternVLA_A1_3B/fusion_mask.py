@@ -366,10 +366,11 @@ def install_training_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = 
     return TrainingInstall(spec=spec, num_layers=num_layers, skip=skip, lengths=lengths)
 
 
-def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers) -> None:
+def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers: Optional[int] = None) -> None:
     if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != n_backbone):
+        depth = f" of {num_layers}" if num_layers else ""
         raise ValueError(
-            f"the checkpoint keeps only {n_backbone} of {num_layers} Und/Gen layers (early-layer fusion with "
+            f"the checkpoint keeps only {n_backbone}{depth} Und/Gen layers (early-layer fusion with "
             f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
             f"default dense flag, or early with fusion_layers = {n_backbone}"
         )
@@ -391,7 +392,7 @@ def check_spec_for_checkpoint(spec: FusionSpec, ckpt_dir) -> int:
     """Before loading: refuse a pattern a deployment checkpoint cannot be evaluated under. Returns its depth (0 = full)."""
     n_backbone = backbone_layers_of(ckpt_dir)
     if n_backbone:
-        _refuse_for_deployment(spec, n_backbone, "the Act expert's")
+        _refuse_for_deployment(spec, n_backbone)
     return n_backbone
 
 
