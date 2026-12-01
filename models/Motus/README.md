@@ -1,12 +1,15 @@
 # Motus with sparsified expert connectivity
 
-This directory holds the Motus code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/thu-ml/Motus) at
-commit `f771216` plus the changes listed below; everything else is upstream code. Installation, the pretrained
-checkpoints (`Motus`, `Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline
-follow the upstream documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as
-`README_upstream.md`). The exact delta against upstream is `../../patches/Motus.patch`. License: Apache 2.0 (upstream
-`LICENSE`, unchanged; our changes are released under the same license).
+The Motus code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based Robot
+Policy Models*: the upstream trainer and evaluators with the paper's expert-connectivity masks.
+
+| Upstream | Commit | Benchmarks | License | Delta |
+|---|---|---|---|---|
+| [thu-ml/Motus](https://github.com/thu-ml/Motus) | [`f771216`](https://github.com/thu-ml/Motus/commit/f771216802b8a1601599422f12088bee3c068c14) | RoboTwin 2.0, LIBERO | Apache 2.0 (upstream `LICENSE`, unchanged; our changes under the same license) | [`patches/Motus.patch`](../../patches/Motus.patch) |
+
+Everything not listed under *What was added* is upstream code. Installation, the pretrained checkpoints (`Motus`,
+`Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline follow the upstream
+documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as `README_upstream.md`).
 
 ## What was added
 
@@ -43,29 +46,37 @@ seed is a different random mask.
 
 ## Training
 
-**Data.** RoboTwin 2.0: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
-`data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written. LIBERO:
-`python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts HF
-`lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
-environment).
+### Data
 
-**Recipe.** Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01,
-lr 5e-5 with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
+- **RoboTwin 2.0**: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
+  `data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written.
+- **LIBERO**: `python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts
+  HF `lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
+  environment).
+
+### Recipe
+
+Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01, lr 5e-5
+with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
 `configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
 optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
-which is the directory the evaluators and `finetune.checkpoint_path` take.
+which is the directory the evaluators and `finetune.checkpoint_path` take. The configs assume 8 GPUs; on fewer GPUs
+raise `gradient_accumulation_steps` to keep the effective batch at 256.
 
-**RoboTwin 2.0** (paper Table 2). Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms
-start from its weights and run 40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the
-config, then:
+### RoboTwin 2.0
+
+Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms start from its weights and run
+40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the config, then:
 
 ```bash
 bash scripts/less_fusion/train_robotwin.sh early  robotwin_early15
 bash scripts/less_fusion/train_robotwin.sh random robotwin_random
 ```
 
-**LIBERO** (paper Table 3). Train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse
-arms from its 15k checkpoint (15k updates): set `finetune.checkpoint_path` in `configs/libero_early.yaml` and
+### LIBERO
+
+Train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse arms from its 15k
+checkpoint (15k updates): set `finetune.checkpoint_path` in `configs/libero_early.yaml` and
 `configs/libero_random.yaml` to `checkpoints/libero/libero_dense/checkpoint_step_15000/pytorch_model` for the run
 names below.
 
@@ -75,23 +86,33 @@ bash scripts/less_fusion/train_libero.sh early  libero_early15
 bash scripts/less_fusion/train_libero.sh random libero_random
 ```
 
-The configs assume 8 GPUs; on fewer GPUs raise `gradient_accumulation_steps` to keep the effective batch at 256.
-
 ## Evaluation
-
-- RoboTwin 2.0: install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment, fill in
-  `inference/robotwin/Motus/paths_config.yml` (RoboTwin checkout, environment, checkpoint and model paths, the
-  `fusion*` fields of the checkpoint; `t5_device: cpu` keeps ~11 GB of GPU memory free), then
-  `bash inference/robotwin/Motus/eval_pool_v2.sh` from this directory (the runner adds this repository to the path
-  itself; nothing is copied into the RoboTwin checkout). 100 episodes per task and setting (`demo_clean`,
-  `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
-- LIBERO: `MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new
-  --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"`,
-  where the environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training
-  dependencies. 50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`.
 
 Both evaluators print the installed mask and check after the first evaluated task that the hook fired with the
 expected sequence layout.
+
+### RoboTwin 2.0
+
+Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
+`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
+`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
+
+```bash
+bash inference/robotwin/Motus/eval_pool_v2.sh
+```
+
+The runner adds this repository to the path itself; nothing is copied into the RoboTwin checkout. 100 episodes per
+task and setting (`demo_clean`, `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
+
+### LIBERO
+
+The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training dependencies.
+50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`:
+
+```bash
+MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new \
+    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"
+```
 
 ## Tests
 

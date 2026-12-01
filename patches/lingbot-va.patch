@@ -13,8 +13,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-04-28 23:34:14
-+++ b/README.md	2026-11-30 15:42:16
-@@ -1,581 +1,149 @@
++++ b/README.md	2026-11-30 16:02:41
+@@ -1,581 +1,165 @@
 -<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
 +# LingBot-VA with sparsified expert connectivity
  
@@ -25,19 +25,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  <a href="https://modelscope.cn/collections/Robbyant/LingBot-VA"><img src="https://img.shields.io/static/v1?label=%F0%9F%A4%96%20Model&message=ModelScope&color=purple"></a>
 -  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-Apache--2.0-green"></a>
 -</p>
-+This directory holds the LingBot-VA code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is [LingBot-VA](https://github.com/Robbyant/lingbot-va) at
-+commit `58c2ae5` plus the changes listed below; everything else is upstream code (the upstream paper PDF and teaser
-+video are not included). Installation, the released checkpoints (`lingbot-va-base`, `lingbot-va-posttrain-robotwin`,
-+`lingbot-va-posttrain-libero-long`), the released datasets and the dataset layout follow the upstream README at that
-+commit, kept here as `README_upstream.md`. The exact delta against upstream is `../../patches/lingbot-va.patch`.
-+License: Apache 2.0 (upstream `LICENSE.txt`, unchanged; our changes are released under the same license).
++The LingBot-VA code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based
++Robot Policy Models*: the upstream trainer, policy server and evaluation clients with the paper's expert-connectivity
++masks.
  
 -<p align="center">
 -  <img src="assets/teaser_v3.png" width="100%">
 -</p>
++| Upstream | Commit | Benchmarks | License | Delta |
++|---|---|---|---|---|
++| [Robbyant/lingbot-va](https://github.com/Robbyant/lingbot-va) | [`58c2ae5`](https://github.com/Robbyant/lingbot-va/commit/58c2ae5bac46bd8114065bea9d7d256eb67c16c3) | RoboTwin 2.0, LIBERO | Apache 2.0 (upstream `LICENSE.txt`, unchanged; our changes under the same license) | [`patches/lingbot-va.patch`](../../patches/lingbot-va.patch) |
+ 
++Everything not listed under *What was added* is upstream code (the upstream paper PDF and teaser video are not
++included). Installation, the released checkpoints (`lingbot-va-base`, `lingbot-va-posttrain-robotwin`,
++`lingbot-va-posttrain-libero-long`), the released datasets and the dataset layout follow the upstream README at that
++commit, kept here as `README_upstream.md`.
+ 
 +## What was added
  
+-https://github.com/user-attachments/assets/cec7b7a6-953b-4fa4-8f1a-47efc1fce547
 +| Where | What |
 +|---|---|
 +| `wan_va/modules/model.py` | The two fusion patterns in both attention paths: FlexAttention block masks for training (`layer_cutoff` restricts layers ≥ N to their own block; `pruning_mode='random'` builds one mask per layer from the keep table) and additive SDPA masks in the KV-cache inference path. `layer_cutoff`, `pruning_mode` and `random_seed` are model config fields, so they are written to `transformer/config.json` with every checkpoint and restored by `from_pretrained` at evaluation. |
@@ -52,7 +58,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
  
 +## Fusion patterns: paper ↔ code
  
--https://github.com/user-attachments/assets/cec7b7a6-953b-4fa4-8f1a-47efc1fce547
 +LingBot-VA runs its two experts, **video** and **action**, through one shared 30-layer Wan2.2 backbone and tells
 +them apart by an attention mask (the expert is the parity of a token's frame id: frame id = 2 × chunk index + expert).
 +Each layer therefore has four (query expert, key expert) blocks: two within-expert and two cross-expert, each
@@ -66,21 +71,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| Early-layer fusion, N layers | `early` | `LINGBOT_FUSION_LAYERS=N` | layers N–29 likewise |
 +| Random (ρ = 0.5) | `random` | `LINGBOT_RANDOM_SEED=<seed>` | in every layer each query expert keeps exactly one of the two key experts, drawn from the seed (60 of the 120 (layer, query expert, key expert) pairs); a query whose kept expert has no keys yet (first chunk) falls back to its own block |
  
+-## Table of Contents
 +In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`
 +plus `random_seed` for the random pattern. They are stored in `transformer/config.json`, so **evaluation needs no
 +flags**: the server restores the pattern a checkpoint was trained with and logs it as `[fusion] layer_cutoff=...
 +pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. A different seed is a
 +different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
 +loads with `attn_mode='torch'`); the flash-attention path cannot apply it and warns.
- 
-+## Training
- 
--## Table of Contents
-+Run every command below from this directory (`models/lingbot-va`) or pass absolute paths. Both launchers wrap the
-+upstream trainer (`python -m torch.distributed.run ... -m wan_va.train`) with the paper's configs. The trainer and
-+the server pass `attn_mode` explicitly (`flex` / `torch`), so the manual `config.json` edit described in the upstream
-+README is not needed here. Set `LINGBOT_WANDB=1` (and the `WANDB_*` variables of the upstream README) to log to
-+Weights & Biases.
  
 -- [News](#-news)
 -- [Model Download](#-model-download)
@@ -101,32 +98,50 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [License](#-license)
 -- [Citation](#citation)
 -- [Acknowledgments](#-acknowledgments)
-+**Data.** RoboTwin 2.0: the released `robotwin-clean-and-aug-lerobot` dataset (upstream README). LIBERO-Long: the
-+released `libero-long-lerobot`. Spatial / Object / Goal: converted from the raw LIBERO demonstrations (HF dataset
-+`yifengzhu-hf/LIBERO-datasets`) with `wan_va/dataset/libero_hdf5_to_lerobot.py` into the layout of
-+`libero-long-lerobot`: 60 fps 128 × 128 videos (libx264), Wan2.2 VAE latents normalized with the VAE's
-+`latents_mean` / `latents_std`, UMT5 embeddings of the task language, the released `empty_emb.pt`. The recipe
-+reproduces the released LIBERO-Long dataset from the raw LIBERO-10 files (actions, states and text exactly, latents to
-+bf16 precision), which is what `wan_va/dataset/check_libero_lerobot.py --official` verifies; for the other suites it
-+checks geometry, NaNs and the latent statistics against the released dataset. All suites use the LIBERO `norm_stat`
-+of `wan_va/configs/va_libero_cfg.py` (carried by the config, not by the dataset).
++## Training
  
 ----
--
++Run every command below from this directory (`models/lingbot-va`) or pass absolute paths. Both launchers wrap the
++upstream trainer (`python -m torch.distributed.run ... -m wan_va.train`) with the paper's configs. The trainer and
++the server pass `attn_mode` explicitly (`flex` / `torch`), so the manual `config.json` edit described in the upstream
++README is not needed here. Set `LINGBOT_WANDB=1` (and the `WANDB_*` variables of the upstream README) to log to
++Weights & Biases.
+ 
 -## 💫 Meet **LingBot-VA**!  We've built an AR diffusion framework for simultaneous world modeling and action! 🤖✨
--
++### Data
+ 
 -**LingBot-VA** has focused on:
 -- **Autoregressive Video-Action World Modeling**: Architecturally unifies visual dynamics prediction and action inference within a single interleaved sequence while maintaining their conceptual distinction.
 -- **High-efficiency Execution**: A dual-stream mixture-of-transformers(MoT) architecture with Asynchronous Execution and KV Cache.
 -- **Long-Horizon Performance and Generalization**: High improvements in sample efficiency, long-horizon success rates, and generalization to novel scenes.
--
++- **RoboTwin 2.0**: the released `robotwin-clean-and-aug-lerobot` dataset (upstream README).
++- **LIBERO-Long**: the released `libero-long-lerobot`.
++- **LIBERO Spatial / Object / Goal**: converted from the raw LIBERO demonstrations (HF dataset
++  `yifengzhu-hf/LIBERO-datasets`) with `wan_va/dataset/libero_hdf5_to_lerobot.py` into the layout of
++  `libero-long-lerobot`: 60 fps 128 × 128 videos (libx264), Wan2.2 VAE latents normalized with the VAE's
++  `latents_mean` / `latents_std`, UMT5 embeddings of the task language, the released `empty_emb.pt`. The recipe
++  reproduces the released LIBERO-Long dataset from the raw LIBERO-10 files (actions, states and text exactly, latents
++  to bf16 precision), which is what `wan_va/dataset/check_libero_lerobot.py --official` verifies; for the other suites
++  it checks geometry, NaNs and the latent statistics against the released dataset. All suites use the LIBERO
++  `norm_stat` of `wan_va/configs/va_libero_cfg.py` (carried by the config, not by the dataset).
++  ```bash
++  CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial --download \
++      --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot
++  python wan_va/dataset/check_libero_lerobot.py --dataset /data/libero_spatial-lerobot --reference /data/libero-long-lerobot
++  ```
+ 
 -# 🚀 News
 -- **[2026-04-24]** Weights for post-train on **LIBERO-LONG** released! (**IMPORTANT**: Ensure that `va_libero_cfg.action_snr_shift`, `va_libero_cfg.used_action_channel_ids` and `va_libero_cfg.norm_stat` in [`wan_va/configs/va_libero_cfg.py`](wan_va/configs/va_libero_cfg.py) are synchronized with the latest version of the repository.)
 -- **[2026-04-08]** Post-training and inference code for the **LIBERO** dataset is now available!
 -- **[2026-02-17]** Post-training code and dataset released! Support fine-tuning LingBot-VA on custom robotic manipulation datasets.
 -- **[2026-01-29]** Weights and code for shared backbone released! Please stay tuned for our separated version!
--
--
++### RoboTwin 2.0
+ 
++Dense is the released `lingbot-va-posttrain-robotwin` checkpoint evaluated as is. The sparse arms start from its
++weights and run 50k optimizer updates under their mask on `robotwin-clean-and-aug-lerobot`: effective batch 64 =
++8 GPUs × batch 1 × 8 accumulation steps, AdamW with lr 1e-5 constant after 10 warm-up steps, betas (0.9, 0.95),
++weight decay 0.1, gradient clipping 2.0, fp32 master weights with bf16 compute (FSDP2 mixed precision).
+ 
 -
 -
 ----
@@ -162,19 +177,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu126
 -pip install websockets einops diffusers==0.36.0 transformers==4.55.2 accelerate msgpack opencv-python matplotlib ftfy easydict
 -pip install flash-attn --no-build-isolation
-+CUDA_VISIBLE_DEVICES=0 python wan_va/dataset/libero_hdf5_to_lerobot.py --suite libero_spatial --download \
-+    --hdf5-root /data/libero_raw_hdf5 --out /data/libero_spatial-lerobot --model /ckpt/lingbot-va-base --reference /data/libero-long-lerobot
-+python wan_va/dataset/check_libero_lerobot.py --dataset /data/libero_spatial-lerobot --reference /data/libero-long-lerobot
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh early  runs/robotwin_early15
++LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
++  bash scripts/less_fusion/train_robotwin.sh random runs/robotwin_random
  ```
  
-+**RoboTwin 2.0 recipe** (paper Table 2). Dense is the released `lingbot-va-posttrain-robotwin` checkpoint evaluated
-+as is. The sparse arms start from its weights and run 50k optimizer updates under their mask on
-+`robotwin-clean-and-aug-lerobot`: effective batch 64 = 8 GPUs × batch 1 × 8 accumulation steps, AdamW with lr 1e-5
-+constant after 10 warm-up steps, betas (0.9, 0.95), weight decay 0.1, gradient clipping 2.0, fp32 master weights
-+with bf16 compute (FSDP2 mixed precision).
++### LIBERO
  
 -## ⚠️ Important: `attn_mode` Configuration
--
++One run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GPUs × batch 1 × 15 accumulation
++steps, the same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long: Dense is the released
++`lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on `libero-long-lerobot`.
++Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's data, and the sparse
++arms start from that run's 4k checkpoint:
+ 
 -> **You MUST change the `attn_mode` setting depending on whether you are training or running inference.**
 -> Since LingBot-VA is loaded via `from_pretrained`, this parameter is read from the model folder's **`transformer/config.json`**.
 -> You need to **manually edit** this file before launching.
@@ -267,46 +284,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -# multi-GPU
 -bash evaluation/robotwin/launch_server_multigpus.sh
-+LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
-+  bash scripts/less_fusion/train_robotwin.sh early  runs/robotwin_early15
-+LINGBOT_DATASET=/data/robotwin-clean-and-aug-lerobot LINGBOT_INIT=/ckpt/lingbot-va-posttrain-robotwin \
-+  bash scripts/less_fusion/train_robotwin.sh random runs/robotwin_random
- ```
- 
-- **Executing the Inference Client**
--```bash
--# single GPU
--task_name="adjust_bottle";
--save_root="results/";
--bash evaluation/robotwin/launch_client.sh ${save_root} ${task_name}
-+**LIBERO recipe** (paper Table 3), one run per suite. Every run is 5k optimizer updates (effective batch 120 = 8 GPUs
-+× batch 1 × 15 accumulation steps, the same optimizer settings) and the **4k checkpoint** is evaluated. LIBERO-Long:
-+Dense is the released `lingbot-va-posttrain-libero-long` checkpoint, the sparse arms start from its weights on
-+`libero-long-lerobot`. Spatial / Object / Goal: the dense reference is trained from `lingbot-va-base` on the suite's
-+data, and the sparse arms start from that run's 4k checkpoint:
- 
--# multi-GPU
--save_root="results/"
--task_group_id=0;
--bash evaluation/robotwin/launch_client_multigpus.sh ${save_root} ${task_group_id}
--```
--
--Related experiments results will be save in `/path/to/your/RoboTwin/${save_root}`. Please note that an `eval_result` folder is also generated. This is a native output from RoboTwin and is identical to the contents in the results folder; it can be safely ignored.
--It is important to note that the inference server and client must be deployed on the same machine. For launching multi-GPU client, we padded the original 50 tasks to 56 via duplication and partitioned them into 7 groups to align with the 8-GPU configuration of our inference node. You can specify the `task_group_id` (0-6) to select a particular group for inference. For detailed grouping configurations, please refer to `evaluation/robotwin/launch_client_multigpus.sh`.
--
--> **GPU Memory Requirements**: Approximately **24GB VRAM** for single-GPU RoboTwin evaluation with offload mode enabled (VAE and text_encoder offloaded to CPU).
--
--
--### Evaluation on LIBERO
--Follow the official instructions to install LIBERO, then launch the server and client:
--
--
- ```bash
--# server
--bash evaluation/libero/launch_server.sh
--
--# client
--bash evaluation/libero/launch_client.sh
 +# Spatial, Object, Goal: dense reference, then the sparse arms from its 4k checkpoint
 +LINGBOT_DATASET=/data/libero_spatial-lerobot LINGBOT_INIT=/ckpt/lingbot-va-base \
 +  bash scripts/less_fusion/train_libero.sh dense  runs/libero_spatial_dense
@@ -321,28 +298,78 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +  bash scripts/less_fusion/train_libero.sh random runs/libero_long_random
  ```
  
--### Run Image to Video-Action Generation
-+**Checkpoints and resuming.** Checkpoints are written to `<save_root>/checkpoints/checkpoint_step_N/transformer/`
-+(diffusers format, with the fusion fields in its `config.json`). The two newest also hold `training_state.pt`; to
-+continue an interrupted run, set `LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N` with the same
-+`save_root`, dataset, initial checkpoint and `LINGBOT_FUSION*` variables (the trainer refuses a different pattern).
-+The optimizer, learning-rate schedule and step are restored and the saved epoch's data order is replayed from its
-+beginning; the master weights are reloaded from the bf16 checkpoint, so a resumed run is not bit-identical to an
-+uninterrupted one. `LINGBOT_FUSION_LAYERS` (early) and `LINGBOT_RANDOM_SEED` (random) select other patterns;
-+`LINGBOT_STEPS`, `LINGBOT_GRAD_ACCUM` and `LINGBOT_SAVE_INTERVAL` override the recipe.
+- **Executing the Inference Client**
+-```bash
+-# single GPU
+-task_name="adjust_bottle";
+-save_root="results/";
+-bash evaluation/robotwin/launch_client.sh ${save_root} ${task_name}
++### Checkpoints and resuming
  
--We also provide a script for image to video-action generation:
+-# multi-GPU
+-save_root="results/"
+-task_group_id=0;
+-bash evaluation/robotwin/launch_client_multigpus.sh ${save_root} ${task_group_id}
+-```
++Checkpoints are written to `<save_root>/checkpoints/checkpoint_step_N/transformer/` (diffusers format, with the
++fusion fields in its `config.json`). The two newest also hold `training_state.pt`; to continue an interrupted run, set
++`LINGBOT_RESUME_FROM=<save_root>/checkpoints/checkpoint_step_N` with the same `save_root`, dataset, initial checkpoint
++and `LINGBOT_FUSION*` variables (the trainer refuses a different pattern). The optimizer, learning-rate schedule and
++step are restored and the saved epoch's data order is replayed from its beginning; the master weights are reloaded
++from the bf16 checkpoint, so a resumed run is not bit-identical to an uninterrupted one. `LINGBOT_FUSION_LAYERS`
++(early) and `LINGBOT_RANDOM_SEED` (random) select other patterns; `LINGBOT_STEPS`, `LINGBOT_GRAD_ACCUM` and
++`LINGBOT_SAVE_INTERVAL` override the recipe.
+ 
+-Related experiments results will be save in `/path/to/your/RoboTwin/${save_root}`. Please note that an `eval_result` folder is also generated. This is a native output from RoboTwin and is identical to the contents in the results folder; it can be safely ignored.
+-It is important to note that the inference server and client must be deployed on the same machine. For launching multi-GPU client, we padded the original 50 tasks to 56 via duplication and partitioned them into 7 groups to align with the 8-GPU configuration of our inference node. You can specify the `task_group_id` (0-6) to select a particular group for inference. For detailed grouping configurations, please refer to `evaluation/robotwin/launch_client_multigpus.sh`.
 +## Evaluation
  
--```bash
--NGPU=1 CONFIG_NAME='robotwin_i2av' bash script/run_launch_va_server_sync.sh
--```
+-> **GPU Memory Requirements**: Approximately **24GB VRAM** for single-GPU RoboTwin evaluation with offload mode enabled (VAE and text_encoder offloaded to CPU).
++### Checkpoint layout
+ 
 +The evaluation server loads a checkpoint directory with `transformer/`, `vae/`, `text_encoder/` and `tokenizer/`; for
 +a trained checkpoint, link the three frozen parts from the released checkpoint:
  
+-### Evaluation on LIBERO
+-Follow the official instructions to install LIBERO, then launch the server and client:
+-
+-
+ ```bash
+-# server
+-bash evaluation/libero/launch_server.sh
+-
+-# client
+-bash evaluation/libero/launch_client.sh
++mkdir eval_ckpt && ln -s $PWD/runs/libero_spatial_early15/checkpoints/checkpoint_step_4000/transformer eval_ckpt/transformer
++for d in vae text_encoder tokenizer; do ln -s /ckpt/lingbot-va-posttrain-libero-long/$d eval_ckpt/$d; done
+ ```
+ 
+-### Run Image to Video-Action Generation
++### Pools
+ 
+-We also provide a script for image to video-action generation:
++The two pool scripts run the paper's protocol with one resident policy server per GPU and a pool of simulator
++clients that refills a GPU as soon as its task finishes (upstream's `evaluation/` server and clients underneath). The
++pattern comes from the checkpoint (`LINGBOT_FUSION*` is ignored here). Both pools are resumable, write
++`RUN_INFO.txt` (checkpoint and fusion fields) next to the results and aggregate at the end.
+ 
+ ```bash
+-NGPU=1 CONFIG_NAME='robotwin_i2av' bash script/run_launch_va_server_sync.sh
++# RoboTwin 2.0: 50 tasks x 100 episodes, clean and randomized settings (results under the RoboTwin checkout)
++LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin                          bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
++LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin TASK_CONFIG=demo_randomized bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
++# LIBERO: 10 tasks x 50 episodes per suite (libero_spatial | libero_object | libero_goal | libero_10 = LIBERO-Long)
++LINGBOT_EVAL_CKPT=eval_ckpt LIBERO_ROOT=/path/to/LIBERO bash scripts/less_fusion/eval_pool_libero.sh 50 libero_spatial
+ ```
+ 
 -> **GPU Memory Requirements**: Approximately **18GB VRAM** for single-GPU i2av inference with offload mode enabled (VAE and text_encoder offloaded to CPU).
--
--
++The RoboTwin and LIBERO environments are the upstream ones (`README_upstream.md`: RoboTwin 2.0 at `2eeec322` with the
++listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports, output tags and the per-task client
++time limit (`CLIENT_TIMEOUT`, RoboTwin) are environment variables (see the script headers); two LIBERO instances can
++share a host with disjoint GPUs and ports.
+ 
++## Tests
+ 
 -## Post-Training LingBot-VA
 -
 -We support post-training (fine-tuning) LingBot-VA on custom robotic manipulation datasets. The training pipeline uses FSDP for distributed training and integrates with [LeRobot](https://github.com/huggingface/lerobot) dataset format.
@@ -353,36 +380,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
  ```bash
 -pip install lerobot==0.3.3 scipy wandb --no-deps
-+mkdir eval_ckpt && ln -s $PWD/runs/libero_spatial_early15/checkpoints/checkpoint_step_4000/transformer eval_ckpt/transformer
-+for d in vae text_encoder tokenizer; do ln -s /ckpt/lingbot-va-posttrain-libero-long/$d eval_ckpt/$d; done
++python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table (two pinned reference tables), config persistence
++python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
++python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
++                                            #      (run `modified` here and `original` in an upstream checkout, then `compare`; see its header)
  ```
- 
+-
 -### Data Preparation
-+The two pool scripts run the paper's protocol with one resident policy server per GPU and a pool of simulator
-+clients that refills a GPU as soon as its task finishes (upstream's `evaluation/` server and clients underneath). The
-+pattern comes from the checkpoint (`LINGBOT_FUSION*` is ignored here). Both pools are resumable, write
-+`RUN_INFO.txt` (checkpoint and fusion fields) next to the results and aggregate at the end.
- 
+-
 -Download the post-training dataset from HuggingFace:
 -
- ```bash
+-```bash
 -huggingface-cli download --repo-type dataset robbyant/robotwin-clean-and-aug-lerobot --local-dir /path/to/your/dataset
-+# RoboTwin 2.0: 50 tasks x 100 episodes, clean and randomized settings (results under the RoboTwin checkout)
-+LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin                          bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
-+LINGBOT_EVAL_CKPT=eval_ckpt ROBOTWIN_ROOT=/path/to/RoboTwin TASK_CONFIG=demo_randomized bash scripts/less_fusion/eval_pool_robotwin.sh 100 0
-+# LIBERO: 10 tasks x 50 episodes per suite (libero_spatial | libero_object | libero_goal | libero_10 = LIBERO-Long)
-+LINGBOT_EVAL_CKPT=eval_ckpt LIBERO_ROOT=/path/to/LIBERO bash scripts/less_fusion/eval_pool_libero.sh 50 libero_spatial
- ```
- 
+-```
+-
 -### Custom Dataset Preparation
-+The RoboTwin and LIBERO environments are the upstream ones (`README_upstream.md`: RoboTwin 2.0 at `2eeec322` with the
-+listed requirement pins; LIBERO with MuJoCo EGL rendering). `GPUS`, `PY`, ports, output tags and the per-task client
-+time limit (`CLIENT_TIMEOUT`, RoboTwin) are environment variables (see the script headers); two LIBERO instances can
-+share a host with disjoint GPUs and ports.
- 
+-
 -If you want to fine-tune LingBot-VA on your own robotic manipulation data, follow these steps:
-+## Tests
- 
+-
 -#### Example Dataset
 -
 -We provide a converted example dataset based on data from [Issue #29](https://github.com/Robbyant/lingbot-va/issues/29). This dataset has been converted into the expected format and is fully supported for training. You can download it to understand the required data structure:
@@ -492,17 +507,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
 -### Training
 -
- ```bash
+-```bash
 -# RoboTwin
 -NGPU=8 CONFIG_NAME='robotwin_train' bash script/run_va_posttrain.sh
 -
 -# LIBERO
 -NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
-+python tests/test_fusion_mask.py            # CPU: mask wiring, random keep table (two pinned reference tables), config persistence
-+python tests/test_layercut_perlayer.py      # GPU: layers < N bit-identical to dense, layers >= N changed
-+python tests/test_layercut_bitexact.py ...  # GPU: this code under the dense pattern == upstream code, bit for bit
-+                                            #      (run `modified` here and `original` in an upstream checkout, then `compare`; see its header)
- ```
+-```
 -
 -For better training performance, use a larger global batch size (e.g., 32, 64). If you have limited GPU resources, you can increase `gradient_accumulation_steps` to achieve a larger effective batch size.
 -

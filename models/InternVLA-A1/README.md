@@ -1,10 +1,14 @@
 # InternVLA-A1 with sparsified expert connectivity
 
-This directory holds the InternVLA-A1 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series)
-at commit `a370759` (on that repository's `InternVLA-A1` branch; `master` is InternVLA-A1.5) plus the changes listed
-below; everything else is upstream code, kept with its documentation (`README_upstream.md`, `tutorials/`,
-`evaluation/RoboTwin/README.md`). The exact delta against upstream is `../../patches/InternVLA-A1.patch`.
+The InternVLA-A1 code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based
+Robot Policy Models*: the upstream training and evaluation stack with the paper's expert-connectivity masks.
+
+| Upstream | Commit | Benchmarks | License | Delta |
+|---|---|---|---|---|
+| [Sage-PhysicalAI/InternVLA-A-series](https://github.com/Sage-PhysicalAI/InternVLA-A-series) (formerly InternRobotics/InternVLA-A1; the A1 code is on its `InternVLA-A1` branch, `master` is A1.5) | [`a370759`](https://github.com/Sage-PhysicalAI/InternVLA-A-series/commit/a3707592607575aac35355ecf010264f666a700b) | RoboTwin 2.0, LIBERO | CC BY-NC-SA 4.0 (see below) | [`patches/InternVLA-A1.patch`](../../patches/InternVLA-A1.patch) |
+
+Everything not listed under *What was added* is upstream code, kept with its documentation (`README_upstream.md`,
+`tutorials/`, `evaluation/RoboTwin/README.md`).
 
 **License.** Upstream InternVLA-A1 is released under CC BY-NC-SA 4.0 (`LICENSE`; non-commercial, share-alike). The
 changes in this directory and the fine-tuned InternVLA-A1 checkpoints we release are therefore under CC BY-NC-SA 4.0 as
@@ -52,28 +56,33 @@ Installation follows `tutorials/installation.md`. Both launchers wrap `accelerat
 8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
 over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
 
-**Data.** RoboTwin 2.0: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
-`tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
-launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
-LIBERO: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own statistics, see
-`evaluation/LIBERO/README.md`):
-```bash
-hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
-```
+### Data
 
-**RoboTwin 2.0** (paper Table 2). Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated
-as is. The sparse arms start from its weights and run 200k optimizer steps under their mask with delta actions
-normalised by the external `aloha/delta` statistics:
+- **RoboTwin 2.0**: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
+  `tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
+  launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
+- **LIBERO**: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own statistics, see
+  `evaluation/LIBERO/README.md`):
+  ```bash
+  hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
+  ```
+
+### RoboTwin 2.0
+
+Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
+its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
+statistics:
 
 ```bash
 HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
 HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
 ```
 
-**LIBERO** (paper Table 3). The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's
-Dense is its 40k checkpoint. The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the
-paper evaluates their 50k checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same
-schedule and stops there).
+### LIBERO
+
+The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's Dense is its 40k checkpoint.
+The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the paper evaluates their 50k
+checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same schedule and stops there).
 
 ```bash
 HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
@@ -83,17 +92,24 @@ HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/04000
     bash scripts/less_fusion/train_libero.sh random
 ```
 
+### Checkpoints
+
 Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
 `RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
 
 ## Evaluation
 
 Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
-holds `run_meta.json` (the pool's settings, including the fusion pattern), `run/results.jsonl` (one line per task),
-`run/errors.jsonl` (crashed tasks, retried by `resume <run dir>`), `run/summary.json` (per-setting and overall means)
-and the rollout videos under `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`.
+holds:
 
-**RoboTwin 2.0.** Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
+- `run_meta.json`: the pool's settings, including the fusion pattern
+- `run/results.jsonl`: one line per task; `run/errors.jsonl`: crashed tasks, retried by `resume <run dir>`
+- `run/summary.json`: per-setting and overall means
+- `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`: the rollout videos
+
+### RoboTwin 2.0
+
+Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
 `evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
 `demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
 
@@ -107,8 +123,10 @@ GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool
     --test-num 100 --tag early14 --yes
 ```
 
-**LIBERO.** Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50
-episodes with the InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
+### LIBERO
+
+Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50 episodes with the
+InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
 
 ```bash
 LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \

@@ -19,25 +19,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/.gitignore b/.gitignore
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-11-30 15:42:16
-@@ -1,201 +1,99 @@
++++ b/README.md	2026-11-30 16:02:41
+@@ -1,201 +1,120 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
 -<!-- markdownlint-disable html -->
 -<!-- markdownlint-disable no-duplicate-header -->
-+This directory holds the Motus code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is [Motus](https://github.com/thu-ml/Motus) at
-+commit `f771216` plus the changes listed below; everything else is upstream code. Installation, the pretrained
-+checkpoints (`Motus`, `Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline
-+follow the upstream documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as
-+`README_upstream.md`). The exact delta against upstream is `../../patches/Motus.patch`. License: Apache 2.0 (upstream
-+`LICENSE`, unchanged; our changes are released under the same license).
++The Motus code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based Robot
++Policy Models*: the upstream trainer and evaluators with the paper's expert-connectivity masks.
  
 -<div align="center">
 -  <h1>Motus: A Unified Latent Action World Model</h1>
 -</div>
-+## What was added
++| Upstream | Commit | Benchmarks | License | Delta |
++|---|---|---|---|---|
++| [thu-ml/Motus](https://github.com/thu-ml/Motus) | [`f771216`](https://github.com/thu-ml/Motus/commit/f771216802b8a1601599422f12088bee3c068c14) | RoboTwin 2.0, LIBERO | Apache 2.0 (upstream `LICENSE`, unchanged; our changes under the same license) | [`patches/Motus.patch`](../../patches/Motus.patch) |
  
 -<div align="center" style="line-height: 1;">
 -  <a href="https://motus-robotics.github.io/motus"><img alt="Homepage"
@@ -54,18 +51,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  <a href="LICENSE"><img alt="License"
 -    src="https://img.shields.io/badge/License-Apache--2.0-f5de53?logo=apache&color=f5de53"/></a>
 -</div>
-+| Where | What |
-+|---|---|
-+| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
-+| `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
-+| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
-+| `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
-+| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random}.yaml` | The paper's arms |
-+| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
-+| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
-+| `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
-+| `scripts/less_fusion/` | Training launchers for the paper's arms |
-+| `train/test_fusion_mask.py` | Mask unit tests (two pinned reference masks) |
++Everything not listed under *What was added* is upstream code. Installation, the pretrained checkpoints (`Motus`,
++`Motus_robotwin2`, Wan2.2-TI2V-5B, Qwen3-VL-2B-Instruct) and the RoboTwin data pipeline follow the upstream
++documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream README, kept as `README_upstream.md`).
  
 -## Table of Contents
 -- [Table of Contents](#table-of-contents)
@@ -79,20 +67,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [Training](#training)
 -- [Troubleshooting](#troubleshooting)
 -- [Citation](#citation)
-+## Fusion patterns: paper ↔ code
++## What was added
  
 -## Overview
-+Motus fuses three experts (Video, Action, Und) in one joint self-attention per layer: a 3 × 3 grid of
-+(query expert, key expert) blocks, 270 blocks over the 30 layers. The three diagonal blocks of a layer are
-+within-expert attention, the six off-diagonal ones are cross-expert attention.
++| Where | What |
++|---|---|
++| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
++| `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
++| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
++| `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
++| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random}.yaml` | The paper's arms |
++| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
++| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
++| `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
++| `scripts/less_fusion/` | Training launchers for the paper's arms |
++| `train/test_fusion_mask.py` | Mask unit tests (two pinned reference masks) |
  
 -**Motus** is a **unified latent action world model** that leverages existing pretrained models and rich, sharable motion information. Motus introduces a **Mixture-of-Transformers (MoT)** architecture to integrate three experts (understanding, action, and video generation) and adopts a **UniDiffuser-style scheduler** to enable flexible switching between different modeling modes (World Models, Vision-Language-Action Models, Inverse Dynamics Models, Video Generation Models, and Video-Action Joint Prediction Models). Motus further leverages **optical flow** to learn **latent actions** and adopts a **three-phase training pipeline** and **six-layer data pyramid**, thereby extracting pixel-level "delta action" and enabling large-scale action pretraining.
-+| Paper | Flags | Removed blocks |
-+|---|---|---|
-+| Dense | `--fusion dense` (default) | none |
-+| Early-half fusion (N = 15) | `--fusion early --fusion_layers 15` | the 6 cross-expert blocks of layers 15–29 (90 blocks) |
-+| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the cross-expert blocks of layers N–29 |
-+| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
++## Fusion patterns: paper ↔ code
  
 -| Component | Base Model | Parameters |
 -|-----------|------------|------------|
@@ -101,21 +93,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -| **Action Expert** | - | ~641.5M |
 -| **Understanding Expert** | - | ~253.5M |
 -| **Total** | - | **~8B** |
++Motus fuses three experts (Video, Action, Und) in one joint self-attention per layer: a 3 × 3 grid of
++(query expert, key expert) blocks, 270 blocks over the 30 layers. The three diagonal blocks of a layer are
++within-expert attention, the six off-diagonal ones are cross-expert attention.
+ 
+-**Key Results (RoboTwin 2.0 Simulation.** With 50 clean and 500 randomized data entries per task, we merge the data from all 50 tasks for multi-task training.):
+-- **87.02%** average success rate (+15% over X-VLA, +45% over π₀.₅)
++| Paper | Flags | Removed blocks |
++|---|---|---|
++| Dense | `--fusion dense` (default) | none |
++| Early-half fusion (N = 15) | `--fusion early --fusion_layers 15` | the 6 cross-expert blocks of layers 15–29 (90 blocks) |
++| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the cross-expert blocks of layers N–29 |
++| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
+ 
+-## Updates
 +The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
 +through `paths_config.yml`, `inference/libero/inference_libero_eval.py` through `--args.fusion ...`). The mask lives
 +in the forward pass, not in the checkpoint: evaluate a checkpoint with the settings it was trained with. A different
 +seed is a different random mask.
- 
--**Key Results (RoboTwin 2.0 Simulation.** With 50 clean and 500 randomized data entries per task, we merge the data from all 50 tasks for multi-task training.):
--- **87.02%** average success rate (+15% over X-VLA, +45% over π₀.₅)
-+## Training
- 
--## Updates
-+**Data.** RoboTwin 2.0: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
-+`data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written. LIBERO:
-+`python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts HF
-+`lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
-+environment).
  
 -- [2025-12-16] **Initial release of Motus with pretrained checkpoints and training code.**
 -- [2025-12-20] **Simple RoboTwin inference**
@@ -124,36 +119,45 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -- [2025-12-26] **MultiLeRobotDataset format support**
 -- [2025-12-27] **RoboTwin raw dataset conversion**
 -- [2025-12-27] **Three-view image concatenation scripts**
-+**Recipe.** Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01,
-+lr 5e-5 with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
-+`configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
-+optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
-+which is the directory the evaluators and `finetune.checkpoint_path` take.
++## Training
  
 -We welcome community members to help maintain and extend Motus. Welcome to join the Motus community and contribute together!
-+**RoboTwin 2.0** (paper Table 2). Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms
-+start from its weights and run 40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the
-+config, then:
++### Data
  
 -## Requirements
--
++- **RoboTwin 2.0**: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
++  `data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written.
++- **LIBERO**: `python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts
++  HF `lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
++  environment).
+ 
 -| Mode | VRAM | Recommended GPU |
 -|------|------|-----------------|
 -| Inference (with pre-encoded T5) | > 24 GB | RTX 5090 |
 -| Inference (without pre-encoded T5) | ~ 41 GB | A100 (40GB) / A100 (80GB) / H100 / B200 |
 -| Training | > 80 GB | A100 (80GB) / H100 / B200 |
--
++### Recipe
+ 
 -## Installation
--
- ```bash
++Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01, lr 5e-5
++with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
++`configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
++optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
++which is the directory the evaluators and `finetune.checkpoint_path` take. The configs assume 8 GPUs; on fewer GPUs
++raise `gradient_accumulation_steps` to keep the effective batch at 256.
+ 
+-```bash
 -# Clone the repository
 -git clone https://github.com/thu-ml/Motus.git
 -cd Motus
--
++### RoboTwin 2.0
+ 
 -# Create conda environment
 -conda create -n motus python=3.10 -y
 -conda activate motus
--
++Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms start from its weights and run
++40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the config, then:
+ 
 -# install torch (cuda12.8)
 -pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 -
@@ -166,18 +170,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -# (Optinal) Install lerobot dependencies
 -pip install --no-deps lerobot==0.3.2
 -pip install -r requirements/lerobot.txt
++```bash
 +bash scripts/less_fusion/train_robotwin.sh early  robotwin_early15
 +bash scripts/less_fusion/train_robotwin.sh random robotwin_random
  ```
  
 -## Model Checkpoints
-+**LIBERO** (paper Table 3). Train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse
-+arms from its 15k checkpoint (15k updates): set `finetune.checkpoint_path` in `configs/libero_early.yaml` and
++### LIBERO
+ 
+-We provide multiple checkpoints for different use cases:
++Train the dense reference (30k updates from the released Stage-2 `Motus`), then the sparse arms from its 15k
++checkpoint (15k updates): set `finetune.checkpoint_path` in `configs/libero_early.yaml` and
 +`configs/libero_random.yaml` to `checkpoints/libero/libero_dense/checkpoint_step_15000/pytorch_model` for the run
 +names below.
  
--We provide multiple checkpoints for different use cases:
--
 -| Model | Use Case | Description | Checkpoint Path |
 -|-------|----------|-------------|-----------------|
 -| **Motus_Wan2_2_5B_pretrain** | Pretrain / VGM Backbone | Stage 1 VGM pretrained checkpoint | [`motus-robotics/Motus_Wan2_2_5B_pretrain`](https://huggingface.co/motus-robotics/Motus_Wan2_2_5B_pretrain) |
@@ -213,40 +219,40 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -    checkpoint_path: "./pretrained_models/Qwen3-VL-2B-Instruct"
 -    config_path: "./pretrained_models/Qwen3-VL-2B-Instruct"
 -```
-+The configs assume 8 GPUs; on fewer GPUs raise `gradient_accumulation_steps` to keep the effective batch at 256.
- 
--## Data Format
 +## Evaluation
  
--Motus supports three types of datasets with specific directory structures for optimal training and inference.
-+- RoboTwin 2.0: install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment, fill in
-+  `inference/robotwin/Motus/paths_config.yml` (RoboTwin checkout, environment, checkpoint and model paths, the
-+  `fusion*` fields of the checkpoint; `t5_device: cpu` keeps ~11 GB of GPU memory free), then
-+  `bash inference/robotwin/Motus/eval_pool_v2.sh` from this directory (the runner adds this repository to the path
-+  itself; nothing is copied into the RoboTwin checkout). 100 episodes per task and setting (`demo_clean`,
-+  `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
-+- LIBERO: `MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new
-+  --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"`,
-+  where the environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training
-+  dependencies. 50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`.
- 
--**📖 See detailed guide:** [**Data Format Guide**](DATA_FORMAT.md)
+-## Data Format
 +Both evaluators print the installed mask and check after the first evaluated task that the hook fired with the
 +expected sequence layout.
+ 
+-Motus supports three types of datasets with specific directory structures for optimal training and inference.
++### RoboTwin 2.0
+ 
+-**📖 See detailed guide:** [**Data Format Guide**](DATA_FORMAT.md)
++Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
++`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
++`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
  
 -**Quick Overview:**
 -- **RoboTwin 2.0**: Simulation data with clean/randomized splits
 -- **Real-World**: AC-One, Aloha-Agilex-2 robot data
-+## Tests
++```bash
++bash inference/robotwin/Motus/eval_pool_v2.sh
++```
  
 -**Data Conversion Tools:**
 -- [RoboTwin Dataset Converter](data/robotwin2/robotwin_data_convert/README.md)
 -- [Multi-Camera Concatenation](data/utils/multi_camera_concat.py)
--
++The runner adds this repository to the path itself; nothing is copied into the RoboTwin checkout. 100 episodes per
++task and setting (`demo_clean`, `demo_randomized`); resumable; `aggregate_results.py` writes `summary.json`.
+ 
 -## Running Inference
--
++### LIBERO
+ 
 -**📖 See detailed guide:** [**Inference Guide**](INFERENCE.md)
--
++The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on top of the training dependencies.
++50 episodes per task; the in-process evaluator is `inference/libero/inference_libero_eval.py`:
+ 
 -- **RoboTwin 2.0**: [Evaluation Setup](inference/robotwin/Motus/README.md)
 -- **Real-World**: Minimal inference without robot environment
 -
@@ -291,10 +297,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -      primaryClass={cs.CV},
 -      url={https://arxiv.org/abs/2512.13030}, 
 -}
--```
--
++```bash
++MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new \
++    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"
+ ```
+ 
 -Thank you!
--
++## Tests
+ 
 +`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
 +mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README_upstream.md b/README_upstream.md

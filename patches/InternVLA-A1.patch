@@ -456,30 +456,37 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/LICENSE b/LICENSE
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-11-30 15:42:16
-@@ -1,153 +1,122 @@
++++ b/README.md	2026-11-30 16:02:41
+@@ -1,153 +1,140 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
 -# InternVLA-A1: Unifying Understanding, Generation, and Action for Robotic Manipulation​
-+This directory holds the InternVLA-A1 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-+Mixture-of-Transformer based Robot Policy Models*. It is [InternVLA-A1](https://github.com/Sage-PhysicalAI/InternVLA-A-series)
-+at commit `a370759` (on that repository's `InternVLA-A1` branch; `master` is InternVLA-A1.5) plus the changes listed
-+below; everything else is upstream code, kept with its documentation (`README_upstream.md`, `tutorials/`,
-+`evaluation/RoboTwin/README.md`). The exact delta against upstream is `../../patches/InternVLA-A1.patch`.
++The InternVLA-A1 code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based
++Robot Policy Models*: the upstream training and evaluation stack with the paper's expert-connectivity masks.
  
 -</div>
-+**License.** Upstream InternVLA-A1 is released under CC BY-NC-SA 4.0 (`LICENSE`; non-commercial, share-alike). The
-+changes in this directory and the fine-tuned InternVLA-A1 checkpoints we release are therefore under CC BY-NC-SA 4.0 as
-+well, unlike the other model directories of this repository.
++| Upstream | Commit | Benchmarks | License | Delta |
++|---|---|---|---|---|
++| [Sage-PhysicalAI/InternVLA-A-series](https://github.com/Sage-PhysicalAI/InternVLA-A-series) (formerly InternRobotics/InternVLA-A1; the A1 code is on its `InternVLA-A1` branch, `master` is A1.5) | [`a370759`](https://github.com/Sage-PhysicalAI/InternVLA-A-series/commit/a3707592607575aac35355ecf010264f666a700b) | RoboTwin 2.0, LIBERO | CC BY-NC-SA 4.0 (see below) | [`patches/InternVLA-A1.patch`](../../patches/InternVLA-A1.patch) |
  
 -![image description](assets/teaser_internvla-a1.jpg)
-+## What was added
++Everything not listed under *What was added* is upstream code, kept with its documentation (`README_upstream.md`,
++`tutorials/`, `evaluation/RoboTwin/README.md`).
  
 -[![Paper](https://img.shields.io/badge/Paper-arXiv-red.svg)](https://internrobotics.github.io/internvla-a1.github.io/paper/InternVLA_A1.pdf)
 -[![Data](https://img.shields.io/badge/Model-HuggingFace-blue?logo=huggingface)](https://huggingface.co/InternRobotics/InternVLA-A1-3B)
 -[![Data](https://img.shields.io/badge/Data-HuggingFace-blue?logo=huggingface)](https://huggingface.co/datasets/InternRobotics/InternData-A1)
 -[![Website](https://img.shields.io/badge/Website-Pages-blue.svg)](https://internrobotics.github.io/internvla-a1.github.io/)
++**License.** Upstream InternVLA-A1 is released under CC BY-NC-SA 4.0 (`LICENSE`; non-commercial, share-alike). The
++changes in this directory and the fine-tuned InternVLA-A1 checkpoints we release are therefore under CC BY-NC-SA 4.0 as
++well, unlike the other model directories of this repository.
+ 
+-## 🔥 Highlights
+-> **InternVLA-A1** unifies scene ***understanding***, visual foresight ***generation***, and ***action*** execution into a single framework.
++## What was added
+ 
+-![image description](assets/method_internvla-a1.jpg)
 +| Where | What |
 +|---|---|
 +| `src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py` | The sparsification mask: `FusionSpec`, the per-layer block masks of the early-layer and random patterns, an eager attention kernel that applies them (pre-softmax in training, post-softmax in evaluation), and the install functions used by the trainer and the evaluation harnesses |
@@ -491,35 +498,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
 +| `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
  
--## 🔥 Highlights
--> **InternVLA-A1** unifies scene ***understanding***, visual foresight ***generation***, and ***action*** execution into a single framework.
+-- 🔮 *The Core: Synergizes MLLM's semantic understanding with world-model-style dynamic prediction, enabling it to "imagine" the future and guide adaptive actions.*
+-- 🚀 *The Fuel: Enables joint training on heterogeneous data sources over real-world robot data, synthetic simulation data, and egocentric human videos.*
+-- ⚡ *The Output: Tackles highly dynamic scenarios with effortless mastery.*
 +## Fusion patterns: paper ↔ code
  
--![image description](assets/method_internvla-a1.jpg)
+->  **InternVLA-A1** delivers superior performance across both real-world deployments and simulation benchmarks.
+-- **Real-World:** Robust execution across 12 diverse tasks, including dynamic scenarios such as conveyor belt sorting.
 +InternVLA-A1 fuses three experts, **Und** (Qwen3-VL), **Gen** and **Act**, in one layer-aligned joint attention: at
 +layer *L* the Act queries read the Und, Gen and Act keys of layer *L*, the Gen queries read the Und and Gen keys, Und
 +queries read only Und keys. Per layer that is five (query expert, key expert) blocks, 140 over the 28 layers, 84 of
 +them cross-expert.
- 
--- 🔮 *The Core: Synergizes MLLM's semantic understanding with world-model-style dynamic prediction, enabling it to "imagine" the future and guide adaptive actions.*
--- 🚀 *The Fuel: Enables joint training on heterogeneous data sources over real-world robot data, synthetic simulation data, and egocentric human videos.*
--- ⚡ *The Output: Tackles highly dynamic scenarios with effortless mastery.*
-+| Paper | Flags | Removed blocks |
-+|---|---|---|
-+| Dense | `--fusion dense` (default) | none |
-+| Early-half fusion (N = 14) | `--fusion early --fusion_layers 14` | Act→Und, Act→Gen and Gen→Und of layers 14–27 (42 blocks) |
-+| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the same blocks of layers N–27 |
-+| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
- 
-->  **InternVLA-A1** delivers superior performance across both real-world deployments and simulation benchmarks.
--- **Real-World:** Robust execution across 12 diverse tasks, including dynamic scenarios such as conveyor belt sorting.
-+The same flags go to training (`lerobot_train_with_fusion_mask.py`) and evaluation (`--args.fusion ...` in the
-+harnesses, `--fusion ...` in the pools). The mask is applied at forward time, not stored in the checkpoint: evaluate a
-+checkpoint under the pattern it was trained with. Training masks the removed key blocks before the softmax of the
-+joint attention; evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and
-+renormalises. The two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log
-+`[fusion] ...` with the removed block counts, and the pools record the pattern in `run_meta.json`. A different seed
-+is a different random mask.
  
 -<table width="100%">
 -  <tr>
@@ -545,62 +534,60 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -    </td>
 -  </tr>
 -</table>
-+## Training
++| Paper | Flags | Removed blocks |
++|---|---|---|
++| Dense | `--fusion dense` (default) | none |
++| Early-half fusion (N = 14) | `--fusion early --fusion_layers 14` | Act→Und, Act→Gen and Gen→Und of layers 14–27 (42 blocks) |
++| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the same blocks of layers N–27 |
++| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
  
 -- **Simulation:** State-of-the-art results on RoboTwin 2.0 Benchmark (averaged over 50 tasks)
-+Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
-+`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
-+8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
-+over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
++The same flags go to training (`lerobot_train_with_fusion_mask.py`) and evaluation (`--args.fusion ...` in the
++harnesses, `--fusion ...` in the pools). The mask is applied at forward time, not stored in the checkpoint: evaluate a
++checkpoint under the pattern it was trained with. Training masks the removed key blocks before the softmax of the
++joint attention; evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and
++renormalises. The two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log
++`[fusion] ...` with the removed block counts, and the pools record the pattern in `run_meta.json`. A different seed
++is a different random mask.
  
 -| Metric | $\pi_0$ | $\pi_{0.5}$ | **InternVLA-A1-3B** |
 -|--------|---------|-------------|---------------------|
 -| Avg. Success (Easy) | 79.98% | 86.76% | **89.40%**   |
 -| Avg. Success (Hard) | 79.50% | 86.96% | **89.64%**   |
-+**Data.** RoboTwin 2.0: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
-+`tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
-+launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
-+LIBERO: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own statistics, see
-+`evaluation/LIBERO/README.md`):
-+```bash
-+hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
-+```
++## Training
  
 -## 📢 News
-+**RoboTwin 2.0** (paper Table 2). Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated
-+as is. The sparse arms start from its weights and run 200k optimizer steps under their mask with delta actions
-+normalised by the external `aloha/delta` statistics:
++Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
++`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
++8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
++over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
  
 -- **[2026/02/27]** Support weighting different datasets during training. 
 -- **[2026/01/23]** InternVLA-A1-3B achieves State-of-The-Art result on RoboTwin 2.0 benchmark! We have released the finetuned model **InternVLA-A1-3B-RoboTwin** on 🤗 [HuggingFace](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin).
 -- **[2026/01/14]** We release the Pre-training code and guidelines of InternVLA-A1-3B.
 -- **[2026/01/07]** We released our [paper](https://arxiv.org/pdf/2601.02456) on arXiv.
 -- **[2026/01/05]** We release the InternVLA-A1 codebase (for LeRobot V3.0 ecosystem).
-+```bash
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
-+```
++### Data
  
-+**LIBERO** (paper Table 3). The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's
-+Dense is its 40k checkpoint. The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the
-+paper evaluates their 50k checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same
-+schedule and stops there).
++- **RoboTwin 2.0**: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
++  `tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
++  launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
++- **LIBERO**: `lerobot/libero` (LeRobot v3.0, the four suites; absolute actions, the dataset's own statistics, see
++  `evaluation/LIBERO/README.md`):
++  ```bash
++  hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
++  ```
  
 -## 📅 TODO List
 -- [x] Release InternVLA-A1-3B
 -- [x] Release fine-tuning code on downstream tasks
 -- [x] Release pretraining code on large-scale dataset
 -- [ ] Release InternVLA-A1-2B
-+```bash
-+HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
-+HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
-+    bash scripts/less_fusion/train_libero.sh early
-+HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
-+    bash scripts/less_fusion/train_libero.sh random
-+```
++### RoboTwin 2.0
  
-+Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
-+`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
++Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
++its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
++statistics:
  
 -## 📑 Table of Contents
 -- [Installation](#section-Installation)
@@ -610,20 +597,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  - [Finetuning on LeRobot V2.1 dataset](#subsection-Finetuning-on-LeRobotV21-dataset) 
 -  - [Finetuning on RoboTwin 2.0](#subsection-Finetuning-on-RoboTwin2_0) 
 -- [Evaluation & Inference](#section-Evaluation)
-+## Evaluation
++```bash
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
++```
  
 ----
 -<span id="section-Installation"></span>
 -## 🛠️ Installation
-+Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
-+holds `run_meta.json` (the pool's settings, including the fusion pattern), `run/results.jsonl` (one line per task),
-+`run/errors.jsonl` (crashed tasks, retried by `resume <run dir>`), `run/summary.json` (per-setting and overall means)
-+and the rollout videos under `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`.
++### LIBERO
  
 -This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
-+**RoboTwin 2.0.** Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
-+`evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
-+`demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
++The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's Dense is its 40k checkpoint.
++The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the paper evaluates their 50k
++checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same schedule and stops there).
  
 -Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
 -
@@ -638,42 +625,52 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -
  ```bash
 -bash launch/internvla_a1_3b_finetune.sh lerobot/pusht abs false
-+# the released Dense checkpoint
-+GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
-+# a fine-tuned sparse arm, evaluated under its training pattern
-+GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
-+    --test-num 100 --tag early14 --yes
++HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
++HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
++    bash scripts/less_fusion/train_libero.sh early
++HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
++    bash scripts/less_fusion/train_libero.sh random
  ```
  
 -Here, **`abs`** indicates using **absolute actions**, and **`false`** means that the training
 -script will use the **statistics file (`stats.json`) provided by `lerobot/pusht` itself**.
-+**LIBERO.** Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50
-+episodes with the InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
++### Checkpoints
  
 ----
 -<span id="section-Pretraining"></span>
 -## 🌐 Pre-Training
 -Please refer to the [Pre-training Tutorial](tutorials/pretrain_internvla_a1_with_interndata_a1.md) for instructions on pretraining InternVLA-A1-3B with the [**InternData-A1**](https://huggingface.co/datasets/InternRobotics/InternData-A1) dataset.
--
++Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
++`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
+ 
 ----
 -<span id="section-Finetuning"></span>
 -## 🎯 Fine-tuning
--
++## Evaluation
+ 
 -<span id="subsection-Finetuning-on-LeRobotV21-dataset"></span>
 -### Fine-tuning on LeRobot V2.1 dataset
--
++Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
++holds:
+ 
 -Please refer to the [LeRobot V2.1 Fine-tuning Tutorial](tutorials/finetune_on_lerobot_v21_dataset.md) to finetune InternVLA-A1-3B with real-world datasets in the LeRobot V2.1 format. This guide walks you through the complete pipeline:
 -Download Dataset → Convert to v3.0 Format → Fine-tune on Pick-Pen Task
--
++- `run_meta.json`: the pool's settings, including the fusion pattern
++- `run/results.jsonl`: one line per task; `run/errors.jsonl`: crashed tasks, retried by `resume <run dir>`
++- `run/summary.json`: per-setting and overall means
++- `run/<setting>/NN_<task>/{success,failure}_<k>.mp4`: the rollout videos
+ 
 -<span id="subsection-Finetuning-on-RoboTwin2_0"></span>
 -### Fine-tuning on RoboTwin 2.0 benchmark
 -Benchmark InternVLA-A1-3B: [RoboTwin 2.0 Finetune Tutorial](tutorials/finetune_internvla_a1_with_robotwin.md) | [RoboTwin 2.0  Eval Tutorial](evaluation/RoboTwin/README.md).
--
++### RoboTwin 2.0
+ 
 -<span id="section-Evaluation"></span>
 -## 📊 Evaluation & Inference
--
++Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as described in
++`evaluation/RoboTwin/README.md`. The paper's protocol is 50 tasks × 100 episodes under both `demo_clean` and
++`demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
+ 
 -Please refer to [Evaluation Guideline](https://github.com/InternRobotics/InternVLA-A1/blob/master/tests/policies/internvla_a1_3b/open_loop_genie1_real.ipynb) for the complete inference and evaluation workflow for InternVLA-A1-3B.
 -
 -## License and Citation
@@ -687,22 +684,35 @@ diff -ruN --exclude=__pycache__ --exclude=third_party a/README.md b/README.md
 -  year={2026}
 -}
 +```bash
-+LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
++# the released Dense checkpoint
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
++# a fine-tuned sparse arm, evaluated under its training pattern
++GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
++    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
++    --test-num 100 --tag early14 --yes
  ```
  
 -## Contact
 -If you have any questions, feel free to submit GitHub issues or email jiazeng.ai@gmail.com.
-+## Tests
++### LIBERO
  
 -## Acknowledgments
--
++Install LIBERO (`Lifelong-Robot-Learning/LIBERO`) in the same environment; 4 suites × 10 tasks × 50 episodes with the
++InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
+ 
 -- [Lerobot](https://github.com/huggingface/lerobot)
 -- [openpi](https://github.com/Physical-Intelligence/openpi)
 -- [InternVL](https://github.com/OpenGVLab/InternVL)
 -- [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL)
 -- [COSMOS](https://github.com/nvidia-cosmos)
--
++```bash
++LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
++    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
++```
+ 
++## Tests
++
 +```bash
 +python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
 +```

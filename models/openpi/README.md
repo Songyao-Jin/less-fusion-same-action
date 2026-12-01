@@ -1,12 +1,14 @@
 # π0.5 (openpi) with sparsified expert connectivity
 
-This directory holds the π0.5 code used in *Less Fusion, Same Action: Revisiting Redundant Connectivity in
-Mixture-of-Transformer based Robot Policy Models*. It is the PyTorch training and serving path of
-[openpi](https://github.com/Physical-Intelligence/openpi) (Physical Intelligence), taken at commit `5a6beda` of the
-[robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi) fork, plus the changes listed below;
-everything else is upstream code, kept with its documentation (`README_upstream.md`, `docs/`, `examples/`). The exact
-delta against upstream is `../../patches/openpi.patch`. License: Apache 2.0 (upstream `LICENSE`, unchanged; our changes
-are released under the same license).
+The π0.5 code of *Less Fusion, Same Action: Revisiting Redundant Connectivity in Mixture-of-Transformer based Robot
+Policy Models*: the PyTorch training and serving path of openpi with the paper's expert-connectivity masks.
+
+| Upstream | Commit | Benchmarks | License | Delta |
+|---|---|---|---|---|
+| [robocasa-benchmark/openpi](https://github.com/robocasa-benchmark/openpi), a fork of [Physical-Intelligence/openpi](https://github.com/Physical-Intelligence/openpi) | [`5a6beda`](https://github.com/robocasa-benchmark/openpi/commit/5a6beda9ff99da30b4e1b59320f6a32971d7c397) | RoboTwin 2.0, LIBERO | Apache 2.0 (upstream `LICENSE`, unchanged; our changes under the same license) | [`patches/openpi.patch`](../../patches/openpi.patch) |
+
+Everything not listed under *What was added* is upstream code, kept with its documentation (`README_upstream.md`,
+`docs/`, `examples/`).
 
 ## What was added
 
@@ -43,35 +45,41 @@ mistyped variable. A different seed is a different random mask.
 
 The PyTorch path of openpi needs, on top of the upstream installation (`uv sync`, see `README_upstream.md`):
 
-1. `transformers==4.53.2` with the patched Gemma / PaliGemma / SigLIP modules copied over the installed package:
-   `cp -r src/openpi/models_pytorch/transformers_replace/* $(python -c "import transformers, os; print(os.path.dirname(transformers.__file__))")/`
-   (the model refuses to build without them).
+1. `transformers==4.53.2` with the patched Gemma / PaliGemma / SigLIP modules copied over the installed package
+   (the model refuses to build without them):
+   ```bash
+   cp -r src/openpi/models_pytorch/transformers_replace/* $(python -c "import transformers, os; print(os.path.dirname(transformers.__file__))")/
+   ```
 2. The released JAX checkpoints, `gs://openpi-assets/checkpoints/pi05_base` (RoboTwin) and
    `gs://openpi-assets/checkpoints/pi05_libero` (LIBERO), converted to PyTorch:
    ```bash
    JAX_PLATFORMS=cpu python examples/convert_jax_model_to_pytorch.py \
        --checkpoint_dir <jax checkpoint dir> --config_name pi05_robotwin_cotrain --output_path <pytorch weights dir>
    ```
-   (`--config_name pi05_libero` for the LIBERO checkpoint; the default `--precision bfloat16` is what the paper used.
-   With `OPENPI_AMP=1` the trainer keeps fp32 master copies of the weights.)
+   `--config_name pi05_libero` for the LIBERO checkpoint. The default `--precision bfloat16` is what the paper used;
+   with `OPENPI_AMP=1` the trainer keeps fp32 master copies of the weights.
 
 ## Training
 
-**Data.** RoboTwin 2.0: the LeRobot v2.1 conversion of the 27,500-episode RoboTwin 2.0 demonstration set (50 tasks ×
-(50 clean + 500 randomized) episodes; on Hugging Face as
-[`yuanty/robotwin2.0-fastwam`](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)), placed at
-`$HF_LEROBOT_HOME/robotwin2.0`, followed by the normalization statistics of the config (quantile normalization):
-```bash
-python scripts/compute_norm_stats.py --config-name pi05_robotwin_cotrain   # -> assets/pi05_robotwin_cotrain/robotwin2.0/
-```
-LIBERO: `physical-intelligence/libero` as in the upstream `pi05_libero` config; the released checkpoint already carries
-its normalization statistics.
+### Data
 
-**RoboTwin 2.0 recipe.** The Dense reference is `pi05_base` fine-tuned for 200k steps; the sparse arms start from the
-Dense reference's weights (optimizer and schedule restart) and train for another 200k steps under their mask. Global
-batch 128, lr 5e-5 constant after a 2k-step warm-up, AdamW (0.9, 0.95) with weight decay 1e-10 and gradient clipping
-1.0, fp32 master weights + bf16 autocast, no EMA, 8 GPUs. The `pi05_robotwin_cotrain` config's own defaults are the
-RoboTwin leaderboard protocol; the launcher passes the paper's values as flags.
+- **RoboTwin 2.0**: the LeRobot v2.1 conversion of the 27,500-episode RoboTwin 2.0 demonstration set (50 tasks ×
+  (50 clean + 500 randomized) episodes; on Hugging Face as
+  [`yuanty/robotwin2.0-fastwam`](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)), placed at
+  `$HF_LEROBOT_HOME/robotwin2.0`, followed by the normalization statistics of the config (quantile normalization):
+  ```bash
+  python scripts/compute_norm_stats.py --config-name pi05_robotwin_cotrain   # -> assets/pi05_robotwin_cotrain/robotwin2.0/
+  ```
+- **LIBERO**: `physical-intelligence/libero` as in the upstream `pi05_libero` config; the released checkpoint already
+  carries its normalization statistics.
+
+### RoboTwin 2.0
+
+The Dense reference is `pi05_base` fine-tuned for 200k steps; the sparse arms start from the Dense reference's weights
+(optimizer and schedule restart) and train for another 200k steps under their mask. Global batch 128, lr 5e-5 constant
+after a 2k-step warm-up, AdamW (0.9, 0.95) with weight decay 1e-10 and gradient clipping 1.0, fp32 master weights +
+bf16 autocast, no EMA, 8 GPUs. The `pi05_robotwin_cotrain` config's own defaults are the RoboTwin leaderboard
+protocol; the launcher passes the paper's values as flags.
 
 ```bash
 INIT=<pi05_base pytorch weights dir>                               bash scripts/less_fusion/train_robotwin.sh dense  pi05_robotwin_dense
@@ -79,14 +87,18 @@ INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/
 INIT=checkpoints/pi05_robotwin_cotrain/pi05_robotwin_dense/200000  bash scripts/less_fusion/train_robotwin.sh random pi05_robotwin_random
 ```
 
-**LIBERO recipe.** Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from it and
-run 30k steps of the unchanged `pi05_libero` config: global batch 256, lr 5e-5 constant after a 10k-step warm-up,
-EMA 0.999, fp32 master weights + bf16 autocast, 8 GPUs with `OPENPI_RANK8_TWEAKS=1`.
+### LIBERO
+
+Dense is the released `pi05_libero` checkpoint evaluated as is. The sparse arms start from it and run 30k steps of the
+unchanged `pi05_libero` config: global batch 256, lr 5e-5 constant after a 10k-step warm-up, EMA 0.999, fp32 master
+weights + bf16 autocast, 8 GPUs with `OPENPI_RANK8_TWEAKS=1`.
 
 ```bash
 INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh early  pi05_libero_early9
 INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh random pi05_libero_random
 ```
+
+### Checkpoints
 
 Both launchers take 8 GPUs and one micro-batch per step on 141 GB cards; on smaller cards raise `OPENPI_GRAD_ACCUM`
 (same global batch, smaller micro-batches). Checkpoints land in `checkpoints/<config>/<exp_name>/<step>/` (weights,
@@ -102,10 +114,11 @@ PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 800
     policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
 ```
 
-- RoboTwin 2.0: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the 50
-  predicted actions executed per inference).
-- LIBERO: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server started
-  with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see `examples/libero/README.md`).
+- **RoboTwin 2.0**: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the
+  50 predicted actions executed per inference).
+- **LIBERO**: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server
+  started with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see
+  `examples/libero/README.md`).
 
 ## Tests
 

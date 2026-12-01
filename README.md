@@ -130,12 +130,12 @@ patch -p1 < ../patches/InternVLA-A1.patch
 
 The paper's three variants are the same three settings in every code base:
 
-| Policy | Layers / early-half N | Dense | Early-half fusion | Random (ρ = 0.5) |
+| Policy | Layers | Dense | Early-half fusion (N = ⌊layers / 2⌋) | Random (ρ = 0.5) |
 |---|:-:|---|---|---|
-| π0.5 | 18 / 9 | `PI05_FUSION=dense` | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` |
-| InternVLA-A1 | 28 / 14 | `--fusion dense` | `--fusion early --fusion_layers 14` | `--fusion random --random_seed <seed>` |
-| Motus | 30 / 15 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` |
-| LingBot-VA | 30 / 15 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
+| π0.5 | 18 | `PI05_FUSION=dense` | `PI05_FUSION=early PI05_FUSION_LAYERS=9` | `PI05_FUSION=random PI05_RANDOM_SEED=<seed>` |
+| InternVLA-A1 | 28 | `--fusion dense` | `--fusion early --fusion_layers 14` | `--fusion random --random_seed <seed>` |
+| Motus | 30 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` |
+| LingBot-VA | 30 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
 π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command
 lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`; a different seed is
