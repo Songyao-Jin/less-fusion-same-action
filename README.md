@@ -12,7 +12,7 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://songyao-jin.github.io/less-fusion-same-action/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/TODO)
 
-<a href="#abstract">Abstract</a> · <a href="#rollouts">Rollouts</a> · <a href="#models">Models</a> · <a href="#checkpoints">Checkpoints</a> · <a href="#quick-start">Quick Start</a> · <a href="#training-and-evaluation">Training &amp; Evaluation</a> · <a href="#results">Results</a> · <a href="#deployment">Deployment</a> · <a href="#citation">Citation</a>
+<a href="#abstract">Abstract</a> · <a href="#findings">Findings</a> · <a href="#rollouts">Rollouts</a> · <a href="#models">Models</a> · <a href="#checkpoints">Checkpoints</a> · <a href="#quick-start">Quick Start</a> · <a href="#training-and-evaluation">Training &amp; Evaluation</a> · <a href="#results">Results</a> · <a href="#deployment">Deployment</a> · <a href="#citation">Citation</a>
 
 </div>
 
@@ -35,6 +35,19 @@ University of California San Diego &nbsp;·&nbsp; Aether AI
 Mixture-of-Transformers (MoT) robot policies typically maintain dense expert connectivity across network depth, yet it remains unclear how much of this connectivity is actually necessary for downstream adaptation. We conduct a systematic empirical study of expert connectivity redundancy by sparsifying pretrained MoT policies during fine-tuning across multiple architectures and robot manipulation benchmarks. We find that substantial portions of dense expert connectivity can be removed while largely preserving downstream performance, and that different sparse masks with matched budgets achieve similar results, suggesting that no particular subset of expert connections is uniquely indispensable. Motivated by this flexibility, we introduce a structured pruning pattern that concentrates cross-expert connectivity in the early layers of the network. Using early-half fusion as a representative configuration, this design maintains comparable task success while enabling practical deployment simplifications, including truncation of unused conditioning layers and reduction of historical KV-cache storage in autoregressive policies. Deployment measurements further show reductions in loaded parameters, GPU memory, and per-chunk latency. Together, our results suggest that dense expert connectivity in pretrained MoT robot policies is substantially redundant, and that structured pruning provides a simple path toward more efficient deployment without training a new model from scratch.
 </p>
 </blockquote>
+
+<a id="findings"></a>
+
+## 🔍 Findings
+
+- **Dense fusion is largely redundant.** Random masks that keep only half of each expert's attention blocks, applied
+  during fine-tuning, stay within a few points of the dense policy on RoboTwin 2.0 and LIBERO across four MoT
+  architectures.
+- **No connection is indispensable.** Independently drawn masks with the same budget reach similar success rates while
+  retaining very different sets of expert interactions: the budget matters, not which blocks survive.
+- **Early-layer fusion turns redundancy into efficiency.** Concentrating cross-expert attention in the early layers
+  keeps task success; the upper conditioning layers and the historical KV cache above the fusion depth are then unused
+  and can be dropped at deployment, which cuts loaded parameters, GPU memory and per-chunk latency.
 
 <a id="rollouts"></a>
 
@@ -169,29 +182,57 @@ through its policy server. Paths are relative to the policy directory:
 
 <a id="results"></a>
 
-## 📊 Main Results
+## 📊 Results
 
-Task-averaged success rates (%). RoboTwin 2.0: 50 tasks × 100 episodes, averaged over the clean and
-domain-randomized settings; Random is the mean of three sampled masks. LIBERO: 4 suites × 10 tasks × 50 episodes.
-Per-setting and per-suite numbers are in the paper.
+Three connectivity settings per policy, each sparse setting fine-tuned from the dense checkpoint with the dense recipe
+and evaluated against it. **Random** removes half of every sparsified stream's native attention blocks at random and
+probes how redundant the connectivity is; **early-layer fusion** keeps cross-expert attention only in the first N
+layers and turns that redundancy into deployment savings. The two have different budgets (early-half fusion removes
+cross-expert blocks only) and are compared with Dense, not with each other.
 
 <div align="center">
 
-| RoboTwin 2.0 | Dense | Random | Early-half |
-|---|:-:|:-:|:-:|
-| π0.5 | 80.35 | 80.21 | 78.60 |
-| InternVLA-A1 | 88.66 | 87.07 | 87.69 |
-| Motus | 86.56 | 87.09 | 85.49 |
-| LingBot-VA | 91.19 | 87.36 | 92.55 |
-
-| LIBERO | Dense | Random | Early-half |
-|---|:-:|:-:|:-:|
-| π0.5 | 96.75 | 97.25 | 96.55 |
-| InternVLA-A1 | 94.45 | 93.85 | 91.10 |
-| Motus | 96.85 | 96.10 | 96.15 |
-| LingBot-VA | 97.25 | 94.30 | 97.00 |
+| Policy | Sparsified streams | Random: blocks removed | Early-half N | Early-half: blocks removed |
+|---|---|:-:|:-:|:-:|
+| π0.5 | Action (Und reads only itself and is left unchanged) | 18 of 36 | 9 of 18 | 9 |
+| InternVLA-A1 | Gen, Action (Und unchanged) | 70 of 140 | 14 of 28 | 42 |
+| Motus | Und, Video, Action | 135 of 270 | 15 of 30 | 90 |
+| LingBot-VA | Video, Action (early-half also drops the historical KV of layers ≥ N) | 60 of 120 | 15 of 30 | 30 |
 
 </div>
+
+**Random sparsification reveals redundancy.** Task-averaged success rates (%). RoboTwin 2.0: 50 tasks × 100
+episodes, mean of the clean and domain-randomized settings, three independently drawn masks A, B, C per policy.
+LIBERO: 4 suites × 10 tasks × 50 episodes, one mask reused across the suites.
+
+<div align="center">
+
+| Policy | RoboTwin Dense | Mask A | Mask B | Mask C | Mean | LIBERO Dense | Random |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| π0.5 | 80.35 | 79.78 | 79.83 | 81.02 | 80.21 | 96.75 | 97.25 |
+| InternVLA-A1 | 88.66 | 87.64 | 87.24 | 86.33 | 87.07 | 94.45 | 93.85 |
+| Motus | 86.56 | 87.74 | 87.03 | 86.50 | 87.09 | 96.85 | 96.10 |
+| LingBot-VA | 91.19 | 87.06 | 87.70 | 87.33 | 87.36 | 97.25 | 94.30 |
+
+</div>
+
+The three masks of a policy keep different blocks yet span at most 1.3 points: the connections are interchangeable,
+none of them is essential.
+
+**Early-layer fusion exploits the redundancy** (early-half setting, N = ⌊L/2⌋):
+
+<div align="center">
+
+| Policy | RoboTwin Dense | Early-half | LIBERO Dense | Early-half |
+|---|:-:|:-:|:-:|:-:|
+| π0.5 | 80.35 | 78.60 | 96.75 | 96.55 |
+| InternVLA-A1 | 88.66 | 87.69 | 94.45 | 91.10 |
+| Motus | 86.56 | 85.49 | 96.85 | 96.15 |
+| LingBot-VA | 91.19 | 92.55 | 97.25 | 97.00 |
+
+</div>
+
+Per-setting and per-suite numbers are in the paper and on the [project page](https://songyao-jin.github.io/less-fusion-same-action/).
 
 <a id="deployment"></a>
 
@@ -201,9 +242,9 @@ Per-setting and per-suite numbers are in the paper.
   <img src="assets/early_fusion_overview.png" alt="Early-layer fusion at deployment" width="100%">
 </div>
 
-With early-layer fusion the late layers of the conditioning experts are never read by the action expert, so they are
-dropped from the deployed model (the Und stack of π0.5, the Und and Gen stacks of InternVLA-A1); in LingBot-VA the
-late layers no longer need the historical KV cache. Measured for the early-half setting on one NVIDIA L40S, eager
+Above the fusion depth N the conditioning experts are never read by the action expert, so their upper layers are
+dropped from the deployed model (for early-half fusion: half of the Und stack of π0.5, half of the Und and Gen stacks
+of InternVLA-A1); in LingBot-VA the upper layers no longer need the historical KV cache. Measured for the early-half setting on one NVIDIA L40S, eager
 PyTorch, batch size 1:
 
 <div align="center">
