@@ -1324,8 +1324,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 Binary files a/assets/teaser.mp4 and b/assets/teaser.mp4 differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/bench.py b/deploy/bench.py
 --- a/deploy/bench.py	1969-12-31 16:00:00
-+++ b/deploy/bench.py	2026-11-30 21:27:48
-@@ -0,0 +1,295 @@
++++ b/deploy/bench.py	2026-11-30 21:57:27
+@@ -0,0 +1,297 @@
 +#!/usr/bin/env python
 +"""Deployment bench for LingBot-VA under early-layer fusion: the fusion mask vs the structural KV-cache cut.
 +
@@ -1351,7 +1351,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +Bit-identical actions are expected for the first chunks; from the chunk where the key length first exceeds 2048 the
 +two sides differ by one bf16 ulp (SDPA reduction order of a masked full-length key set vs the shorter structural key
 +set), which the autoregressive video loop then carries along. Latency of a single rollout varies by a few per cent
-+between repeats (Python-side cache bookkeeping); report several repeats.
++between repeats (Python-side cache bookkeeping); report several repeats. For latency and memory numbers run one side
++per process (--sides mask, then --sides struct): a side that follows another in the same process sees the first
++side's allocations in its peak, and the math kernel of --math-sdpa is not the production kernel.
 +"""
 +from __future__ import annotations
 +

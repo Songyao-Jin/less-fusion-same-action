@@ -23,7 +23,9 @@ The checkpoint directory holds transformer/ (with layer_cutoff in its config.jso
 Bit-identical actions are expected for the first chunks; from the chunk where the key length first exceeds 2048 the
 two sides differ by one bf16 ulp (SDPA reduction order of a masked full-length key set vs the shorter structural key
 set), which the autoregressive video loop then carries along. Latency of a single rollout varies by a few per cent
-between repeats (Python-side cache bookkeeping); report several repeats.
+between repeats (Python-side cache bookkeeping); report several repeats. For latency and memory numbers run one side
+per process (--sides mask, then --sides struct): a side that follows another in the same process sees the first
+side's allocations in its peak, and the math kernel of --math-sdpa is not the production kernel.
 """
 from __future__ import annotations
 
