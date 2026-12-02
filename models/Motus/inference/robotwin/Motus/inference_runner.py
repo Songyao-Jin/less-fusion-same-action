@@ -511,11 +511,8 @@ def run_one_pair(
 
 def main():
     args = parse_args()
+    # imported before the RoboTwin directories go first on sys.path below
     from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
-    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load.
-    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
-        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
-    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
     pairs = parse_pairs(args.task_pairs)
 
     output_dir = Path(args.output_dir).resolve()
@@ -527,6 +524,12 @@ def main():
     sys.path.insert(0, str(robotwin_root))
     sys.path.insert(0, str(robotwin_root / "script"))
     sys.path.insert(0, str(robotwin_root / "policy"))
+
+    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load; after the chdir,
+    # because MotusPolicy opens a relative --checkpoint from here as well.
+    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
+        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
+    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
 
     # ---------------------------- skip already-done pairs
     results_jsonl = output_dir / "results.jsonl"

@@ -811,8 +811,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/truncate_checkpoint.py b/deploy/truncate_checkpoint.py
 --- a/deploy/truncate_checkpoint.py	1969-12-31 16:00:00
-+++ b/deploy/truncate_checkpoint.py	2026-12-01 16:44:30
-@@ -0,0 +1,195 @@
++++ b/deploy/truncate_checkpoint.py	2026-12-01 18:05:24
+@@ -0,0 +1,202 @@
 +#!/usr/bin/env python
 +"""Write the deployment checkpoint of a pi0.5 (PyTorch) policy trained under early-layer fusion.
 +
@@ -829,8 +829,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +so every deployment checkpoint carries its pattern.
 +
 +Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
-+for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion
-+variables or to fine-tune further; the truncated one is inference only.
++for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion mask
++or to fine-tune further; the truncated one is inference only.
 +"""
 +from __future__ import annotations
 +
@@ -937,13 +937,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +        sys.exit(f"missing {weights}")
 +    if (src_dir / MARKER).exists():
 +        sys.exit(f"{src_dir / MARKER} exists: start from the full checkpoint")
-+    src_fusion = json.loads((src_dir / FUSION_JSON).read_text()) if (src_dir / FUSION_JSON).exists() else None
++    src_fusion = None
++    if (src_dir / FUSION_JSON).exists():
++        try:
++            src_fusion = json.loads((src_dir / FUSION_JSON).read_text())
++        except ValueError as e:
++            sys.exit(f"malformed {src_dir / FUSION_JSON}: {e}")
++        if not isinstance(src_fusion, dict):
++            sys.exit(f"malformed {src_dir / FUSION_JSON}: expected a JSON object")
 +    if src_fusion is not None:
-+        rec_mode, rec_layers = src_fusion.get("fusion"), src_fusion.get("fusion_layers")
++        rec_mode, rec_layers = str(src_fusion.get("fusion", "")).strip().lower(), src_fusion.get("fusion_layers")
 +        if rec_mode != "early":
 +            sys.exit(f"{src_dir / FUSION_JSON} records fusion={rec_mode!r}: only a checkpoint trained under early-layer fusion can be truncated")
-+        if int(rec_layers if rec_layers is not None else -1) != layers:
-+            sys.exit(f"{src_dir / FUSION_JSON} records early-layer fusion with N = {rec_layers}: --layers must be {rec_layers}")
++        if not isinstance(rec_layers, int) or rec_layers != layers:
++            sys.exit(f"{src_dir / FUSION_JSON} records early-layer fusion with fusion_layers={rec_layers!r}: --layers must equal it")
 +        print(f"[meta] {FUSION_JSON} records early-layer fusion with N = {rec_layers}")
 +    else:
 +        print(f"[meta] no {FUSION_JSON} (checkpoint written before the record existed): recording early-layer fusion with N = {layers}")
@@ -1632,8 +1639,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
      @override
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/fusion_mask.py b/src/openpi/models_pytorch/fusion_mask.py
 --- a/src/openpi/models_pytorch/fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/openpi/models_pytorch/fusion_mask.py	2026-12-01 16:42:51
-@@ -0,0 +1,306 @@
++++ b/src/openpi/models_pytorch/fusion_mask.py	2026-12-01 18:05:24
+@@ -0,0 +1,345 @@
 +"""Expert-connectivity sparsification masks for the pi0 / pi0.5 action expert ("Less Fusion, Same Action").
 +
 +pi0.5 is a two-expert Mixture-of-Transformers: the Und expert (openpi's *prefix*: image, language and
@@ -1751,9 +1758,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    )
 +
 +
++_ENV_VARS = ("PI05_FUSION", "PI05_FUSION_LAYERS", "PI05_RANDOM_SEED", "PI05_NUM_LAYERS")
++
++
 +def env_is_explicit() -> bool:
-+    """True when the pattern was given on the command line (PI05_FUSION set), as opposed to the module defaults."""
-+    return "PI05_FUSION" in os.environ
++    """True when any PI05_FUSION* variable is set. The variables actually set are then checked against a checkpoint's
++    record (spec_from_env(base=record) takes the others from the record), so e.g. PI05_RANDOM_SEED alone is checked too."""
++    return any(v in os.environ for v in _ENV_VARS)
 +
 +
 +_SPEC: FusionSpec | None = None
@@ -1817,21 +1828,32 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +
 +
 +def read_fusion_json(ckpt_dir) -> FusionSpec | None:
-+    """The pattern recorded in <ckpt_dir>/fusion.json, or None when the checkpoint carries no record."""
++    """The pattern recorded in <ckpt_dir>/fusion.json, or None when the checkpoint carries no record.
++
++    The parameter the mode uses is required (early: an integer fusion_layers, random: an integer random_seed): a record
++    that leaves it out is refused instead of filled with a default, which would silently be another mask. The parameter
++    a mode does not use is ignored. A malformed file raises ValueError naming it, never a silent dense."""
 +    path = pathlib.Path(ckpt_dir) / FUSION_JSON
 +    if not path.is_file():
 +        return None
-+    d = json.loads(path.read_text())
 +    try:
-+        fusion_layers = d.get("fusion_layers")
-+        seed = d.get("random_seed")
++        d = json.loads(path.read_text())
++        if not isinstance(d, dict):
++            raise TypeError(f"expected a JSON object, got {type(d).__name__}")
++        mode = str(d["fusion"]).strip().lower()
++        num_layers = int(d.get("num_layers") or 18)
++        fusion_layers, seed = d.get("fusion_layers"), d.get("random_seed")
++        if mode == "early" and not isinstance(fusion_layers, int):
++            raise ValueError(f"early-layer fusion needs an integer fusion_layers, got {fusion_layers!r}")
++        if mode == "random" and not isinstance(seed, int):
++            raise ValueError(f"a random mask needs an integer random_seed, got {seed!r}")
 +        return FusionSpec(
-+            mode=str(d["fusion"]).strip().lower(),
-+            fusion_layers=int(fusion_layers) if fusion_layers is not None else 9,
-+            seed=int(seed) if seed is not None else 42,
-+            num_layers=int(d.get("num_layers") or 18),
++            mode=mode,
++            fusion_layers=fusion_layers if mode == "early" else min(9, num_layers),
++            seed=seed if mode == "random" else 42,
++            num_layers=num_layers,
 +        )
-+    except (KeyError, TypeError, ValueError) as e:
++    except (KeyError, TypeError, ValueError) as e:   # json.JSONDecodeError is a ValueError
 +        raise ValueError(f"malformed {path}: {e}") from e
 +
 +
@@ -1888,21 +1910,44 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +        if env_is_explicit() and not same_pattern(spec_from_env(base=resumed), resumed):
 +            raise ValueError(
 +                f"PI05_FUSION* describe {spec_from_env(base=resumed).describe()} but the resumed checkpoint "
-+                f"{resume_dir} records {resumed.describe()}: a run keeps its pattern (unset the variables)"
++                f"{resume_dir} records {resumed.describe()}: a run keeps its pattern (resume it with the recorded pattern, "
++                f"or start a new run from this checkpoint with --pytorch-weight-path)"
 +            )
 +        set_spec(resumed, "checkpoint")
 +        logging.info("[fusion] %s (resumed checkpoint %s)", resumed.describe(), resume_dir)
 +        return resumed, "resumed checkpoint"
-+    if resume_dir is not None or env_is_explicit():
++    if resume_dir is not None:
 +        set_spec(None)
-+        return get_spec(), "PI05_FUSION*"   # an old resumed run without the record, or the launcher's explicit arm
++        return get_spec(), "PI05_FUSION*"   # resuming a run written before the record existed: exactly as before
 +    init = read_fusion_json(init_dir) if init_dir else None
++    if env_is_explicit():
++        # A new run under the variables given; a parameter that is not set comes from the init's record (the module
++        # defaults without one), e.g. PI05_FUSION=random alone keeps the seed of a random init.
++        spec = spec_from_env(base=init)
++        set_spec(spec, "env")
++        logging.info("[fusion] %s (PI05_FUSION*%s)", spec.describe(),
++                     f"; parameters not set taken from {init_dir}/{FUSION_JSON}" if init is not None else "")
++        if spec.mode == "random" and "PI05_RANDOM_SEED" not in os.environ and (init is None or init.mode != "random"):
++            logging.warning("[fusion] mode=random with no PI05_RANDOM_SEED; using seed %d", spec.seed)
++        return spec, "PI05_FUSION*"
 +    if init is not None:
 +        set_spec(init, "checkpoint")
 +        logging.info("[fusion] %s (inherited from %s/%s)", init.describe(), init_dir, FUSION_JSON)
 +        return init, "init checkpoint"
 +    set_spec(None)
 +    return get_spec(), "default"
++
++
++def check_prefix_against_spec(spec: FusionSpec, source: str, prefix_layers: int, where: str = "") -> None:
++    """A truncated build (Pi0Config.prefix_num_layers = N > 0) is early-layer fusion with N layers built into the model.
++    When the pattern comes from the checkpoint's record (source "checkpoint") the record must say exactly that: a dense
++    or random checkpoint is not a deployment checkpoint. A pattern from the variables or a caller keeps the check in
++    PI0Pytorch.__init__ (which accepts dense)."""
++    if prefix_layers > 0 and source == "checkpoint" and not (spec.mode == "early" and spec.fusion_layers == prefix_layers):
++        raise ValueError(
++            f"{where}{FUSION_JSON} records {spec.describe()} but the build requests prefix_num_layers={prefix_layers} "
++            f"(structural_prune.json / PI05_PREFIX_LAYERS): a truncated build is early-layer fusion with N = {prefix_layers}"
++        )
 +
 +
 +def apply_fusion_mask(
@@ -1914,7 +1959,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +        att_2d: bool [B, Q, K].  K == prefix_len + suffix_len.  The LAST `suffix_len` query rows are the
 +            Action (suffix) queries: Q == K in the training path, Q == suffix_len in denoise_step.
 +        prefix_len / suffix_len: token counts of the Und (prefix) and Action (suffix) segments along the key axis.
-+        spec: fusion spec; defaults to the process-wide spec from the environment.
++        spec: fusion spec; defaults to the process-wide spec (get_spec: resolved from the checkpoint's fusion.json by
++            policy_config.create_trained_policy, set by set_spec, or read from the PI05_FUSION* variables).
 +
 +    Returns:
 +        att_2d itself (unchanged object) under dense fusion, else bool [L, B, Q, K].
@@ -1990,7 +2036,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
                      inputs_embeds = torch.utils.checkpoint.checkpoint(
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
 --- a/src/openpi/models_pytorch/pi0_pytorch.py	2026-05-12 11:51:34
-+++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-11-30 22:33:01
++++ b/src/openpi/models_pytorch/pi0_pytorch.py	2026-12-01 18:05:24
 @@ -1,3 +1,4 @@
 +import dataclasses
  import logging
@@ -2006,14 +2052,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
  import openpi.models.gemma as _gemma
  from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
  import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
-@@ -90,6 +94,25 @@
+@@ -90,6 +94,30 @@
          paligemma_config = _gemma.get_config(config.paligemma_variant)
          action_expert_config = _gemma.get_config(config.action_expert_variant)
  
 +        # Deployment under early-layer fusion (Pi0Config.prefix_num_layers): shorten the PaliGemma text stack BEFORE it
 +        # is built, so the dropped layers are never instantiated or loaded. The Action expert keeps its depth and
-+        # denoise_step runs it past the shorter prefix cache. The fusion variables, if set, must describe the same
-+        # pattern: a random mask or a different N would let a late expert layer read a prefix layer that no longer exists.
++        # denoise_step runs it past the shorter prefix cache. The fusion pattern in effect (the checkpoint's fusion.json,
++        # or the PI05_FUSION* variables) must describe the same pattern: a random mask or a different N would let a late
++        # expert layer read a prefix layer that no longer exists.
 +        prefix_layers = int(getattr(config, "prefix_num_layers", 0) or 0)
 +        if prefix_layers > 0:
 +            if prefix_layers > paligemma_config.depth:
@@ -2024,15 +2071,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +            if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != prefix_layers):
 +                raise ValueError(
 +                    f"prefix_num_layers={prefix_layers} builds early-layer fusion with N = {prefix_layers} into the model; "
-+                    f"it cannot be combined with {spec.describe()}: unset PI05_FUSION or use early with "
-+                    f"PI05_FUSION_LAYERS={prefix_layers}"
++                    f"it cannot be combined with {spec.describe()}: unset the PI05_FUSION* variables (or set "
++                    f"PI05_FUSION=early PI05_FUSION_LAYERS={prefix_layers}), and check the checkpoint's fusion.json"
 +                )
 +            paligemma_config = dataclasses.replace(paligemma_config, depth=prefix_layers)
++
++        # The fusion pattern this model runs under: pinned by policy_config.create_trained_policy (the resolved record /
++        # variables); None = the process-wide spec (training, tests).
++        self._fusion_spec: fusion_mask.FusionSpec | None = None
 +
          self.paligemma_with_expert = PaliGemmaWithExpertModel(
              paligemma_config,
              action_expert_config,
-@@ -154,8 +177,8 @@
+@@ -154,8 +182,8 @@
          return func(*args, **kwargs)
  
      def _prepare_attention_masks_4d(self, att_2d_masks):
@@ -2043,18 +2094,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
  
      def _preprocess_observation(self, observation, *, train=True):
-@@ -340,6 +363,10 @@
+@@ -340,6 +368,10 @@
          att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
  
          att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-+        # expert-connectivity sparsification (early-layer / random fusion): no-op unless PI05_FUSION is set
++        # expert-connectivity sparsification (early-layer / random fusion): no-op under the dense pattern
 +        att_2d_masks = fusion_mask.apply_fusion_mask(
-+            att_2d_masks, prefix_len=prefix_pad_masks.shape[1], suffix_len=suffix_pad_masks.shape[1]
++            att_2d_masks, prefix_len=prefix_pad_masks.shape[1], suffix_len=suffix_pad_masks.shape[1], spec=self._fusion_spec
 +        )
          position_ids = torch.cumsum(pad_masks, dim=1) - 1
  
          # Prepare attention masks
-@@ -380,6 +407,14 @@
+@@ -380,6 +412,14 @@
              actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
              noise = self.sample_noise(actions_shape, device)
  
@@ -2069,7 +2120,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
  
          prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-@@ -398,6 +433,12 @@
+@@ -398,6 +438,12 @@
              use_cache=True,
          )
  
@@ -2082,7 +2133,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          dt = -1.0 / num_steps
          dt = torch.tensor(dt, dtype=torch.float32, device=device)
  
-@@ -418,6 +459,58 @@
+@@ -418,6 +464,58 @@
              time += dt
          return x_t
  
@@ -2141,16 +2192,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
      def denoise_step(
          self,
          state,
-@@ -438,6 +531,8 @@
+@@ -438,6 +536,10 @@
          suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
  
          full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
 +        # expert-connectivity sparsification: identical mask function as the training path (suffix rows only)
-+        full_att_2d_masks = fusion_mask.apply_fusion_mask(full_att_2d_masks, prefix_len=prefix_len, suffix_len=suffix_len)
++        full_att_2d_masks = fusion_mask.apply_fusion_mask(
++            full_att_2d_masks, prefix_len=prefix_len, suffix_len=suffix_len, spec=self._fusion_spec
++        )
  
          prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
          position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
-@@ -446,16 +541,25 @@
+@@ -446,16 +548,25 @@
          full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
          self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
  
@@ -2219,7 +2272,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
                  output_attentions=output_attentions,
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
 --- a/src/openpi/policies/policy_config.py	2026-05-12 11:51:34
-+++ b/src/openpi/policies/policy_config.py	2026-12-01 16:42:51
++++ b/src/openpi/policies/policy_config.py	2026-12-01 18:05:24
 @@ -1,3 +1,5 @@
 +import dataclasses
 +import json
@@ -2265,22 +2318,34 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
  def create_trained_policy(
      train_config: _config.TrainConfig,
      checkpoint_dir: pathlib.Path | str,
-@@ -51,6 +81,15 @@
+@@ -51,11 +81,27 @@
      # Check if this is a PyTorch model by looking for model.safetensors
      weight_path = os.path.join(checkpoint_dir, "model.safetensors")
      is_pytorch = os.path.exists(weight_path)
 +    train_config = _apply_structural_prune(train_config, checkpoint_dir, is_pytorch)
++    fusion_spec = None
 +    if is_pytorch:
 +        # The checkpoint carries its fusion pattern (fusion.json, written by scripts/train_pytorch.py): resolve it before
 +        # the model is built, so PI0Pytorch sees the recorded pattern (PI05_FUSION* are optional and must agree).
 +        from openpi.models_pytorch import fusion_mask as _fusion_mask   # lazy: the JAX path stays torch-free
-+
-+        _fusion_mask.resolve_checkpoint_spec(checkpoint_dir)
+ 
++        fusion_spec, fusion_source = _fusion_mask.resolve_checkpoint_spec(checkpoint_dir)
++        _fusion_mask.check_prefix_against_spec(
++            fusion_spec, fusion_source, int(getattr(train_config.model, "prefix_num_layers", 0) or 0), f"{checkpoint_dir}/"
++        )
 +    elif (pathlib.Path(checkpoint_dir) / "fusion.json").exists():
 +        logging.info("[fusion] fusion.json ignored: the fusion mask is implemented for PyTorch checkpoints only")
- 
++
      logging.info("Loading model...")
      if is_pytorch:
+         model = train_config.model.load_pytorch(train_config, weight_path)
+         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
++        # Pin the resolved pattern on this model: a later create_trained_policy in the same process (another checkpoint,
++        # another record) must not change the mask this policy runs under.
++        model._fusion_spec = fusion_spec
+     else:
+         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
+     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/openpi/serving/websocket_policy_server.py b/src/openpi/serving/websocket_policy_server.py
 --- a/src/openpi/serving/websocket_policy_server.py	2026-05-12 11:51:34
 +++ b/src/openpi/serving/websocket_policy_server.py	2026-11-29 22:16:51
@@ -2623,21 +2688,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        integration(a.ckpt, dump=a.dump, compare=a.compare)
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/fusion_metadata_check.py b/tests/fusion_metadata_check.py
 --- a/tests/fusion_metadata_check.py	1969-12-31 16:00:00
-+++ b/tests/fusion_metadata_check.py	2026-12-01 16:44:31
-@@ -0,0 +1,151 @@
++++ b/tests/fusion_metadata_check.py	2026-12-01 18:06:41
+@@ -0,0 +1,184 @@
 +"""Checks for the fusion record a PyTorch checkpoint carries (fusion.json next to model.safetensors; CPU, torch needed,
 +no checkpoint: files are written to a temp dir).
 +
 +    python tests/fusion_metadata_check.py
 +
 +  1. same_pattern: dense ignores layers and seed, early compares the layers, random the seed; num_layers always.
-+  2. write_fusion_json / read_fusion_json round trip (null for the unused parameter), malformed file -> ValueError.
-+  3. resolve_checkpoint_spec: no file -> the environment / defaults; a record -> used when PI05_FUSION is unset, checked
-+     against the variables actually set when it is (a different pattern -> ValueError); a caller-pinned spec wins;
-+     a previous checkpoint's record does not leak into a record-less one.
-+  4. resolve_train_spec: a resumed record is authoritative (explicit mismatch -> ValueError); an explicit PI05_FUSION wins
-+     over the init's record; the init's record is inherited; dense otherwise.
++  2. write_fusion_json / read_fusion_json round trip (null for the unused parameter); a malformed file, or a record
++     without the parameter its mode uses, -> ValueError (never a silent default).
++  3. resolve_checkpoint_spec: no file -> the environment / defaults; a record -> used when no PI05_FUSION* variable is
++     set, checked against the variables actually set when any is (a different pattern -> ValueError, also for a lone
++     PI05_RANDOM_SEED / PI05_FUSION_LAYERS); a caller-pinned spec wins; a previous checkpoint's record does not leak.
++  4. resolve_train_spec: a resumed record is authoritative (explicit mismatch -> ValueError); explicit variables win over
++     the init's record, the parameters not set come from it; the init's record is inherited; dense otherwise.
 +  5. The file written by deploy/truncate_checkpoint.py (its own torch-free writer) reads back as early / N.
++  6. check_prefix_against_spec: a truncated build needs an early / N record; patterns from the variables are left to
++     PI0Pytorch.
 +"""
 +import contextlib
 +import json
@@ -2703,7 +2771,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        bad.mkdir()
 +        (bad / fm.FUSION_JSON).write_text(json.dumps({"fusion": "ealry", "fusion_layers": 9}))
 +        assert raises(lambda: fm.read_fusion_json(bad), contains=("ealry",))
-+        print("2. fusion.json round trip for dense / early / random (unused parameter null), malformed file refused ✓")
++        for name, content in (("partial_random", '{"fusion": "random"}'), ("partial_early", '{"fusion": "early", "fusion_layers": null}'),
++                              ("not_object", "[1, 2]"), ("bad_json", "{")):
++            d = tmp / name
++            d.mkdir()
++            (d / fm.FUSION_JSON).write_text(content)
++            assert raises(lambda: fm.read_fusion_json(d), contains=("malformed",)), name
++        small = tmp / "small"
++        small.mkdir()
++        (small / fm.FUSION_JSON).write_text(json.dumps({"fusion": "dense", "num_layers": 4}))
++        assert fm.read_fusion_json(small) == FusionSpec("dense", 4, 42, 4)
++        print("2. fusion.json round trip for dense / early / random (unused parameter null); malformed or partial records refused ✓")
 +
 +        norec, rec9, rec6, recr7 = tmp / "norec", tmp / "rec9", tmp / "rec6", tmp / "recr7"
 +        for d, spec in ((norec, None), (rec9, E9), (rec6, E6), (recr7, R7)):
@@ -2733,6 +2811,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +            assert raises(lambda: fm.resolve_checkpoint_spec(recr7))
 +        with env(PI05_FUSION="early", PI05_FUSION_LAYERS="9", PI05_NUM_LAYERS="17"):
 +            assert raises(lambda: fm.resolve_checkpoint_spec(rec9))          # another depth is another pattern
++        with env(PI05_RANDOM_SEED="42"):
++            assert raises(lambda: fm.resolve_checkpoint_spec(recr7))         # a lone seed is checked against a random record
++        with env(PI05_RANDOM_SEED="42"):
++            assert fm.resolve_checkpoint_spec(rec9) == (E9, "checkpoint")     # ... and ignored by an early one (not used)
++        with env(PI05_FUSION_LAYERS="6"):
++            assert raises(lambda: fm.resolve_checkpoint_spec(rec9))
 +        with env():
 +            fm.set_spec(D)                                                    # deploy/bench.py gate A: dense pinned on an early checkpoint
 +            assert fm.resolve_checkpoint_spec(rec9) == (D, "caller") and fm.get_spec() == D
@@ -2746,7 +2830,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        with env(PI05_FUSION="early", PI05_FUSION_LAYERS="9"):
 +            assert fm.resolve_train_spec(resume_dir=run_dir)[0] == E9
 +        with env(PI05_FUSION="random"):
-+            assert raises(lambda: fm.resolve_train_spec(resume_dir=run_dir), contains=("resumed checkpoint",))
++            assert raises(lambda: fm.resolve_train_spec(resume_dir=run_dir), contains=("resumed checkpoint", "resume it with the recorded pattern"))
++        with env(PI05_FUSION="random"):
++            assert fm.resolve_train_spec(init_dir=recr7) == (R7, "PI05_FUSION*")   # the seed comes from the random init
++        with env(PI05_FUSION="early"):
++            assert fm.resolve_train_spec(init_dir=rec6) == (E6, "PI05_FUSION*")    # N from the init's record
++        with env(PI05_FUSION="early"):
++            assert fm.resolve_train_spec(init_dir=norec) == (E9, "PI05_FUSION*")   # module default without a record
 +        with env(PI05_FUSION="early", PI05_FUSION_LAYERS="6"):
 +            assert fm.resolve_train_spec(resume_dir=None, init_dir=rec9) == (E6, "PI05_FUSION*")   # explicit wins over the init
 +        with env():
@@ -2771,6 +2861,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        with env(PI05_FUSION="dense"):
 +            assert raises(lambda: fm.resolve_checkpoint_spec(dst))
 +        print("5. deploy/truncate_checkpoint.py writes a fusion.json that reads back as early / N (one schema for both writers) ✓")
++
++    fm.check_prefix_against_spec(E9, "checkpoint", 9)
++    fm.check_prefix_against_spec(D, "checkpoint", 0)
++    fm.check_prefix_against_spec(D, "env", 9)        # the variables: PI0Pytorch.__init__ decides (dense accepted there)
++    assert raises(lambda: fm.check_prefix_against_spec(D, "checkpoint", 9), contains=("records", "prefix_num_layers=9"))
++    assert raises(lambda: fm.check_prefix_against_spec(E6, "checkpoint", 9))
++    assert raises(lambda: fm.check_prefix_against_spec(R7, "checkpoint", 9))
++    print("6. check_prefix_against_spec: a truncated build needs an early / N record ✓")
 +    print("all checks passed")
 +
 +
@@ -2778,8 +2876,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/truncate_checkpoint_check.py b/tests/truncate_checkpoint_check.py
 --- a/tests/truncate_checkpoint_check.py	1969-12-31 16:00:00
-+++ b/tests/truncate_checkpoint_check.py	2026-12-01 16:44:30
-@@ -0,0 +1,144 @@
++++ b/tests/truncate_checkpoint_check.py	2026-12-01 18:06:41
+@@ -0,0 +1,146 @@
 +"""Checks for deploy/truncate_checkpoint.py (pure Python, no torch needed; a synthetic checkpoint is built in a temp dir).
 +
 +    python tests/truncate_checkpoint_check.py
@@ -2913,7 +3011,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        assert (tmp / "rec_ok_out" / tc.FUSION_JSON).read_bytes() == (ok_src / tc.FUSION_JSON).read_bytes()
 +        for record, name in (({"fusion": "early", "fusion_layers": N + 1}, "rec_otherN"),
 +                             ({"fusion": "random", "random_seed": 42}, "rec_random"),
-+                             ({"fusion": "dense"}, "rec_dense")):
++                             ({"fusion": "dense"}, "rec_dense"),
++                             ({"fusion": "early", "fusion_layers": None}, "rec_partial"),
++                             ([N], "rec_not_object")):
 +            bad = source_with(record, name)
 +            run([bad, tmp / f"{name}_out", "--layers", N], expect_ok=False)
 +            run([bad, tmp / f"{name}_dry", "--layers", N, "--dry-run"], expect_ok=False)

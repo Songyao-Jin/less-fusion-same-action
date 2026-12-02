@@ -158,23 +158,24 @@ class UniDiffuserTrainer:
         """Save complete training state using accelerator."""
         checkpoint_dir = self.checkpoint_dir / f"checkpoint_step_{self.global_step}{suffix}"
 
-        # Use accelerator to save complete training state
-        # This saves model, optimizer, scheduler, dataloader, and RNG states
-        self.accelerator.save_state(str(checkpoint_dir))
-        logger.info(f"Checkpoint saved to {checkpoint_dir}")
         # The checkpoint carries its fusion pattern: fusion.json next to the weights (DeepSpeed layout:
         # pytorch_model/mp_rank_00_model_states.pt), read back by the evaluators and by train.py (resume / finetune).
-        # save_state is a collective every rank reaches; only the main process writes. Deliberately not wrapped in
-        # try/except: a checkpoint without the record would be evaluated as dense by default.
+        # Written BEFORE the weights, so no checkpoint ever has weights without its record (a checkpoint without the
+        # record would be evaluated as dense by default); only the main process writes. Not wrapped in try/except.
         if self.fusion is not None and self.accelerator.is_main_process:
-            target = checkpoint_dir / "pytorch_model"
-            if not target.is_dir():
-                target = checkpoint_dir
+            ds = self.accelerator.distributed_type == DistributedType.DEEPSPEED
+            target = checkpoint_dir / "pytorch_model" if ds else checkpoint_dir
+            target.mkdir(parents=True, exist_ok=True)
             write_fusion_json(target, self.fusion["fusion"], self.fusion["fusion_layers"], self.fusion["random_seed"],
                               note="expert-connectivity mask of the joint self-attention, applied at forward time; written by "
                                    "train/train.py, read by the evaluators (flags optional, must agree) and by train.py")
             logger.info(f"Wrote {FUSION_JSON} to {target}: "
                         f"{describe_fusion(self.fusion['fusion'], self.fusion['fusion_layers'], self.fusion['random_seed'])}")
+
+        # Use accelerator to save complete training state
+        # This saves model, optimizer, scheduler, dataloader, and RNG states
+        self.accelerator.save_state(str(checkpoint_dir))
+        logger.info(f"Checkpoint saved to {checkpoint_dir}")
         # Also save a config.json alongside weights for reproducibility
         try:
             from omegaconf import OmegaConf as _OmegaConf

@@ -498,7 +498,12 @@ def apply_fusion_args(cfg, fargs: argparse.Namespace, log=print, argv=None) -> F
     if pol.pretrained_path:
         init_cfg, where = _checkpoint_config(pol.pretrained_path)
         if init_cfg is None and "not readable" in where:
-            log(f"[fusion] WARNING: {where}; treating the init checkpoint as having no fusion record")
+            if requested is None and not cfg.resume:
+                # auto must not fall back to dense when the record is merely unreachable (offline, no cache, a transient
+                # Hub error): every rank would decide on its own, and a sparse init would silently be trained dense.
+                raise ValueError(f"[fusion] {where}: --fusion auto needs the init checkpoint's record; pass --fusion "
+                                 f"explicitly or make its config.json reachable (network / Hugging Face cache)")
+            log(f"[fusion] WARNING: {where}; the record of the init checkpoint is not used")
         recorded = fusion_fields_of_mapping(init_cfg, where) if init_cfg else None
     else:
         recorded, where = None, "no init checkpoint"

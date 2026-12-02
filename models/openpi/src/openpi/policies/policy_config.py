@@ -82,12 +82,16 @@ def create_trained_policy(
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
     train_config = _apply_structural_prune(train_config, checkpoint_dir, is_pytorch)
+    fusion_spec = None
     if is_pytorch:
         # The checkpoint carries its fusion pattern (fusion.json, written by scripts/train_pytorch.py): resolve it before
         # the model is built, so PI0Pytorch sees the recorded pattern (PI05_FUSION* are optional and must agree).
         from openpi.models_pytorch import fusion_mask as _fusion_mask   # lazy: the JAX path stays torch-free
 
-        _fusion_mask.resolve_checkpoint_spec(checkpoint_dir)
+        fusion_spec, fusion_source = _fusion_mask.resolve_checkpoint_spec(checkpoint_dir)
+        _fusion_mask.check_prefix_against_spec(
+            fusion_spec, fusion_source, int(getattr(train_config.model, "prefix_num_layers", 0) or 0), f"{checkpoint_dir}/"
+        )
     elif (pathlib.Path(checkpoint_dir) / "fusion.json").exists():
         logging.info("[fusion] fusion.json ignored: the fusion mask is implemented for PyTorch checkpoints only")
 
@@ -95,6 +99,9 @@ def create_trained_policy(
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
+        # Pin the resolved pattern on this model: a later create_trained_policy in the same process (another checkpoint,
+        # another record) must not change the mask this policy runs under.
+        model._fusion_spec = fusion_spec
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)

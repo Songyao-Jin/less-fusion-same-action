@@ -131,7 +131,9 @@ def main():
         assert (tmp / "rec_ok_out" / tc.FUSION_JSON).read_bytes() == (ok_src / tc.FUSION_JSON).read_bytes()
         for record, name in (({"fusion": "early", "fusion_layers": N + 1}, "rec_otherN"),
                              ({"fusion": "random", "random_seed": 42}, "rec_random"),
-                             ({"fusion": "dense"}, "rec_dense")):
+                             ({"fusion": "dense"}, "rec_dense"),
+                             ({"fusion": "early", "fusion_layers": None}, "rec_partial"),
+                             ([N], "rec_not_object")):
             bad = source_with(record, name)
             run([bad, tmp / f"{name}_out", "--layers", N], expect_ok=False)
             run([bad, tmp / f"{name}_dry", "--layers", N, "--dry-run"], expect_ok=False)

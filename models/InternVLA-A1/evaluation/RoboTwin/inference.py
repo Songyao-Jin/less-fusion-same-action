@@ -186,6 +186,12 @@ def build_policy_and_transforms(ckpt_path: Union[str, Path], stats_key: str, res
     config = PreTrainedConfig.from_pretrained(ckpt_dir)
     if not isinstance(config, QwenA1Config):
         raise ValueError(f"Expected QwenA1Config, got {type(config)}")
+    # "Less Fusion, Same Action": this single-task script installs no fusion mask. A checkpoint whose config.json records
+    # a sparse pattern needs it (inference_full_eval.py / eval_pool.sh re-apply it); dense and deployment checkpoints
+    # (early-layer fusion built in: backbone_num_layers = fusion_layers) run as they are.
+    if config.fusion != "dense" and not (config.fusion == "early" and config.backbone_num_layers == config.fusion_layers):
+        raise ValueError(f"{ckpt_dir} records fusion={config.fusion!r}: this script installs no fusion mask; evaluate it with "
+                         f"evaluation/RoboTwin/inference_full_eval.py (eval_pool.sh), which re-applies the recorded pattern")
     
     policy = QwenA1Policy.from_pretrained(config=config, pretrained_name_or_path=ckpt_dir)
     policy.cuda().to(dtype).eval()

@@ -115,9 +115,13 @@ def spec_from_env(base: FusionSpec | None = None) -> FusionSpec:
     )
 
 
+_ENV_VARS = ("PI05_FUSION", "PI05_FUSION_LAYERS", "PI05_RANDOM_SEED", "PI05_NUM_LAYERS")
+
+
 def env_is_explicit() -> bool:
-    """True when the pattern was given on the command line (PI05_FUSION set), as opposed to the module defaults."""
-    return "PI05_FUSION" in os.environ
+    """True when any PI05_FUSION* variable is set. The variables actually set are then checked against a checkpoint's
+    record (spec_from_env(base=record) takes the others from the record), so e.g. PI05_RANDOM_SEED alone is checked too."""
+    return any(v in os.environ for v in _ENV_VARS)
 
 
 _SPEC: FusionSpec | None = None
@@ -181,21 +185,32 @@ def spec_to_dict(spec: FusionSpec, note: str = "") -> dict:
 
 
 def read_fusion_json(ckpt_dir) -> FusionSpec | None:
-    """The pattern recorded in <ckpt_dir>/fusion.json, or None when the checkpoint carries no record."""
+    """The pattern recorded in <ckpt_dir>/fusion.json, or None when the checkpoint carries no record.
+
+    The parameter the mode uses is required (early: an integer fusion_layers, random: an integer random_seed): a record
+    that leaves it out is refused instead of filled with a default, which would silently be another mask. The parameter
+    a mode does not use is ignored. A malformed file raises ValueError naming it, never a silent dense."""
     path = pathlib.Path(ckpt_dir) / FUSION_JSON
     if not path.is_file():
         return None
-    d = json.loads(path.read_text())
     try:
-        fusion_layers = d.get("fusion_layers")
-        seed = d.get("random_seed")
+        d = json.loads(path.read_text())
+        if not isinstance(d, dict):
+            raise TypeError(f"expected a JSON object, got {type(d).__name__}")
+        mode = str(d["fusion"]).strip().lower()
+        num_layers = int(d.get("num_layers") or 18)
+        fusion_layers, seed = d.get("fusion_layers"), d.get("random_seed")
+        if mode == "early" and not isinstance(fusion_layers, int):
+            raise ValueError(f"early-layer fusion needs an integer fusion_layers, got {fusion_layers!r}")
+        if mode == "random" and not isinstance(seed, int):
+            raise ValueError(f"a random mask needs an integer random_seed, got {seed!r}")
         return FusionSpec(
-            mode=str(d["fusion"]).strip().lower(),
-            fusion_layers=int(fusion_layers) if fusion_layers is not None else 9,
-            seed=int(seed) if seed is not None else 42,
-            num_layers=int(d.get("num_layers") or 18),
+            mode=mode,
+            fusion_layers=fusion_layers if mode == "early" else min(9, num_layers),
+            seed=seed if mode == "random" else 42,
+            num_layers=num_layers,
         )
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError) as e:   # json.JSONDecodeError is a ValueError
         raise ValueError(f"malformed {path}: {e}") from e
 
 
@@ -252,21 +267,44 @@ def resolve_train_spec(*, resume_dir=None, init_dir=None) -> tuple[FusionSpec, s
         if env_is_explicit() and not same_pattern(spec_from_env(base=resumed), resumed):
             raise ValueError(
                 f"PI05_FUSION* describe {spec_from_env(base=resumed).describe()} but the resumed checkpoint "
-                f"{resume_dir} records {resumed.describe()}: a run keeps its pattern (unset the variables)"
+                f"{resume_dir} records {resumed.describe()}: a run keeps its pattern (resume it with the recorded pattern, "
+                f"or start a new run from this checkpoint with --pytorch-weight-path)"
             )
         set_spec(resumed, "checkpoint")
         logging.info("[fusion] %s (resumed checkpoint %s)", resumed.describe(), resume_dir)
         return resumed, "resumed checkpoint"
-    if resume_dir is not None or env_is_explicit():
+    if resume_dir is not None:
         set_spec(None)
-        return get_spec(), "PI05_FUSION*"   # an old resumed run without the record, or the launcher's explicit arm
+        return get_spec(), "PI05_FUSION*"   # resuming a run written before the record existed: exactly as before
     init = read_fusion_json(init_dir) if init_dir else None
+    if env_is_explicit():
+        # A new run under the variables given; a parameter that is not set comes from the init's record (the module
+        # defaults without one), e.g. PI05_FUSION=random alone keeps the seed of a random init.
+        spec = spec_from_env(base=init)
+        set_spec(spec, "env")
+        logging.info("[fusion] %s (PI05_FUSION*%s)", spec.describe(),
+                     f"; parameters not set taken from {init_dir}/{FUSION_JSON}" if init is not None else "")
+        if spec.mode == "random" and "PI05_RANDOM_SEED" not in os.environ and (init is None or init.mode != "random"):
+            logging.warning("[fusion] mode=random with no PI05_RANDOM_SEED; using seed %d", spec.seed)
+        return spec, "PI05_FUSION*"
     if init is not None:
         set_spec(init, "checkpoint")
         logging.info("[fusion] %s (inherited from %s/%s)", init.describe(), init_dir, FUSION_JSON)
         return init, "init checkpoint"
     set_spec(None)
     return get_spec(), "default"
+
+
+def check_prefix_against_spec(spec: FusionSpec, source: str, prefix_layers: int, where: str = "") -> None:
+    """A truncated build (Pi0Config.prefix_num_layers = N > 0) is early-layer fusion with N layers built into the model.
+    When the pattern comes from the checkpoint's record (source "checkpoint") the record must say exactly that: a dense
+    or random checkpoint is not a deployment checkpoint. A pattern from the variables or a caller keeps the check in
+    PI0Pytorch.__init__ (which accepts dense)."""
+    if prefix_layers > 0 and source == "checkpoint" and not (spec.mode == "early" and spec.fusion_layers == prefix_layers):
+        raise ValueError(
+            f"{where}{FUSION_JSON} records {spec.describe()} but the build requests prefix_num_layers={prefix_layers} "
+            f"(structural_prune.json / PI05_PREFIX_LAYERS): a truncated build is early-layer fusion with N = {prefix_layers}"
+        )
 
 
 def apply_fusion_mask(
@@ -278,7 +316,8 @@ def apply_fusion_mask(
         att_2d: bool [B, Q, K].  K == prefix_len + suffix_len.  The LAST `suffix_len` query rows are the
             Action (suffix) queries: Q == K in the training path, Q == suffix_len in denoise_step.
         prefix_len / suffix_len: token counts of the Und (prefix) and Action (suffix) segments along the key axis.
-        spec: fusion spec; defaults to the process-wide spec from the environment.
+        spec: fusion spec; defaults to the process-wide spec (get_spec: resolved from the checkpoint's fusion.json by
+            policy_config.create_trained_policy, set by set_spec, or read from the PI05_FUSION* variables).
 
     Returns:
         att_2d itself (unchanged object) under dense fusion, else bool [L, B, Q, K].

@@ -371,8 +371,9 @@ def fusion_json_path(path) -> Optional[Path]:
     the json itself; None when there is none."""
     p = Path(path)
     if p.is_file():
-        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
-        return p if p.is_file() else None
+        if p.name == FUSION_JSON:
+            return p
+        p = p.parent   # a weights file: its directory (e.g. pytorch_model/ or the checkpoint_step_N dir of pytorch_model_0.bin)
     for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
         if cand.is_file():
             return cand
@@ -421,6 +422,8 @@ def resolve_fusion(requested_mode: str, fusion_layers, random_seed, ckpt_path, *
     on_conflict="override" lets the flags win with a log line (a new run trained from this init).
     fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
     """
+    if on_conflict not in ("error", "override"):
+        raise ValueError(f"on_conflict must be 'error' or 'override', got {on_conflict!r}")
     meta = read_fusion_json(ckpt_path) if ckpt_path else None
 
     def fill(mode, src):

@@ -3604,8 +3604,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
          first_frame_pil = self._tensor_to_pil_image(current_frame.squeeze(0).cpu())
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/eval_pool_v2.sh b/inference/robotwin/Motus/eval_pool_v2.sh
 --- a/inference/robotwin/Motus/eval_pool_v2.sh	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-12-01 16:48:56
-@@ -0,0 +1,453 @@
++++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-12-01 18:02:49
+@@ -0,0 +1,454 @@
 +#!/bin/bash
 +# eval_pool_v2.sh — Motus pool-mode RoboTwin eval scheduler.
 +#
@@ -3712,7 +3712,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +# Expert-connectivity mask at eval (see train/fusion_mask.py): fusion "auto" (default) reads the checkpoint's
 +# pytorch_model/fusion.json; an explicit mode is optional and must agree with it. Read from the run snapshot like the
-+# other run-level settings, so a resume cannot mix masks inside one results.jsonl.
++# other run-level settings. Under "auto" the pattern follows the checkpoint, and checkpoint_path is a machine-level
++# setting read from the live yml: keep it pointing at the same checkpoint when resuming a run.
 +FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
 +FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
 +RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)
@@ -4061,8 +4062,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "[eval_pool_v2] DONE. Output at: $OUT_DIR"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/fusion_mask.py b/inference/robotwin/Motus/fusion_mask.py
 --- a/inference/robotwin/Motus/fusion_mask.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/fusion_mask.py	2026-12-01 16:48:56
-@@ -0,0 +1,451 @@
++++ b/inference/robotwin/Motus/fusion_mask.py	2026-12-01 18:02:49
+@@ -0,0 +1,454 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -4436,8 +4437,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    the json itself; None when there is none."""
 +    p = Path(path)
 +    if p.is_file():
-+        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
-+        return p if p.is_file() else None
++        if p.name == FUSION_JSON:
++            return p
++        p = p.parent   # a weights file: its directory (e.g. pytorch_model/ or the checkpoint_step_N dir of pytorch_model_0.bin)
 +    for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
 +        if cand.is_file():
 +            return cand
@@ -4486,6 +4488,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    on_conflict="override" lets the flags win with a log line (a new run trained from this init).
 +    fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
 +    """
++    if on_conflict not in ("error", "override"):
++        raise ValueError(f"on_conflict must be 'error' or 'override', got {on_conflict!r}")
 +    meta = read_fusion_json(ckpt_path) if ckpt_path else None
 +
 +    def fill(mode, src):
@@ -4516,8 +4520,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    return mode, layers, seed, "flags"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
 --- a/inference/robotwin/Motus/inference_runner.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/inference_runner.py	2026-12-01 16:48:56
-@@ -0,0 +1,613 @@
++++ b/inference/robotwin/Motus/inference_runner.py	2026-12-01 18:02:49
+@@ -0,0 +1,616 @@
 +"""
 +Multi-pair Motus eval runner.
 +
@@ -5031,11 +5035,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +def main():
 +    args = parse_args()
++    # imported before the RoboTwin directories go first on sys.path below
 +    from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
-+    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load.
-+    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
-+        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
-+    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
 +    pairs = parse_pairs(args.task_pairs)
 +
 +    output_dir = Path(args.output_dir).resolve()
@@ -5047,6 +5048,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    sys.path.insert(0, str(robotwin_root))
 +    sys.path.insert(0, str(robotwin_root / "script"))
 +    sys.path.insert(0, str(robotwin_root / "policy"))
++
++    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load; after the chdir,
++    # because MotusPolicy opens a relative --checkpoint from here as well.
++    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
++        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
++    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
 +
 +    # ---------------------------- skip already-done pairs
 +    results_jsonl = output_dir / "results.jsonl"
@@ -5321,8 +5328,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +    train/train.py --deepspeed configs/zero1.json --config "$CONFIG" --run_name "$RUN" --report_to "${REPORT_TO:-tensorboard}" $FLAGS
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/fusion_mask.py b/train/fusion_mask.py
 --- a/train/fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/fusion_mask.py	2026-12-01 16:48:56
-@@ -0,0 +1,451 @@
++++ b/train/fusion_mask.py	2026-12-01 18:02:49
+@@ -0,0 +1,454 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -5696,8 +5703,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    the json itself; None when there is none."""
 +    p = Path(path)
 +    if p.is_file():
-+        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
-+        return p if p.is_file() else None
++        if p.name == FUSION_JSON:
++            return p
++        p = p.parent   # a weights file: its directory (e.g. pytorch_model/ or the checkpoint_step_N dir of pytorch_model_0.bin)
 +    for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
 +        if cand.is_file():
 +            return cand
@@ -5746,6 +5754,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    on_conflict="override" lets the flags win with a log line (a new run trained from this init).
 +    fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
 +    """
++    if on_conflict not in ("error", "override"):
++        raise ValueError(f"on_conflict must be 'error' or 'override', got {on_conflict!r}")
 +    meta = read_fusion_json(ckpt_path) if ckpt_path else None
 +
 +    def fill(mode, src):
@@ -5776,8 +5786,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    return mode, layers, seed, "flags"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/test_fusion_mask.py b/train/test_fusion_mask.py
 --- a/train/test_fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/test_fusion_mask.py	2026-12-01 16:50:26
-@@ -0,0 +1,229 @@
++++ b/train/test_fusion_mask.py	2026-12-01 18:02:49
+@@ -0,0 +1,231 @@
 +#!/usr/bin/env python
 +"""Checks for train/fusion_mask.py (no GPU, no model: pure mask algebra).
 +
@@ -5969,7 +5979,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +                        (raw["fusion"], raw["fusion_layers"], raw["random_seed"], raw["num_layers"]) == (mode, layers, seed, NUM_LAYERS)
 +                        and raw["format"] == "less-fusion/fusion-v1"
 +                        and (rec["fusion"], rec["fusion_layers"], rec["random_seed"]) == (mode, layers, seed))
-+        for p in (pm, step, pm / "mp_rank_00_model_states.pt", pm / FUSION_JSON):
++        (step / "pytorch_model_0.bin").write_bytes(b"\0")   # the trainer's save hook writes this next to pytorch_model/
++        for p in (pm, step, pm / "mp_rank_00_model_states.pt", pm / FUSION_JSON, step / "pytorch_model_0.bin"):
 +            ok &= check(f"lookup via {p.relative_to(tmp)}", read_fusion_json(p)["fusion"] == "random_cross")
 +        ok &= check("no record -> None", read_fusion_json(tmp) is None)
 +        (pm / FUSION_JSON).write_text(json.dumps({"fusion": "ealry"}))
@@ -5991,6 +6002,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +        ok &= check("auto + --fusion_layers 15 vs record 12 -> error", raises(lambda: resolve_fusion("auto", 15, None, pm)))
 +        ok &= check("explicit + no record -> as given with the defaults", resolve_fusion("random_cross", None, None, tmp) == ("random_cross", 15, 42, "flags"))
 +        ok &= check("unknown mode refused", raises(lambda: resolve_fusion("layercut", None, None, pm)))
++        ok &= check("unknown on_conflict refused", raises(lambda: resolve_fusion("early", 12, None, pm, on_conflict="overide")))
 +        write_fusion_json(pm, "random_cross", None, 42)
 +        ok &= check("random vs a random_cross record -> error", raises(lambda: resolve_fusion("random", None, 42, pm)))
 +        ok &= check("random_cross takes the seed from the record", resolve_fusion("random_cross", None, None, pm) == ("random_cross", 15, 42, "flags"))
@@ -6009,7 +6021,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/train.py b/train/train.py
 --- a/train/train.py	2026-01-05 08:43:59
-+++ b/train/train.py	2026-12-01 16:48:56
++++ b/train/train.py	2026-12-01 18:02:49
 @@ -23,7 +23,7 @@
  from torch.utils.tensorboard import SummaryWriter
  import wandb
@@ -6049,33 +6061,30 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          # Initialize tracking variables
          self.global_step = 0
          self.epoch = 0
-@@ -152,11 +157,24 @@
+@@ -152,7 +157,21 @@
      def save_checkpoint(self, suffix: str = ""):
          """Save complete training state using accelerator."""
          checkpoint_dir = self.checkpoint_dir / f"checkpoint_step_{self.global_step}{suffix}"
 -        
 +
-         # Use accelerator to save complete training state
-         # This saves model, optimizer, scheduler, dataloader, and RNG states
-         self.accelerator.save_state(str(checkpoint_dir))
-         logger.info(f"Checkpoint saved to {checkpoint_dir}")
 +        # The checkpoint carries its fusion pattern: fusion.json next to the weights (DeepSpeed layout:
 +        # pytorch_model/mp_rank_00_model_states.pt), read back by the evaluators and by train.py (resume / finetune).
-+        # save_state is a collective every rank reaches; only the main process writes. Deliberately not wrapped in
-+        # try/except: a checkpoint without the record would be evaluated as dense by default.
++        # Written BEFORE the weights, so no checkpoint ever has weights without its record (a checkpoint without the
++        # record would be evaluated as dense by default); only the main process writes. Not wrapped in try/except.
 +        if self.fusion is not None and self.accelerator.is_main_process:
-+            target = checkpoint_dir / "pytorch_model"
-+            if not target.is_dir():
-+                target = checkpoint_dir
++            ds = self.accelerator.distributed_type == DistributedType.DEEPSPEED
++            target = checkpoint_dir / "pytorch_model" if ds else checkpoint_dir
++            target.mkdir(parents=True, exist_ok=True)
 +            write_fusion_json(target, self.fusion["fusion"], self.fusion["fusion_layers"], self.fusion["random_seed"],
 +                              note="expert-connectivity mask of the joint self-attention, applied at forward time; written by "
 +                                   "train/train.py, read by the evaluators (flags optional, must agree) and by train.py")
 +            logger.info(f"Wrote {FUSION_JSON} to {target}: "
 +                        f"{describe_fusion(self.fusion['fusion'], self.fusion['fusion_layers'], self.fusion['random_seed'])}")
-         # Also save a config.json alongside weights for reproducibility
-         try:
-             from omegaconf import OmegaConf as _OmegaConf
-@@ -268,10 +286,20 @@
++
+         # Use accelerator to save complete training state
+         # This saves model, optimizer, scheduler, dataloader, and RNG states
+         self.accelerator.save_state(str(checkpoint_dir))
+@@ -268,10 +287,20 @@
              logger.info(f"Current learning rate after checkpoint load (optimizer): {current_lr:.2e}")
      
      def train_step(self, batch: Dict[str, Any]) -> Dict[str, float]:
@@ -6099,7 +6108,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          first_frame = batch['first_frame'].to(self.device, dtype=self.dtype)          # [B, C, H, W]
          video_frames = batch['video_frames'].to(self.device, dtype=self.dtype)        # [B, num_video_frames, C, H, W]
          language_embeddings = batch['language_embedding']
-@@ -281,47 +309,56 @@
+@@ -281,47 +310,56 @@
          if state is not None:
              state = state.to(self.device, dtype=self.dtype)      # [B, state_dim]
          actions = batch['action_sequence'].to(self.device, dtype=self.dtype)  # [B, action_chunk_size, action_dim]
@@ -6192,7 +6201,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          return metrics
      
      def train(self, max_steps: int, resume_from: Optional[str] = None, val_interval: int = 500, reset_scheduler: Optional[bool] = None):
-@@ -346,43 +383,58 @@
+@@ -346,43 +384,58 @@
              
              self.load_checkpoint(resume_from, reset_scheduler=reset_scheduler)
          
@@ -6268,7 +6277,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  log_str = (
                      f"Step {self.global_step}/{max_steps}, "
                      f"Loss: {metrics['total_loss']:.4f} "
-@@ -390,8 +442,7 @@
+@@ -390,8 +443,7 @@
                      f"LR(main/wan): {lr_main:.2e}/{lr_wan:.2e}, Time: {step_time:.2f}s"
                  )
                  logger.info(log_str)
@@ -6278,7 +6287,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  if "wandb" in self.report_to:
                      wandb.log({
                          **metrics,
-@@ -400,9 +451,8 @@
+@@ -400,9 +452,8 @@
                          'step_time': step_time,
                          'epoch': epoch,
                          'global_step': self.global_step,
@@ -6290,7 +6299,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  if self.tb_writer is not None:
                      for key, value in metrics.items():
                          self.tb_writer.add_scalar(f'train/{key}', value, self.global_step)
-@@ -420,21 +470,31 @@
+@@ -420,21 +471,31 @@
                      )
                      logger.info(f"Validation - Step {self.global_step}")
                      log_evaluation_metrics(val_metrics, self.tb_writer, self.accelerator, self.global_step)
@@ -6327,7 +6336,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
              self.save_checkpoint()
  
  def create_model_and_optimizer(config: OmegaConf) -> tuple:
-@@ -561,7 +621,22 @@
+@@ -561,7 +622,22 @@
      # DeepSpeed settings
      parser.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed config file")
      parser.add_argument("--local_rank", type=int, default=-1, help="Local rank for distributed training")
@@ -6351,7 +6360,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
      args = parser.parse_args()
      
      # Load configuration
-@@ -600,7 +675,10 @@
+@@ -600,7 +676,10 @@
          deepspeed_plugin=DeepSpeedPlugin(
              hf_ds_config=args.deepspeed
          ) if args.deepspeed is not None else None,
@@ -6363,7 +6372,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          mixed_precision="bf16",
          log_with=config.logging.get('report_to', 'tensorboard'),
          project_dir=config.system.checkpoint_dir,
-@@ -610,6 +688,22 @@
+@@ -610,6 +689,22 @@
      rank = accelerator.process_index
      world_size = accelerator.num_processes
      setup_logging(rank, args.log_level)
@@ -6386,7 +6395,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
      
      # Handle report_to settings - expand "all" to individual backends
      report_to = config.logging.report_to
-@@ -625,7 +719,7 @@
+@@ -625,7 +720,7 @@
      run_name = config.logging.get('run_name', None)
      if not run_name:
          run_name = f"unidiffuser_{config.dataset.type}_bs{config.training.batch_size}_lr{config.training.learning_rate}"
@@ -6395,7 +6404,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
      # Update checkpoint directory to include run name
      config.system.checkpoint_dir = os.path.join(config.system.checkpoint_dir, run_name)
      logger.info(f"Dataset: {dataset_name}")
-@@ -656,13 +750,38 @@
+@@ -656,13 +751,38 @@
          # Optional: load finetune weights for partial init
          finetune_ckpt = getattr(config.finetune, 'checkpoint_path', None) if hasattr(config, 'finetune') else None
          if getattr(config, 'training_mode', 'finetune') == 'finetune' and finetune_ckpt:
@@ -6438,7 +6447,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          # Create dataloaders
          logger.info("Creating dataloaders...")
          train_dataloader, val_dataloader = create_dataloaders(config, rank, world_size)
-@@ -708,6 +827,7 @@
+@@ -708,6 +828,7 @@
              tb_writer=tb_writer,
              accelerator=accelerator,
              config=config,

@@ -104,7 +104,8 @@ TAG=$(yaml_get_from "$RUN_CFG_FILE" tag)
 
 # Expert-connectivity mask at eval (see train/fusion_mask.py): fusion "auto" (default) reads the checkpoint's
 # pytorch_model/fusion.json; an explicit mode is optional and must agree with it. Read from the run snapshot like the
-# other run-level settings, so a resume cannot mix masks inside one results.jsonl.
+# other run-level settings. Under "auto" the pattern follows the checkpoint, and checkpoint_path is a machine-level
+# setting read from the live yml: keep it pointing at the same checkpoint when resuming a run.
 FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
 FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
 RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)

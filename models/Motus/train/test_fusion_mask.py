@@ -189,7 +189,8 @@ def main() -> None:
                         (raw["fusion"], raw["fusion_layers"], raw["random_seed"], raw["num_layers"]) == (mode, layers, seed, NUM_LAYERS)
                         and raw["format"] == "less-fusion/fusion-v1"
                         and (rec["fusion"], rec["fusion_layers"], rec["random_seed"]) == (mode, layers, seed))
-        for p in (pm, step, pm / "mp_rank_00_model_states.pt", pm / FUSION_JSON):
+        (step / "pytorch_model_0.bin").write_bytes(b"\0")   # the trainer's save hook writes this next to pytorch_model/
+        for p in (pm, step, pm / "mp_rank_00_model_states.pt", pm / FUSION_JSON, step / "pytorch_model_0.bin"):
             ok &= check(f"lookup via {p.relative_to(tmp)}", read_fusion_json(p)["fusion"] == "random_cross")
         ok &= check("no record -> None", read_fusion_json(tmp) is None)
         (pm / FUSION_JSON).write_text(json.dumps({"fusion": "ealry"}))
@@ -211,6 +212,7 @@ def main() -> None:
         ok &= check("auto + --fusion_layers 15 vs record 12 -> error", raises(lambda: resolve_fusion("auto", 15, None, pm)))
         ok &= check("explicit + no record -> as given with the defaults", resolve_fusion("random_cross", None, None, tmp) == ("random_cross", 15, 42, "flags"))
         ok &= check("unknown mode refused", raises(lambda: resolve_fusion("layercut", None, None, pm)))
+        ok &= check("unknown on_conflict refused", raises(lambda: resolve_fusion("early", 12, None, pm, on_conflict="overide")))
         write_fusion_json(pm, "random_cross", None, 42)
         ok &= check("random vs a random_cross record -> error", raises(lambda: resolve_fusion("random", None, 42, pm)))
         ok &= check("random_cross takes the seed from the record", resolve_fusion("random_cross", None, None, pm) == ("random_cross", 15, 42, "flags"))

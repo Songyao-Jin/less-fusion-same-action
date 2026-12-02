@@ -96,8 +96,9 @@ class PI0Pytorch(nn.Module):
 
         # Deployment under early-layer fusion (Pi0Config.prefix_num_layers): shorten the PaliGemma text stack BEFORE it
         # is built, so the dropped layers are never instantiated or loaded. The Action expert keeps its depth and
-        # denoise_step runs it past the shorter prefix cache. The fusion variables, if set, must describe the same
-        # pattern: a random mask or a different N would let a late expert layer read a prefix layer that no longer exists.
+        # denoise_step runs it past the shorter prefix cache. The fusion pattern in effect (the checkpoint's fusion.json,
+        # or the PI05_FUSION* variables) must describe the same pattern: a random mask or a different N would let a late
+        # expert layer read a prefix layer that no longer exists.
         prefix_layers = int(getattr(config, "prefix_num_layers", 0) or 0)
         if prefix_layers > 0:
             if prefix_layers > paligemma_config.depth:
@@ -108,10 +109,14 @@ class PI0Pytorch(nn.Module):
             if spec.mode == "random" or (spec.mode == "early" and spec.fusion_layers != prefix_layers):
                 raise ValueError(
                     f"prefix_num_layers={prefix_layers} builds early-layer fusion with N = {prefix_layers} into the model; "
-                    f"it cannot be combined with {spec.describe()}: unset PI05_FUSION or use early with "
-                    f"PI05_FUSION_LAYERS={prefix_layers}"
+                    f"it cannot be combined with {spec.describe()}: unset the PI05_FUSION* variables (or set "
+                    f"PI05_FUSION=early PI05_FUSION_LAYERS={prefix_layers}), and check the checkpoint's fusion.json"
                 )
             paligemma_config = dataclasses.replace(paligemma_config, depth=prefix_layers)
+
+        # The fusion pattern this model runs under: pinned by policy_config.create_trained_policy (the resolved record /
+        # variables); None = the process-wide spec (training, tests).
+        self._fusion_spec: fusion_mask.FusionSpec | None = None
 
         self.paligemma_with_expert = PaliGemmaWithExpertModel(
             paligemma_config,
@@ -363,9 +368,9 @@ class PI0Pytorch(nn.Module):
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
 
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-        # expert-connectivity sparsification (early-layer / random fusion): no-op unless PI05_FUSION is set
+        # expert-connectivity sparsification (early-layer / random fusion): no-op under the dense pattern
         att_2d_masks = fusion_mask.apply_fusion_mask(
-            att_2d_masks, prefix_len=prefix_pad_masks.shape[1], suffix_len=suffix_pad_masks.shape[1]
+            att_2d_masks, prefix_len=prefix_pad_masks.shape[1], suffix_len=suffix_pad_masks.shape[1], spec=self._fusion_spec
         )
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
 
@@ -532,7 +537,9 @@ class PI0Pytorch(nn.Module):
 
         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
         # expert-connectivity sparsification: identical mask function as the training path (suffix rows only)
-        full_att_2d_masks = fusion_mask.apply_fusion_mask(full_att_2d_masks, prefix_len=prefix_len, suffix_len=suffix_len)
+        full_att_2d_masks = fusion_mask.apply_fusion_mask(
+            full_att_2d_masks, prefix_len=prefix_len, suffix_len=suffix_len, spec=self._fusion_spec
+        )
 
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1

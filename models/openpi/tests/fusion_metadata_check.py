@@ -4,13 +4,16 @@ no checkpoint: files are written to a temp dir).
     python tests/fusion_metadata_check.py
 
   1. same_pattern: dense ignores layers and seed, early compares the layers, random the seed; num_layers always.
-  2. write_fusion_json / read_fusion_json round trip (null for the unused parameter), malformed file -> ValueError.
-  3. resolve_checkpoint_spec: no file -> the environment / defaults; a record -> used when PI05_FUSION is unset, checked
-     against the variables actually set when it is (a different pattern -> ValueError); a caller-pinned spec wins;
-     a previous checkpoint's record does not leak into a record-less one.
-  4. resolve_train_spec: a resumed record is authoritative (explicit mismatch -> ValueError); an explicit PI05_FUSION wins
-     over the init's record; the init's record is inherited; dense otherwise.
+  2. write_fusion_json / read_fusion_json round trip (null for the unused parameter); a malformed file, or a record
+     without the parameter its mode uses, -> ValueError (never a silent default).
+  3. resolve_checkpoint_spec: no file -> the environment / defaults; a record -> used when no PI05_FUSION* variable is
+     set, checked against the variables actually set when any is (a different pattern -> ValueError, also for a lone
+     PI05_RANDOM_SEED / PI05_FUSION_LAYERS); a caller-pinned spec wins; a previous checkpoint's record does not leak.
+  4. resolve_train_spec: a resumed record is authoritative (explicit mismatch -> ValueError); explicit variables win over
+     the init's record, the parameters not set come from it; the init's record is inherited; dense otherwise.
   5. The file written by deploy/truncate_checkpoint.py (its own torch-free writer) reads back as early / N.
+  6. check_prefix_against_spec: a truncated build needs an early / N record; patterns from the variables are left to
+     PI0Pytorch.
 """
 import contextlib
 import json
@@ -76,7 +79,17 @@ def main():
         bad.mkdir()
         (bad / fm.FUSION_JSON).write_text(json.dumps({"fusion": "ealry", "fusion_layers": 9}))
         assert raises(lambda: fm.read_fusion_json(bad), contains=("ealry",))
-        print("2. fusion.json round trip for dense / early / random (unused parameter null), malformed file refused ✓")
+        for name, content in (("partial_random", '{"fusion": "random"}'), ("partial_early", '{"fusion": "early", "fusion_layers": null}'),
+                              ("not_object", "[1, 2]"), ("bad_json", "{")):
+            d = tmp / name
+            d.mkdir()
+            (d / fm.FUSION_JSON).write_text(content)
+            assert raises(lambda: fm.read_fusion_json(d), contains=("malformed",)), name
+        small = tmp / "small"
+        small.mkdir()
+        (small / fm.FUSION_JSON).write_text(json.dumps({"fusion": "dense", "num_layers": 4}))
+        assert fm.read_fusion_json(small) == FusionSpec("dense", 4, 42, 4)
+        print("2. fusion.json round trip for dense / early / random (unused parameter null); malformed or partial records refused ✓")
 
         norec, rec9, rec6, recr7 = tmp / "norec", tmp / "rec9", tmp / "rec6", tmp / "recr7"
         for d, spec in ((norec, None), (rec9, E9), (rec6, E6), (recr7, R7)):
@@ -106,6 +119,12 @@ def main():
             assert raises(lambda: fm.resolve_checkpoint_spec(recr7))
         with env(PI05_FUSION="early", PI05_FUSION_LAYERS="9", PI05_NUM_LAYERS="17"):
             assert raises(lambda: fm.resolve_checkpoint_spec(rec9))          # another depth is another pattern
+        with env(PI05_RANDOM_SEED="42"):
+            assert raises(lambda: fm.resolve_checkpoint_spec(recr7))         # a lone seed is checked against a random record
+        with env(PI05_RANDOM_SEED="42"):
+            assert fm.resolve_checkpoint_spec(rec9) == (E9, "checkpoint")     # ... and ignored by an early one (not used)
+        with env(PI05_FUSION_LAYERS="6"):
+            assert raises(lambda: fm.resolve_checkpoint_spec(rec9))
         with env():
             fm.set_spec(D)                                                    # deploy/bench.py gate A: dense pinned on an early checkpoint
             assert fm.resolve_checkpoint_spec(rec9) == (D, "caller") and fm.get_spec() == D
@@ -119,7 +138,13 @@ def main():
         with env(PI05_FUSION="early", PI05_FUSION_LAYERS="9"):
             assert fm.resolve_train_spec(resume_dir=run_dir)[0] == E9
         with env(PI05_FUSION="random"):
-            assert raises(lambda: fm.resolve_train_spec(resume_dir=run_dir), contains=("resumed checkpoint",))
+            assert raises(lambda: fm.resolve_train_spec(resume_dir=run_dir), contains=("resumed checkpoint", "resume it with the recorded pattern"))
+        with env(PI05_FUSION="random"):
+            assert fm.resolve_train_spec(init_dir=recr7) == (R7, "PI05_FUSION*")   # the seed comes from the random init
+        with env(PI05_FUSION="early"):
+            assert fm.resolve_train_spec(init_dir=rec6) == (E6, "PI05_FUSION*")    # N from the init's record
+        with env(PI05_FUSION="early"):
+            assert fm.resolve_train_spec(init_dir=norec) == (E9, "PI05_FUSION*")   # module default without a record
         with env(PI05_FUSION="early", PI05_FUSION_LAYERS="6"):
             assert fm.resolve_train_spec(resume_dir=None, init_dir=rec9) == (E6, "PI05_FUSION*")   # explicit wins over the init
         with env():
@@ -144,6 +169,14 @@ def main():
         with env(PI05_FUSION="dense"):
             assert raises(lambda: fm.resolve_checkpoint_spec(dst))
         print("5. deploy/truncate_checkpoint.py writes a fusion.json that reads back as early / N (one schema for both writers) ✓")
+
+    fm.check_prefix_against_spec(E9, "checkpoint", 9)
+    fm.check_prefix_against_spec(D, "checkpoint", 0)
+    fm.check_prefix_against_spec(D, "env", 9)        # the variables: PI0Pytorch.__init__ decides (dense accepted there)
+    assert raises(lambda: fm.check_prefix_against_spec(D, "checkpoint", 9), contains=("records", "prefix_num_layers=9"))
+    assert raises(lambda: fm.check_prefix_against_spec(E6, "checkpoint", 9))
+    assert raises(lambda: fm.check_prefix_against_spec(R7, "checkpoint", 9))
+    print("6. check_prefix_against_spec: a truncated build needs an early / N record ✓")
     print("all checks passed")
 
 

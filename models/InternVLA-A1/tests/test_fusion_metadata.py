@@ -7,13 +7,16 @@ CPU, run inside the training environment; no checkpoint needed, config.json file
   2. resolve_eval_spec without a record: auto -> dense (default); explicit flags honoured; a pre-record deployment
      checkpoint still accepts dense / early N and refuses random / another N.
   3. resolve_eval_spec with a record: auto -> the record; the same explicit pattern is accepted (the record is returned);
-     a different one is refused with both patterns in the message; a typo in the record names the file.
-  4. Deployment checkpoints with a record (early N + backbone_num_layers N): auto -> early N; dense and random refused.
+     a different one is refused with both patterns in the message; a typo, or a record without the parameter its mode
+     uses, is refused.
+  4. Deployment checkpoints with a record (early N + backbone_num_layers N): auto -> early N; dense and random refused;
+     a dense or random record on a truncated checkpoint is refused.
   5. QwenA1Config: the record is validated (also against backbone_num_layers) and survives a save / load round trip;
      a config.json without the fields loads with the defaults.
   6. apply_fusion_args of lerobot_train_with_fusion_mask.py: explicit flags win over an init record (new run), auto
      inherits it, --policy.fusion* overrides and stray --fusion_layers / --random_seed are refused, resume keeps the
-     record and refuses a different explicit pattern or a record-less checkpoint under auto.
+     record and refuses a different explicit pattern or a record-less checkpoint under auto; an unreachable init record
+     is refused under auto and ignored (warning) with an explicit --fusion.
   7. QwenA1Policy._check_fusion_record: a sparse record without the matching training mask is refused in forward.
 """
 import argparse
@@ -94,6 +97,10 @@ def main():
         ok &= check("random record -> random 7 (layers default)", resolve_eval_spec(None, recr) == (FusionSpec("random", 14, 7), "checkpoint"))
         typo = write_config(os.path.join(tmp, "typo"), {"fusion": "ealry"})
         ok &= check("typo in the record names the file", raises(lambda: resolve_eval_spec(None, typo), contains=("typo",)))
+        part = write_config(os.path.join(tmp, "partial_early"), {"fusion": "early"})
+        ok &= check("early record without fusion_layers refused (no silent default)", raises(lambda: resolve_eval_spec(None, part)))
+        part_r = write_config(os.path.join(tmp, "partial_random"), {"fusion": "random", "random_seed": None})
+        ok &= check("random record without random_seed refused", raises(lambda: resolve_eval_spec(None, part_r)))
 
         print("4. deployment checkpoints with a record")
         dep = write_config(os.path.join(tmp, "dep"), {"backbone_num_layers": 14, "fusion": "early", "fusion_layers": 14})
@@ -101,8 +108,10 @@ def main():
         ok &= check("early 14 accepted", resolve_eval_spec(E14, dep) == (E14, "flags"))
         ok &= check("dense refused (the record is the truth)", raises(lambda: resolve_eval_spec(D, dep)))
         ok &= check("random refused", raises(lambda: resolve_eval_spec(R42, dep)))
-        badrec = write_config(os.path.join(tmp, "dep_bad"), {"backbone_num_layers": 14, "fusion": "random"})
+        badrec = write_config(os.path.join(tmp, "dep_bad"), {"backbone_num_layers": 14, "fusion": "random", "random_seed": 42})
         ok &= check("random record on a truncated checkpoint refused", raises(lambda: resolve_eval_spec(None, badrec)))
+        dense_dep = write_config(os.path.join(tmp, "dep_dense"), {"backbone_num_layers": 14, "fusion": "dense", "fusion_layers": 14})
+        ok &= check("dense record on a truncated checkpoint refused", raises(lambda: resolve_eval_spec(None, dense_dep), contains=("truncated",)))
         ok &= check("check_spec_for_checkpoint depth", check_spec_for_checkpoint(E14, dep) == 14)
 
         print("5. QwenA1Config validation and round trip")
@@ -183,6 +192,12 @@ def main():
         cfg = cfg_with(norec, resume=True)
         s = wrapper.apply_fusion_args(cfg, fa("early"), log=log, argv=[])
         ok &= check("resume of a record-less run with explicit --fusion recorded from now on", s == E14 and cfg.policy.fusion == "early")
+        ok &= check("auto with an unreadable init config.json refused (no silent dense)",
+                    raises(lambda: wrapper.apply_fusion_args(cfg_with("/definitely/missing/init"), fa(), log=log, argv=[]),
+                           contains=("needs the init checkpoint's record",)))
+        cfg = cfg_with("/definitely/missing/init")
+        s = wrapper.apply_fusion_args(cfg, fa("early"), log=log, argv=[])
+        ok &= check("explicit --fusion with an unreadable init config.json proceeds (warning)", s == E14)
         ok &= check("non-qwena1 policy refused",
                     raises(lambda: wrapper.apply_fusion_args(types.SimpleNamespace(policy=object(), resume=False), fa(), log=log, argv=[])))
 

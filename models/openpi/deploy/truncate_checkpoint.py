@@ -14,8 +14,8 @@ N = --layers and is carried over; a checkpoint written before the record existed
 so every deployment checkpoint carries its pattern.
 
 Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
-for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion
-variables or to fine-tune further; the truncated one is inference only.
+for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion mask
+or to fine-tune further; the truncated one is inference only.
 """
 from __future__ import annotations
 
@@ -122,13 +122,20 @@ def main() -> None:
         sys.exit(f"missing {weights}")
     if (src_dir / MARKER).exists():
         sys.exit(f"{src_dir / MARKER} exists: start from the full checkpoint")
-    src_fusion = json.loads((src_dir / FUSION_JSON).read_text()) if (src_dir / FUSION_JSON).exists() else None
+    src_fusion = None
+    if (src_dir / FUSION_JSON).exists():
+        try:
+            src_fusion = json.loads((src_dir / FUSION_JSON).read_text())
+        except ValueError as e:
+            sys.exit(f"malformed {src_dir / FUSION_JSON}: {e}")
+        if not isinstance(src_fusion, dict):
+            sys.exit(f"malformed {src_dir / FUSION_JSON}: expected a JSON object")
     if src_fusion is not None:
-        rec_mode, rec_layers = src_fusion.get("fusion"), src_fusion.get("fusion_layers")
+        rec_mode, rec_layers = str(src_fusion.get("fusion", "")).strip().lower(), src_fusion.get("fusion_layers")
         if rec_mode != "early":
             sys.exit(f"{src_dir / FUSION_JSON} records fusion={rec_mode!r}: only a checkpoint trained under early-layer fusion can be truncated")
-        if int(rec_layers if rec_layers is not None else -1) != layers:
-            sys.exit(f"{src_dir / FUSION_JSON} records early-layer fusion with N = {rec_layers}: --layers must be {rec_layers}")
+        if not isinstance(rec_layers, int) or rec_layers != layers:
+            sys.exit(f"{src_dir / FUSION_JSON} records early-layer fusion with fusion_layers={rec_layers!r}: --layers must equal it")
         print(f"[meta] {FUSION_JSON} records early-layer fusion with N = {rec_layers}")
     else:
         print(f"[meta] no {FUSION_JSON} (checkpoint written before the record existed): recording early-layer fusion with N = {layers}")

@@ -123,7 +123,7 @@ parse_new_flags() {
             --no-videos)     SAVE_VIDEOS=0; shift ;;
             --extra-args)
                 EXTRA_ARGS="$2"
-                if [[ "$EXTRA_ARGS" =~ --args\.(fusion|fusion_layers|random_seed)([\ =]|$) ]]; then
+                if [[ "$EXTRA_ARGS" =~ --args\.(fusion|fusion[-_]layers|random[-_]seed)([\ =]|$) ]]; then
                     echo "ERROR: give the pattern with --fusion / --fusion-layers / --random-seed, not inside --extra-args (tyro silently takes the last occurrence)"; exit 1
                 fi
                 shift 2 ;;

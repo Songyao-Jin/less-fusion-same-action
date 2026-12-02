@@ -212,7 +212,8 @@ taken from a released checkpoint).
 **Evaluation.** The pools spread a benchmark over the GPUs of one host and resume on restart; π0.5 is evaluated
 through its policy server. Paths are relative to the policy directory:
 
-- **π0.5**: [`scripts/serve_policy.py`](models/openpi/scripts/serve_policy.py) with the fusion variables, then the
+- **π0.5**: [`scripts/serve_policy.py`](models/openpi/scripts/serve_policy.py) (the pattern comes from the checkpoint's
+  `fusion.json`; the fusion variables are needed only for a checkpoint without one), then the
   RoboTwin adapter [`robotwin/`](models/openpi/robotwin/) and the upstream LIBERO client [`examples/libero/`](models/openpi/examples/libero/)
 - **InternVLA-A1**: [`evaluation/RoboTwin/eval_pool.sh`](models/InternVLA-A1/evaluation/RoboTwin/eval_pool.sh) ·
   [`evaluation/LIBERO/eval_pool_libero.sh`](models/InternVLA-A1/evaluation/LIBERO/eval_pool_libero.sh)

@@ -390,8 +390,8 @@ def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers: Option
         depth = f" of {num_layers}" if num_layers else ""
         raise ValueError(
             f"the checkpoint keeps only {n_backbone}{depth} Und/Gen layers (early-layer fusion with "
-            f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: use the "
-            f"default dense flag, or early with fusion_layers = {n_backbone}"
+            f"N = {n_backbone} is built into the model) and cannot be evaluated under {spec.describe()}: drop the fusion "
+            f"flag (the default auto reads the checkpoint), or pass early with fusion_layers = {n_backbone}"
         )
 
 
@@ -425,7 +425,13 @@ def fusion_fields_of_mapping(cfg: Optional[dict], where: str = "config.json") ->
     if not cfg or "fusion" not in cfg:
         return None
     try:
-        return FusionSpec(str(cfg["fusion"]), int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
+        mode, layers, seed = cfg["fusion"], cfg.get("fusion_layers"), cfg.get("random_seed")
+        # The parameter the mode uses is required (a default would silently be another mask); the other is ignored.
+        if mode == "early" and not isinstance(layers, int):
+            raise ValueError(f"early-layer fusion needs an integer fusion_layers, got {layers!r}")
+        if mode == "random" and not isinstance(seed, int):
+            raise ValueError(f"a random mask needs an integer random_seed, got {seed!r}")
+        return FusionSpec(str(mode), layers if isinstance(layers, int) else 14, seed if isinstance(seed, int) else 42)
     except (TypeError, ValueError) as e:
         record = ", ".join(f"{k}={cfg.get(k)!r}" for k in FUSION_META_KEYS)
         raise ValueError(f"{where}: unusable fusion record ({record}): {e}") from e
@@ -450,6 +456,12 @@ def resolve_eval_spec(requested: Optional[FusionSpec], ckpt_dir) -> tuple[Fusion
     Ends with check_spec_for_checkpoint, so a deployment checkpoint still refuses random / another N.
     """
     recorded = fusion_fields_of(ckpt_dir)
+    n_backbone = backbone_layers_of(ckpt_dir)
+    if recorded is not None and n_backbone and not (recorded.mode == "early" and recorded.fusion_layers == n_backbone):
+        raise ValueError(
+            f"{os.path.join(str(ckpt_dir), 'config.json')} records {recorded.describe()} with backbone_num_layers={n_backbone}: "
+            f"a truncated checkpoint is early-layer fusion with N = {n_backbone} (deploy/truncate_checkpoint.py records exactly that)"
+        )
     if recorded is not None:
         if requested is None:
             spec, source = recorded, "checkpoint"
