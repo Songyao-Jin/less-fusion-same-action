@@ -25,12 +25,13 @@ tasks_file: "tasks_all.txt"
 
 # ============================================================================
 # Expert-connectivity sparsification (Less Fusion, Same Action)
-# Must match what the checkpoint was trained with: the mask is applied at
-# forward time and is not stored in the weights.
+# The checkpoint carries its pattern (pytorch_model/fusion.json, written by
+# train/train.py): "auto" evaluates it, dense for a checkpoint without the
+# record. An explicit mode is optional and must agree with the record.
 # ============================================================================
-fusion: "dense"           # dense | early | random
-fusion_layers: 15         # early: layers >= fusion_layers keep only within-expert attention
-random_seed: 42           # random: seed of the mask
+fusion: "auto"            # auto | dense | early | random | random_cross
+fusion_layers:            # early: layers >= fusion_layers keep only within-expert attention (empty = the record's value, else 15)
+random_seed:              # random / random_cross: seed of the mask (empty = the record's value, else 42)
 
 # ============================================================================
 # eval_pool_v2.sh - pool scheduler settings

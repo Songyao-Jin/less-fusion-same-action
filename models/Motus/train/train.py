@@ -35,6 +35,8 @@ from models.motus import Motus, MotusConfig
 from data.dataset import create_dataset, collate_fn
 from utils.scheduler import create_scheduler
 from sample import evaluate_model, log_evaluation_metrics
+# fusion_mask.py lives next to train.py (train/ is on sys.path, same convention as `sample`).
+from fusion_mask import FUSION_JSON, describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion, write_fusion_json
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +120,11 @@ class UniDiffuserTrainer:
         tb_writer: Optional[SummaryWriter] = None,
         accelerator: Optional[Any] = None,
         config: Optional[Any] = None,
+        fusion: Optional[Dict[str, Any]] = None,
     ):
         self.model = model
+        # The run's fusion pattern ({"fusion", "fusion_layers", "random_seed"}), recorded in every checkpoint.
+        self.fusion = fusion
         self.train_dataloader = train_dataloader
         self.val_dataloader = val_dataloader
         self.optimizer = optimizer
@@ -157,6 +162,19 @@ class UniDiffuserTrainer:
         # This saves model, optimizer, scheduler, dataloader, and RNG states
         self.accelerator.save_state(str(checkpoint_dir))
         logger.info(f"Checkpoint saved to {checkpoint_dir}")
+        # The checkpoint carries its fusion pattern: fusion.json next to the weights (DeepSpeed layout:
+        # pytorch_model/mp_rank_00_model_states.pt), read back by the evaluators and by train.py (resume / finetune).
+        # save_state is a collective every rank reaches; only the main process writes. Deliberately not wrapped in
+        # try/except: a checkpoint without the record would be evaluated as dense by default.
+        if self.fusion is not None and self.accelerator.is_main_process:
+            target = checkpoint_dir / "pytorch_model"
+            if not target.is_dir():
+                target = checkpoint_dir
+            write_fusion_json(target, self.fusion["fusion"], self.fusion["fusion_layers"], self.fusion["random_seed"],
+                              note="expert-connectivity mask of the joint self-attention, applied at forward time; written by "
+                                   "train/train.py, read by the evaluators (flags optional, must agree) and by train.py")
+            logger.info(f"Wrote {FUSION_JSON} to {target}: "
+                        f"{describe_fusion(self.fusion['fusion'], self.fusion['fusion_layers'], self.fusion['random_seed'])}")
         # Also save a config.json alongside weights for reproducibility
         try:
             from omegaconf import OmegaConf as _OmegaConf
@@ -604,16 +622,20 @@ def main():
     parser.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed config file")
     parser.add_argument("--local_rank", type=int, default=-1, help="Local rank for distributed training")
 
-    # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward
-    # time and is NOT stored in the checkpoint: evaluate with the same --fusion settings.
-    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"],
-                        help="dense: native connectivity (default). early: the first --fusion_layers layers keep "
+    # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward time; the
+    # pattern is recorded in every checkpoint (pytorch_model/fusion.json) and read back by the evaluators, so
+    # evaluation needs no flags. auto (default): the record of the resumed checkpoint (resume.checkpoint_path) or of
+    # the init checkpoint (finetune.checkpoint_path), dense if none. An explicit --fusion wins over the init's
+    # record (a sparse arm from a dense init) and must agree with a resumed checkpoint's record.
+    parser.add_argument("--fusion", type=str, default="auto", choices=["auto", "dense", "early", "random", "random_cross"],
+                        help="auto: the pattern recorded in the checkpoint the run starts from (dense if none). "
+                             "dense: native connectivity. early: the first --fusion_layers layers keep "
                              "cross-expert attention, deeper layers keep only within-expert attention. random: "
                              "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed). random_cross: the cross-only control of Appendix F.2, 30 of each query expert's 60 cross-expert blocks removed at random (--random_seed), within-expert blocks kept.")
-    parser.add_argument("--fusion_layers", type=int, default=15,
-                        help="early: number of layers that keep the native connectivity (15 of 30 = early-half fusion).")
-    parser.add_argument("--random_seed", type=int, default=42,
-                        help="random: seed of the mask; a different seed is a different mask.")
+    parser.add_argument("--fusion_layers", type=int, default=None,
+                        help="early: number of layers that keep the native connectivity (default 15 of 30 = early-half fusion, or the record's value).")
+    parser.add_argument("--random_seed", type=int, default=None,
+                        help="random / random_cross: seed of the mask (default 42, or the record's value); a different seed is a different mask.")
 
     args = parser.parse_args()
     
@@ -666,6 +688,22 @@ def main():
     rank = accelerator.process_index
     world_size = accelerator.num_processes
     setup_logging(rank, args.log_level)
+
+    # The run's fusion pattern, decided before anything heavy is built so a conflict fails in seconds. Resume: the
+    # resumed checkpoint's record is authoritative (a different explicit --fusion is refused). Otherwise an explicit
+    # --fusion wins over the init checkpoint's record, which auto inherits (dense if there is none).
+    resume_path = getattr(getattr(config, "resume", None), "checkpoint_path", None)
+    finetune_path = getattr(getattr(config, "finetune", None), "checkpoint_path", None)
+    if resume_path:
+        fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
+            args.fusion, args.fusion_layers, args.random_seed, resume_path, on_conflict="error")
+    else:
+        fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
+            args.fusion, args.fusion_layers, args.random_seed, finetune_path, on_conflict="override")
+    fusion_record = {"fusion": fusion_mode, "fusion_layers": fusion_layers, "random_seed": fusion_seed}
+    if accelerator.is_main_process:
+        logger.info(f"[fusion] {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source}); "
+                    f"recorded in pytorch_model/{FUSION_JSON} of every checkpoint")
     
     # Handle report_to settings - expand "all" to individual backends
     report_to = config.logging.report_to
@@ -727,17 +765,15 @@ def main():
 
         # Expert-connectivity sparsification (bare model, before accelerator.prepare: ZeRO-1 does not
         # rebuild submodules, so the per-block attributes survive `prepare`; ZeRO-3 is not supported).
-        if args.fusion != "dense":
-            # fusion_mask.py lives next to train.py; train/ is on sys.path (same convention as `sample`).
-            from fusion_mask import install_fusion_mask, layout_from_config
+        if fusion_mode != "dense":
             # L_v/L_a MUST come from this run's config (RoboTwin 360/21, LIBERO 360/37); a stale default
             # misaligns the mask silently.
             fusion_L_v, fusion_L_a = layout_from_config(config.common)
             install_fusion_mask(
                 (model.module if hasattr(model, 'module') else model),
-                mode=args.fusion,
-                fusion_layers=args.fusion_layers,
-                random_seed=args.random_seed,
+                mode=fusion_mode,
+                fusion_layers=fusion_layers,
+                random_seed=fusion_seed,
                 L_v=fusion_L_v,
                 L_a=fusion_L_a,
                 is_main_process=accelerator.is_main_process,
@@ -791,6 +827,7 @@ def main():
             tb_writer=tb_writer,
             accelerator=accelerator,
             config=config,
+            fusion=fusion_record,
         )
         
         # Start training

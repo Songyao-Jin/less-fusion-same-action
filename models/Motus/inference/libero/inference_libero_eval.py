@@ -30,6 +30,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 import imageio
 import numpy as np
@@ -91,12 +92,13 @@ class InferenceArgs:
     max_steps_override: int = 0
     camera_size: int = 256
     gripper_rule: str = "signed"             # signed | none
-    # ---- expert-connectivity sparsification (MUST reproduce the mask the checkpoint trained with) ----
-    # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged
-    # model and the comparison is void. The mask is applied at forward time, not stored in the weights.
-    fusion: str = "dense"                    # dense | early | random | random_cross
-    fusion_layers: int = 15                  # early: layers >= fusion_layers keep only within-expert attention
-    random_seed: int = 42                    # random: seed of the mask
+    # ---- expert-connectivity sparsification: the pattern the checkpoint was trained with ----
+    # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged model and the
+    # comparison is void. The checkpoint carries its pattern (pytorch_model/fusion.json, written by train/train.py):
+    # auto reads it (dense for a checkpoint without the record); an explicit mode is optional and must agree with it.
+    fusion: str = "auto"                     # auto | dense | early | random | random_cross
+    fusion_layers: Optional[int] = None      # early: layers >= fusion_layers keep only within-expert attention (record or 15)
+    random_seed: Optional[int] = None        # random / random_cross: seed of the mask (record or 42)
     # ---- misc ----
     save_videos: bool = True
     save_pred_frames: int = 0                # >0: dump the first N predicted-video grids per task (debug)
@@ -128,19 +130,21 @@ def libero_state_from_obs(obs: dict) -> np.ndarray:
 
 
 def install_fusion(policy, args) -> dict:
-    """Install on the eval model the SAME expert-connectivity mask the run trained with.
+    """Install on the eval model the expert-connectivity mask the checkpoint was trained with.
 
-    No-op (and prints "Fusion: dense") for --args.fusion dense, so dense evaluation is unchanged.
-    Returns the run_meta fields.
+    The pattern comes from the checkpoint's fusion.json by default (--args.fusion auto); explicit flags are optional
+    and must agree with it; a checkpoint without the record takes the flags as given, dense by default. Dense is a
+    no-op (prints "Fusion: dense"), so dense evaluation is unchanged. Returns the run_meta fields.
     """
-    if args.fusion == "dense":
-        print("Fusion: dense (native connectivity, no mask)")
-        return {"fusion": "dense"}
-
     # fusion_mask.py: the eval copy under inference/robotwin/Motus/ is first on sys.path
     # (motus_libero_policy put it there); it is byte-identical to train/fusion_mask.py.
     import fusion_mask
-    from fusion_mask import install_fusion_mask, layout_from_config
+    from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
+
+    mode, layers, seed, source = resolve_fusion(args.fusion, args.fusion_layers, args.random_seed, args.ckpt_path)
+    if mode == "dense":
+        print(f"Fusion: dense (native connectivity, no mask; {source})")
+        return {"fusion": "dense", "fusion_source": source}
 
     flog = logging.getLogger("fusion_mask")   # the mask report is logger.info
     flog.setLevel(logging.INFO)
@@ -151,14 +155,12 @@ def install_fusion(policy, args) -> dict:
     flog.propagate = False
 
     L_v, L_a = layout_from_config(policy.config_dict["common"])
-    install_fusion_mask(policy.model, mode=args.fusion, fusion_layers=args.fusion_layers,
-                        random_seed=args.random_seed, L_v=L_v, L_a=L_a, is_main_process=True)
+    install_fusion_mask(policy.model, mode=mode, fusion_layers=layers, random_seed=seed, L_v=L_v, L_a=L_a, is_main_process=True)
     # attention.py reads MOTUS_FUSION_MASK lazily at call time: setting it here (after the model is
     # built) still routes the trimodal joint self-attention to the eager path.
     os.environ["MOTUS_FUSION_MASK"] = "1"
-    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"{args.fusion}(seed={args.random_seed})"
-    print(f"Fusion: {desc}  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
-    return {"fusion": args.fusion, "fusion_layers": args.fusion_layers, "random_seed": args.random_seed,
+    print(f"Fusion: {describe_fusion(mode, layers, seed)} ({source})  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
+    return {"fusion": mode, "fusion_layers": layers, "random_seed": seed, "fusion_source": source,
             "fusion_L_v": L_v, "fusion_L_a": L_a}
 
 
@@ -348,6 +350,8 @@ def main(args: InferenceArgs):
     print("=" * 80)
     print(f"Loading Motus from {args.ckpt_path}")
     from motus_libero_policy import MotusLiberoPolicy  # after sys.path setup
+    from fusion_mask import resolve_fusion
+    resolve_fusion(args.fusion, args.fusion_layers, args.random_seed, args.ckpt_path)   # a record / flag conflict fails before the slow load
 
     policy = MotusLiberoPolicy(
         checkpoint_path=args.ckpt_path, config_path=args.config_path, wan_path=args.wan_path, vlm_path=args.vlm_path,

@@ -102,8 +102,9 @@ TEST_NUM=$(yaml_get_from "$RUN_CFG_FILE" test_num)
 TASKS_PER_WORKER=$(yaml_get_from "$RUN_CFG_FILE" tasks_per_worker)
 TAG=$(yaml_get_from "$RUN_CFG_FILE" tag)
 
-# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py). Read from the
-# run snapshot like the other run-level settings, so a resume cannot mix masks inside one results.jsonl.
+# Expert-connectivity mask at eval (see train/fusion_mask.py): fusion "auto" (default) reads the checkpoint's
+# pytorch_model/fusion.json; an explicit mode is optional and must agree with it. Read from the run snapshot like the
+# other run-level settings, so a resume cannot mix masks inside one results.jsonl.
 FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
 FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
 RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)
@@ -129,7 +130,7 @@ TASK_CONFIG_MODE=${TASK_CONFIG_MODE:-rand}
 TEST_NUM=${TEST_NUM:-100}
 TASKS_PER_WORKER=${TASKS_PER_WORKER:-4}
 TAG=${TAG:-}
-FUSION=${FUSION:-dense}; FUSION_LAYERS=${FUSION_LAYERS:-15}; RANDOM_SEED=${RANDOM_SEED:-42}
+FUSION=${FUSION:-auto}   # fusion_layers / random_seed stay empty unless the yml sets them (the runner then takes the record's values)
 OUTPUT_ROOT=${OUTPUT_ROOT_CFG:-${POLICY_DIR}/output}
 POLICY_NAME="Motus"
 
@@ -289,7 +290,7 @@ echo "Tasks file         : $TASKS_PATH   (${#TASKS[@]} tasks)"
 echo "Test num per task  : $TEST_NUM"
 echo "Tasks per worker   : $TASKS_PER_WORKER"
 echo "GPUs               : ${GPU_IDS[*]}"
-echo "Fusion             : $FUSION (fusion_layers=$FUSION_LAYERS random_seed=$RANDOM_SEED)"
+echo "Fusion             : $FUSION (fusion_layers=${FUSION_LAYERS:-from the checkpoint} random_seed=${RANDOM_SEED:-from the checkpoint})"
 echo "Output dir         : $OUT_DIR"
 echo "Pairs total        : $TOTAL_PAIRS"
 echo "Pairs already done : $DONE_COUNT"
@@ -352,8 +353,11 @@ get_free_gpu() {
     done
 }
 
-# Expert-connectivity mask flags (inference_runner.py installs the mask after loading the policy).
-FUSION_FLAGS="--fusion $FUSION --fusion_layers $FUSION_LAYERS --random_seed $RANDOM_SEED"
+# Expert-connectivity mask flags (inference_runner.py resolves the pattern against the checkpoint's fusion.json and
+# installs the mask after loading the policy); the numeric flags are passed only when the yml sets them.
+FUSION_FLAGS="--fusion $FUSION"
+[[ -n "$FUSION_LAYERS" ]] && FUSION_FLAGS+=" --fusion_layers $FUSION_LAYERS"
+[[ -n "$RANDOM_SEED" ]] && FUSION_FLAGS+=" --random_seed $RANDOM_SEED"
 
 # ============================================================================
 # Launch batches

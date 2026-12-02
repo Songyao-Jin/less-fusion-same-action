@@ -6,9 +6,11 @@ Sage-PhysicalAI/InternVLA-A-series), driven the same way as
 evaluation/RoboTwin/inference_full_eval.py:
 
   * loads the policy ONCE, iterates over (suite, task_idx) pairs,
-  * re-applies the fusion pattern the checkpoint was trained with (--args.fusion dense | early | random)
-    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask (a deployment checkpoint with
-    backbone_num_layers in its config.json takes the default dense flag: the fusion is built into the model),
+  * re-applies the fusion pattern the checkpoint was trained with: --args.fusion auto (default) reads the
+    fusion / fusion_layers / random_seed record of its config.json (fusion_mask.resolve_eval_spec); an explicit
+    --args.fusion dense | early | random is optional and must agree with the record; a checkpoint without the
+    record is evaluated dense by default or under the flags given (a deployment checkpoint with
+    backbone_num_layers in its config.json needs no flag: the fusion is built into the model),
   * writes results.jsonl / errors.jsonl / summary.json / run_meta*.json.
 
 Protocol (A1.5 parity unless noted):
@@ -74,10 +76,10 @@ from a1_eval_utils import (  # noqa: E402
 )
 from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
     FusionSpec,
-    check_spec_for_checkpoint,
     check_sequence_lengths,
     fusion_meta_fields,
     install_eval_mask,
+    resolve_eval_spec,
     uninstall_eval_mask,
 )
 from aggregate_eval_results import aggregate_and_write  # noqa: E402
@@ -130,9 +132,10 @@ class InferenceArgs:
 
     # ---- Checkpoint & fusion pattern (names mirror inference_full_eval.InferenceArgs) ----
     ckpt_path: str = ""
-    fusion: str = "dense"          # dense | early | random: the pattern the checkpoint was trained with
-    fusion_layers: int = 14        # early: layers >= fusion_layers lose cross-expert attention
-    random_seed: int = 42          # random: seed of the mask
+    fusion: str = "auto"           # auto: the pattern recorded in the checkpoint's config.json (dense if it has none);
+                                   # dense | early | random: optional explicit pattern, must agree with the record
+    fusion_layers: int = 14        # early (explicit only): layers >= fusion_layers lose cross-expert attention
+    random_seed: int = 42          # random (explicit only): seed of the mask
 
     # ---- Task selection ----
     task_configs: tuple[str, ...] = SUITES      # suite names
@@ -511,9 +514,12 @@ def main(args: InferenceArgs):
         if s not in MAX_STEPS:
             raise ValueError(f"unknown suite {s!r} in task_configs (allowed: {sorted(MAX_STEPS)})")
 
-    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # fails fast on a typo, before the slow policy load
-
-    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
+    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
+    requested = None if args.fusion == "auto" else FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # typo fails fast
+    spec, fusion_source = resolve_eval_spec(requested, ckpt_dir)   # record vs flags, before the slow policy load
+    print(f"[fusion] {spec.describe()} (source: {fusion_source}; --args.fusion {args.fusion})", flush=True)
+    if requested is None and (args.fusion_layers != 14 or args.random_seed != 42):
+        print("[fusion] note: --args.fusion_layers / --args.random_seed are only read with an explicit --args.fusion", flush=True)
 
     # ---- Run directory (fresh or resumed) ----
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -547,7 +553,6 @@ def main(args: InferenceArgs):
     policy, input_transforms, unnormalize_fn = build_policy_and_transforms(
         args.ckpt_path, args.stats_key, args.resize_size, dtype, num_cams=2
     )
-    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
     stats = load_json(ckpt_dir / "stats.json")[args.stats_key]
     action_stats = {k: np.asarray(stats["action"][k], dtype=np.float32) for k in ("min", "max", "mean", "std")}
     action_dim = int(action_stats["mean"].shape[0])
@@ -571,10 +576,11 @@ def main(args: InferenceArgs):
 
     # ---- Meta file (for reproducibility) ----
     meta = {
-        "meta_version": 3,
+        "meta_version": 4,
         "benchmark": "libero",
         "timestamp": timestamp,
         "ckpt_path": str(args.ckpt_path),
+        "fusion_flag": args.fusion,
         "stats_key": args.stats_key,
         "task_configs": list(args.task_configs),
         "task_indices": list(args.task_indices),
@@ -596,7 +602,7 @@ def main(args: InferenceArgs):
         "dtype": args.dtype,
         "libero_bddl_root": str(_libero()[1]("bddl_files")),
     }
-    meta.update(fusion_meta_fields(install))
+    meta.update(fusion_meta_fields(install, source=fusion_source))
     meta_name = f"run_meta_resume_{timestamp}.json" if args.resume_dir else "run_meta.json"
     with open(run_dir / meta_name, "w") as f:
         json.dump(meta, f, indent=2)

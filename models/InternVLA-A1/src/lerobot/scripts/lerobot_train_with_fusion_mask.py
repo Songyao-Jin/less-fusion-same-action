@@ -16,16 +16,25 @@
 """lerobot_train.py plus the forward-time fusion mask of "Less Fusion, Same Action".
 
 Usage: the arguments of lerobot_train.py, preceded by
-    --fusion {dense,early,random} [--fusion_layers N] [--random_seed S]
+    [--fusion {auto,dense,early,random}] [--fusion_layers N] [--random_seed S]
 which are consumed here before draccus parses the rest. The mask is installed on the policy right after it is
 created and before DDP wrapping (lerobot.policies.InternVLA_A1_3B.fusion_mask.install_training_mask); everything
 else is lerobot_train.py. --fusion dense trains like lerobot_train.py (the only other difference is the PYTORCH_CUDA_ALLOC_CONF default set below).
+
+The pattern is recorded in every checkpoint (QwenA1Config.fusion / fusion_layers / random_seed in config.json and
+train_config.json), so a checkpoint carries its own pattern:
+  * --fusion auto (default) inherits the record of the checkpoint the run starts from (--policy.pretrained_path /
+    --policy.path), dense when it has none; on --resume it is the record of the run being resumed.
+  * an explicit --fusion wins when a new run starts from an init checkpoint (training the early arm from a dense init is
+    the normal recipe) and must agree with the record on --resume (a different pattern is refused).
 """
 import argparse
+import json
 import logging
 import os
 import sys
 import time
+from pathlib import Path
 
 # Every rank keeps a CUDA context on GPU 0, so GPU 0 has less headroom than the other GPUs; under the mask the default
 # allocator could fall into a per-step cudaFree/cudaMalloc cycle there that stalled all ranks. expandable_segments
@@ -48,7 +57,7 @@ from lerobot.datasets.factory import make_dataset
 from lerobot.datasets.sampler import MultiLeRobotWeightedSampler
 from lerobot.datasets.utils import cycle
 from lerobot.optim.factory import make_optimizer_and_scheduler
-from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, install_training_mask
+from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, fusion_fields_of_mapping, install_training_mask, same_pattern
 from lerobot.policies.factory import make_policy
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.rl.wandb_utils import WandBLogger
@@ -180,6 +189,9 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     # When using accelerate, only the main process should log to avoid duplicate outputs
     is_main_process = accelerator.is_main_process
 
+    # ---- Fusion pattern: decided here and written into cfg.policy, which every checkpoint's config.json is saved from ----
+    fusion_spec = apply_fusion_args(cfg, _fusion_args, log=logging.info if is_main_process else (lambda _msg: None))
+
     # Only log on main process
     if is_main_process:
         logging.info(pformat(cfg.to_dict()))
@@ -233,7 +245,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     )
 
     # ---- Fusion mask: installed on the unwrapped policy, before DDP ----
-    install_training_mask(policy, _fusion_spec, log=logging.info if is_main_process else (lambda _msg: None))
+    install_training_mask(policy, fusion_spec, log=logging.info if is_main_process else (lambda _msg: None))
 
     # Wait for all processes to finish policy creation before continuing
     accelerator.wait_for_everyone()
@@ -420,23 +432,110 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
 
 # Set by main() before train() runs (draccus owns the remaining command line).
-_fusion_spec = FusionSpec()
+_fusion_args: argparse.Namespace = argparse.Namespace(fusion="auto", fusion_layers=None, random_seed=None)
+
+# The record is QwenA1Config's own fields, so draccus would also accept them as --policy.* overrides; the wrapper owns
+# the pattern (install + record in one place), so those are refused in favour of --fusion.
+FUSION_OVERRIDES = ("--policy.fusion", "--policy.fusion_layers", "--policy.random_seed")
 
 
-def parse_fusion_args() -> FusionSpec:
+def parse_fusion_args(argv=None) -> argparse.Namespace:
     """Take --fusion / --fusion_layers / --random_seed out of sys.argv; draccus parses what remains."""
-    p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--fusion", default="dense", choices=["dense", "early", "random"])
-    p.add_argument("--fusion_layers", type=int, default=14, help="early: layers >= N lose cross-expert attention")
-    p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
-    args, remaining = p.parse_known_args()
-    sys.argv = [sys.argv[0]] + remaining
-    return FusionSpec(args.fusion, args.fusion_layers, args.random_seed)
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    p.add_argument("--fusion", default="auto", choices=["auto", "dense", "early", "random"],
+                   help="auto: the record of the checkpoint the run starts from (dense if none)")
+    p.add_argument("--fusion_layers", type=int, default=None, help="early: layers >= N lose cross-expert attention (default 14)")
+    p.add_argument("--random_seed", type=int, default=None, help="random: seed of the mask (default 42)")
+    args, remaining = p.parse_known_args(argv)
+    if argv is None:
+        sys.argv = [sys.argv[0]] + remaining
+    return args
+
+
+def _checkpoint_config(path_or_repo) -> tuple[dict | None, str]:
+    """Raw config.json of a local pretrained_model dir or of a Hub repo id (only config.json is downloaded). The policy
+    loader never reads it when --policy.pretrained_path is used (make_policy passes cfg.policy as the config)."""
+    p = Path(str(path_or_repo)).expanduser()
+    if p.is_dir():
+        f = p / "config.json"
+        return (json.loads(f.read_text()) if f.exists() else None), str(f)
+    try:
+        from huggingface_hub import hf_hub_download
+
+        f = hf_hub_download(repo_id=str(path_or_repo), filename="config.json")   # lock-protected: safe on every rank
+    except Exception as e:  # offline and not cached, or not a repo id (make_policy reports the latter itself)
+        return None, f"{path_or_repo} (config.json not readable: {type(e).__name__})"
+    return json.loads(Path(f).read_text()), f"{path_or_repo}/config.json"
+
+
+def apply_fusion_args(cfg, fargs: argparse.Namespace, log=print, argv=None) -> FusionSpec:
+    """Decide the run's pattern, write it into cfg.policy (= policy.config, saved into every checkpoint) and return it.
+
+    Priority: an explicit --fusion; else the record of the checkpoint the run starts from (cfg.policy.pretrained_path,
+    i.e. the resumed checkpoint on --resume, the init checkpoint otherwise); else dense. On --resume an explicit pattern
+    must agree with the record (same run); from an init checkpoint the explicit pattern wins (new run).
+    """
+    pol = cfg.policy
+    if not hasattr(pol, "validate_fusion"):
+        raise ValueError(f"the fusion mask is implemented for --policy.type=qwena1 only (got {type(pol).__name__})")
+    argv = sys.argv[1:] if argv is None else argv
+    overrides = [a for a in argv if a.split("=", 1)[0] in FUSION_OVERRIDES]
+    if overrides:
+        raise ValueError(f"give the pattern with --fusion / --fusion_layers / --random_seed, not {overrides}")
+    explicit = fargs.fusion != "auto"
+    if not explicit and (fargs.fusion_layers is not None or fargs.random_seed is not None):
+        raise ValueError("--fusion_layers / --random_seed are only read with an explicit --fusion early / random")
+    requested = None
+    if explicit:
+        if fargs.fusion != "early" and fargs.fusion_layers is not None:
+            log(f"[fusion] note: --fusion_layers is not used by --fusion {fargs.fusion}")
+        if fargs.fusion != "random" and fargs.random_seed is not None:
+            log(f"[fusion] note: --random_seed is not used by --fusion {fargs.fusion}")
+        layers = fargs.fusion_layers if (fargs.fusion == "early" and fargs.fusion_layers is not None) else 14
+        seed = fargs.random_seed if (fargs.fusion == "random" and fargs.random_seed is not None) else 42
+        requested = FusionSpec(fargs.fusion, layers, seed)
+
+    if pol.pretrained_path:
+        init_cfg, where = _checkpoint_config(pol.pretrained_path)
+        if init_cfg is None and "not readable" in where:
+            log(f"[fusion] WARNING: {where}; treating the init checkpoint as having no fusion record")
+        recorded = fusion_fields_of_mapping(init_cfg, where) if init_cfg else None
+    else:
+        recorded, where = None, "no init checkpoint"
+
+    if cfg.resume:
+        if recorded is None:
+            if requested is None:
+                raise ValueError(
+                    f"[fusion] resuming a run whose checkpoint has no fusion record ({where}, written before the fields "
+                    f"existed): pass --fusion explicitly (the pattern the run was started with) so the resumed checkpoints record it"
+                )
+            spec, source = requested, "--fusion (the resumed checkpoint has no record)"
+        else:
+            if requested is not None and not same_pattern(requested, recorded):
+                raise ValueError(
+                    f"[fusion] resume mismatch: {where} records {recorded.describe()} but --fusion asks for "
+                    f"{requested.describe()}; a run keeps its pattern (drop --fusion, or start a new run from this checkpoint)"
+                )
+            spec, source = recorded, f"resumed run ({where})"
+    elif requested is not None:
+        spec, source = requested, "--fusion"
+        if recorded is not None and not same_pattern(requested, recorded):
+            log(f"[fusion] init {where} records {recorded.describe()}; this run trains under {requested.describe()}")
+    elif recorded is not None:
+        spec, source = recorded, f"inherited from {where}"
+    else:
+        spec, source = FusionSpec(pol.fusion, pol.fusion_layers, pol.random_seed), f"defaults ({where} has no record)"
+
+    pol.fusion, pol.fusion_layers, pol.random_seed = spec.mode, spec.fusion_layers, spec.seed
+    pol.validate_fusion()   # a dataclass does not re-validate on assignment
+    log(f"[fusion] {spec.describe()} ({source}); recorded in config.json / train_config.json of every checkpoint")
+    return spec
 
 
 def main():
-    global _fusion_spec
-    _fusion_spec = parse_fusion_args()
+    global _fusion_args
+    _fusion_args = parse_fusion_args()
     register_third_party_plugins()
     train()
 

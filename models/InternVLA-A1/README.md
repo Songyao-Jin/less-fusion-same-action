@@ -19,13 +19,13 @@ well, unlike the other model directories of this repository.
 | Where | What |
 |---|---|
 | `src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py` | The sparsification mask: `FusionSpec`, the per-layer block masks of the early-layer and random patterns, an eager attention kernel that applies them (pre-softmax in training, post-softmax in evaluation), and the install functions used by the trainer and the evaluation harnesses |
-| `src/lerobot/scripts/lerobot_train_with_fusion_mask.py` | `lerobot_train.py` with `--fusion / --fusion_layers / --random_seed` and the mask installed on the policy before DDP wrapping |
+| `src/lerobot/scripts/lerobot_train_with_fusion_mask.py` | `lerobot_train.py` with `--fusion / --fusion_layers / --random_seed`, the mask installed on the policy before DDP wrapping and the pattern recorded in every checkpoint's `config.json` (`QwenA1Config.fusion / fusion_layers / random_seed`) |
 | `src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py` | `sample_actions` derives the Gen tokens' position ids from the pad masks like training's `forward` does; with a masked camera slot (the synthesized third camera of two-camera data such as LIBERO) the old `arange` shifted the Act expert's RoPE positions at inference |
 | `evaluation/RoboTwin/inference_full_eval.py`, `evaluation/RoboTwin/eval_pool.sh`, `evaluation/RoboTwin/aggregate_eval_results.py` | RoboTwin 2.0 evaluation: one policy load per worker, 50 tasks × clean / randomized, resumable pool |
 | `evaluation/LIBERO/inference_libero_eval.py`, `evaluation/LIBERO/eval_pool_libero.sh`, `evaluation/LIBERO/README.md` | LIBERO evaluation (InternVLA-A1.5 protocol) for the two-camera LIBERO data |
 | `evaluation/common/a1_eval_utils.py` | Policy loading and transforms shared by the two harnesses |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
-| `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
+| `tests/test_fusion_mask.py`, `tests/test_fusion_metadata.py` | CPU checks of the masks and of the training / evaluation equivalence; of the fusion record (resolution, validation, trainer flags) |
 | `src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py`, `modeling_internvla_a1.py` (`backbone_num_layers`) | Deployment under early-layer fusion: Und and Gen built with N layers, the Act expert at full depth with its layers ≥ N attending only the action tokens (`QwenA1._act_tower_structural`); `sample_actions` split into a conditioning and a denoising stage; the loader refuses a build with parameters missing from the file |
 | `deploy/truncate_checkpoint.py`, `deploy/check_equivalence.py`, `deploy/bench.py`, `tests/test_truncate_checkpoint.py` | Deployment checkpoint (pure Python), equivalence gates against the masked full model, latency / memory bench |
 
@@ -38,18 +38,25 @@ them cross-expert.
 
 | Paper | Flags | Removed blocks |
 |---|---|---|
-| Dense | `--fusion dense` (default) | none |
+| Dense | `--fusion dense` (what a run inherits when its init checkpoint has no record) | none |
 | Early-layer fusion, N layers | `--fusion early --fusion_layers N` | Act→Und, Act→Gen and Gen→Und of layers N–27 |
 | Early-half fusion (N = 14, the paper's setting) | `--fusion early --fusion_layers 14` | the same blocks of layers 14–27 (42 blocks) |
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
 
-The same flags go to training (`lerobot_train_with_fusion_mask.py`) and evaluation (`--args.fusion ...` in the
-harnesses, `--fusion ...` in the pools). The mask is applied at forward time, not stored in the checkpoint: evaluate a
-checkpoint under the pattern it was trained with. Training masks the removed key blocks before the softmax of the
-joint attention; evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and
-renormalises. The two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log
-`[fusion] ...` with the removed block counts, and the pools record the pattern in `run_meta.json`. A different seed
-is a different random mask.
+The flags select the pattern at training time (`lerobot_train_with_fusion_mask.py`). **A checkpoint carries its
+pattern**: the trainer records `fusion` / `fusion_layers` / `random_seed` in the `config.json` of every checkpoint, and
+evaluation reads the record by default (`--args.fusion auto` in the harnesses, `--fusion auto` in the pools). An
+explicit evaluation flag is optional and is checked against the record: a different pattern is refused. A checkpoint
+written before the record existed (the upstream releases, older runs) is evaluated as before: dense by default, or under
+the flags given. With no `--fusion`, training inherits the record of the checkpoint it starts from (dense if none);
+an explicit `--fusion` wins when a new run starts from an init checkpoint and must agree with the record on `--resume`.
+
+The mask is applied at forward time. Training masks the removed key blocks before the softmax of the joint attention;
+evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and renormalises. The
+two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log `[fusion] ...` with the
+removed block counts and where the pattern came from, and the pools record it in `run_meta.json`. A different seed is
+a different random mask. Checkpoints written by this code carry the three extra keys, which the unmodified upstream
+loader rejects (draccus refuses unknown fields); load them with this repository.
 
 ## Training
 
@@ -120,13 +127,13 @@ Install RoboTwin 2.0 (the submodule `third_party/RoboTwin`) with its assets as d
 `demo_randomized`; `--ckpt` takes a checkpoint directory or a Hugging Face repo id:
 
 ```bash
-# the released Dense checkpoint
+# the released Dense checkpoint (no record: dense by default)
 GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
-# a fine-tuned sparse arm, evaluated under its training pattern
+    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --test-num 100 --tag dense --yes
+# a fine-tuned sparse arm: its training pattern is read from the checkpoint's config.json
 GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
-    --test-num 100 --tag early14 --yes
+    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --test-num 100 --tag early14 --yes
+# a checkpoint written before the record existed takes the explicit flags: --fusion early --fusion-layers 14
 ```
 
 ### LIBERO
@@ -136,7 +143,7 @@ InternVLA-A1.5 protocol (`evaluation/LIBERO/README.md`):
 
 ```bash
 LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
-    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
+    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag random --yes
 ```
 
 ## Deployment under early-layer fusion
@@ -145,11 +152,13 @@ Under early-layer fusion with N layers the Act expert reads no Und or Gen keys a
 serves image decoding, so Und and Gen layers ≥ N are never used at action inference. A deployment checkpoint drops
 them: `QwenA1Config.backbone_num_layers = N` builds Und and Gen with N layers and keeps the Act expert at full depth,
 whose layers ≥ N attend only the action tokens (`QwenA1._act_tower_structural`). Such a checkpoint needs no mask and
-no flags: the harnesses read the field from `config.json` and evaluate it with the default `--fusion dense`
-(`--fusion early --fusion-layers N` is accepted as the same thing; a random mask is refused).
+no flags: its `config.json` carries `backbone_num_layers = N` and the record `fusion = early, fusion_layers = N`, so
+the harnesses evaluate it under the default `--fusion auto` (`--fusion early --fusion-layers N` is accepted as the same
+thing; dense and random are refused).
 
 ```bash
-# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 in config.json (pure Python)
+# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 and the record early / 14 in
+# config.json (pure Python; the source must record early-layer fusion with N = 14, or carry no record)
 python deploy/truncate_checkpoint.py outputs/qwena1/<run>/checkpoints/200000/pretrained_model ckpts/early14_deploy --layers 14
 
 # evaluate it like any checkpoint, without --fusion
@@ -174,6 +183,7 @@ path or a Hugging Face repo id.
 ## Tests
 
 ```bash
-python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json)
+python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json and its fusion record)
 python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
+python tests/test_fusion_metadata.py   # CPU, inside the training environment: the fusion record (resolution against flags, config validation, trainer flag logic, forward guard)
 ```

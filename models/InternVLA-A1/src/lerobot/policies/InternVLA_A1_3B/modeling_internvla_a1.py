@@ -1252,6 +1252,7 @@ class QwenA1Policy(PreTrainedPolicy):
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training."""
+        self._check_fusion_record()
 
         # Prepare inputs
         pixel_values = batch[f"{OBS_PREFIX}pixel_values"]
@@ -1286,6 +1287,23 @@ class QwenA1Policy(PreTrainedPolicy):
         })
 
         return loss, loss_dict
+
+    def _check_fusion_record(self) -> None:
+        """config.fusion is written into every checkpoint's config.json, so training must apply exactly that pattern.
+        lerobot_train_with_fusion_mask.py installs the mask and sets _fusion_training_spec; lerobot_train.py started
+        from a sparse checkpoint (--policy.path) would inherit the record without the mask and save a false one."""
+        if self.config.fusion == "dense":
+            return
+        from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, same_pattern
+
+        recorded = FusionSpec(self.config.fusion, self.config.fusion_layers, self.config.random_seed)
+        installed = getattr(self, "_fusion_training_spec", None)
+        if installed is None or not same_pattern(installed, recorded):
+            raise RuntimeError(
+                f"config records fusion={recorded.describe()} but the training mask installed is "
+                f"{installed.describe() if installed is not None else 'none'}: train with "
+                f"lerobot_train_with_fusion_mask.py (--fusion auto inherits the record) so the saved config.json stays true"
+            )
 
 
 if __name__ == "__main__":

@@ -456,8 +456,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/LI
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-12-01 01:04:50
-@@ -1,153 +1,179 @@
++++ b/README.md	2026-12-01 16:40:15
+@@ -1,153 +1,189 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
@@ -490,13 +490,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +| Where | What |
 +|---|---|
 +| `src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py` | The sparsification mask: `FusionSpec`, the per-layer block masks of the early-layer and random patterns, an eager attention kernel that applies them (pre-softmax in training, post-softmax in evaluation), and the install functions used by the trainer and the evaluation harnesses |
-+| `src/lerobot/scripts/lerobot_train_with_fusion_mask.py` | `lerobot_train.py` with `--fusion / --fusion_layers / --random_seed` and the mask installed on the policy before DDP wrapping |
++| `src/lerobot/scripts/lerobot_train_with_fusion_mask.py` | `lerobot_train.py` with `--fusion / --fusion_layers / --random_seed`, the mask installed on the policy before DDP wrapping and the pattern recorded in every checkpoint's `config.json` (`QwenA1Config.fusion / fusion_layers / random_seed`) |
 +| `src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py` | `sample_actions` derives the Gen tokens' position ids from the pad masks like training's `forward` does; with a masked camera slot (the synthesized third camera of two-camera data such as LIBERO) the old `arange` shifted the Act expert's RoPE positions at inference |
 +| `evaluation/RoboTwin/inference_full_eval.py`, `evaluation/RoboTwin/eval_pool.sh`, `evaluation/RoboTwin/aggregate_eval_results.py` | RoboTwin 2.0 evaluation: one policy load per worker, 50 tasks × clean / randomized, resumable pool |
 +| `evaluation/LIBERO/inference_libero_eval.py`, `evaluation/LIBERO/eval_pool_libero.sh`, `evaluation/LIBERO/README.md` | LIBERO evaluation (InternVLA-A1.5 protocol) for the two-camera LIBERO data |
 +| `evaluation/common/a1_eval_utils.py` | Policy loading and transforms shared by the two harnesses |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
-+| `tests/test_fusion_mask.py` | CPU checks of the masks and of the training / evaluation equivalence |
++| `tests/test_fusion_mask.py`, `tests/test_fusion_metadata.py` | CPU checks of the masks and of the training / evaluation equivalence; of the fusion record (resolution, validation, trainer flags) |
 +| `src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py`, `modeling_internvla_a1.py` (`backbone_num_layers`) | Deployment under early-layer fusion: Und and Gen built with N layers, the Act expert at full depth with its layers ≥ N attending only the action tokens (`QwenA1._act_tower_structural`); `sample_actions` split into a conditioning and a denoising stage; the loader refuses a build with parameters missing from the file |
 +| `deploy/truncate_checkpoint.py`, `deploy/check_equivalence.py`, `deploy/bench.py`, `tests/test_truncate_checkpoint.py` | Deployment checkpoint (pure Python), equivalence gates against the masked full model, latency / memory bench |
  
@@ -538,39 +538,51 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -</table>
 +| Paper | Flags | Removed blocks |
 +|---|---|---|
-+| Dense | `--fusion dense` (default) | none |
++| Dense | `--fusion dense` (what a run inherits when its init checkpoint has no record) | none |
 +| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | Act→Und, Act→Gen and Gen→Und of layers N–27 |
 +| Early-half fusion (N = 14, the paper's setting) | `--fusion early --fusion_layers 14` | the same blocks of layers 14–27 (42 blocks) |
 +| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
  
 -- **Simulation:** State-of-the-art results on RoboTwin 2.0 Benchmark (averaged over 50 tasks)
-+The same flags go to training (`lerobot_train_with_fusion_mask.py`) and evaluation (`--args.fusion ...` in the
-+harnesses, `--fusion ...` in the pools). The mask is applied at forward time, not stored in the checkpoint: evaluate a
-+checkpoint under the pattern it was trained with. Training masks the removed key blocks before the softmax of the
-+joint attention; evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and
-+renormalises. The two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log
-+`[fusion] ...` with the removed block counts, and the pools record the pattern in `run_meta.json`. A different seed
-+is a different random mask.
++The flags select the pattern at training time (`lerobot_train_with_fusion_mask.py`). **A checkpoint carries its
++pattern**: the trainer records `fusion` / `fusion_layers` / `random_seed` in the `config.json` of every checkpoint, and
++evaluation reads the record by default (`--args.fusion auto` in the harnesses, `--fusion auto` in the pools). An
++explicit evaluation flag is optional and is checked against the record: a different pattern is refused. A checkpoint
++written before the record existed (the upstream releases, older runs) is evaluated as before: dense by default, or under
++the flags given. With no `--fusion`, training inherits the record of the checkpoint it starts from (dense if none);
++an explicit `--fusion` wins when a new run starts from an init checkpoint and must agree with the record on `--resume`.
  
 -| Metric | $\pi_0$ | $\pi_{0.5}$ | **InternVLA-A1-3B** |
 -|--------|---------|-------------|---------------------|
 -| Avg. Success (Easy) | 79.98% | 86.76% | **89.40%**   |
 -| Avg. Success (Hard) | 79.50% | 86.96% | **89.64%**   |
-+## Training
++The mask is applied at forward time. Training masks the removed key blocks before the softmax of the joint attention;
++evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and renormalises. The
++two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log `[fusion] ...` with the
++removed block counts and where the pattern came from, and the pools record it in `run_meta.json`. A different seed is
++a different random mask. Checkpoints written by this code carry the three extra keys, which the unmodified upstream
++loader rejects (draccus refuses unknown fields); load them with this repository.
  
 -## 📢 News
-+Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
-+`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
-+8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
-+over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
++## Training
  
 -- **[2026/02/27]** Support weighting different datasets during training. 
 -- **[2026/01/23]** InternVLA-A1-3B achieves State-of-The-Art result on RoboTwin 2.0 benchmark! We have released the finetuned model **InternVLA-A1-3B-RoboTwin** on 🤗 [HuggingFace](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin).
 -- **[2026/01/14]** We release the Pre-training code and guidelines of InternVLA-A1-3B.
 -- **[2026/01/07]** We released our [paper](https://arxiv.org/pdf/2601.02456) on arXiv.
 -- **[2026/01/05]** We release the InternVLA-A1 codebase (for LeRobot V3.0 ecosystem).
++Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
++`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
++8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
++over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
+ 
 +### Data
  
+-## 📅 TODO List
+-- [x] Release InternVLA-A1-3B
+-- [x] Release fine-tuning code on downstream tasks
+-- [x] Release pretraining code on large-scale dataset
+-- [ ] Release InternVLA-A1-2B
 +- **RoboTwin 2.0**: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
 +  `tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
 +  launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
@@ -580,16 +592,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +  hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
 +  ```
  
--## 📅 TODO List
--- [x] Release InternVLA-A1-3B
--- [x] Release fine-tuning code on downstream tasks
--- [x] Release pretraining code on large-scale dataset
--- [ ] Release InternVLA-A1-2B
 +### RoboTwin 2.0
- 
-+Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
-+its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
-+statistics:
  
 -## 📑 Table of Contents
 -- [Installation](#section-Installation)
@@ -599,22 +602,27 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -  - [Finetuning on LeRobot V2.1 dataset](#subsection-Finetuning-on-LeRobotV21-dataset) 
 -  - [Finetuning on RoboTwin 2.0](#subsection-Finetuning-on-RoboTwin2_0) 
 -- [Evaluation & Inference](#section-Evaluation)
++Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
++its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
++statistics:
+ 
+----
+-<span id="section-Installation"></span>
+-## 🛠️ Installation
 +```bash
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
 +```
  
-----
--<span id="section-Installation"></span>
--## 🛠️ Installation
+-This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
 +### LIBERO
  
--This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
+-Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
 +The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's Dense is its 40k checkpoint.
 +The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the paper evaluates their 50k
 +checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same schedule and stops there).
  
--Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
+----
 +```bash
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
 +HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
@@ -623,22 +631,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +    bash scripts/less_fusion/train_libero.sh random
 +```
  
-----
+-<span id="section-Playground"></span>
+-## 🕹️ Playground
 +The dense 40k checkpoint is released as
 +[`Songyao-Jin/less-fusion-internvla-a1-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense);
 +`PRETRAINED_PATH=Songyao-Jin/less-fusion-internvla-a1-libero-dense` starts the sparse arms from it without the dense run.
  
--<span id="section-Playground"></span>
--## 🕹️ Playground
+-### Quick start with `lerobot/pusht`
 +### Checkpoints
  
--### Quick start with `lerobot/pusht`
+-#### One-line command
 +Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
 +`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
  
--#### One-line command
 +## Evaluation
- 
++
 +Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
 +holds:
 +
@@ -655,13 +662,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +
  ```bash
 -bash launch/internvla_a1_3b_finetune.sh lerobot/pusht abs false
-+# the released Dense checkpoint
++# the released Dense checkpoint (no record: dense by default)
 +GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --fusion dense --test-num 100 --tag dense --yes
-+# a fine-tuned sparse arm, evaluated under its training pattern
++    --ckpt InternRobotics/InternVLA-A1-3B-RoboTwin --test-num 100 --tag dense --yes
++# a fine-tuned sparse arm: its training pattern is read from the checkpoint's config.json
 +GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
-+    --test-num 100 --tag early14 --yes
++    --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --test-num 100 --tag early14 --yes
++# a checkpoint written before the record existed takes the explicit flags: --fusion early --fusion-layers 14
  ```
  
 -Here, **`abs`** indicates using **absolute actions**, and **`false`** means that the training
@@ -680,7 +687,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -## 🎯 Fine-tuning
 +```bash
 +LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all bash evaluation/LIBERO/eval_pool_libero.sh new \
-+    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random --yes
++    --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag random --yes
 +```
  
 -<span id="subsection-Finetuning-on-LeRobotV21-dataset"></span>
@@ -693,14 +700,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +serves image decoding, so Und and Gen layers ≥ N are never used at action inference. A deployment checkpoint drops
 +them: `QwenA1Config.backbone_num_layers = N` builds Und and Gen with N layers and keeps the Act expert at full depth,
 +whose layers ≥ N attend only the action tokens (`QwenA1._act_tower_structural`). Such a checkpoint needs no mask and
-+no flags: the harnesses read the field from `config.json` and evaluate it with the default `--fusion dense`
-+(`--fusion early --fusion-layers N` is accepted as the same thing; a random mask is refused).
++no flags: its `config.json` carries `backbone_num_layers = N` and the record `fusion = early, fusion_layers = N`, so
++the harnesses evaluate it under the default `--fusion auto` (`--fusion early --fusion-layers N` is accepted as the same
++thing; dense and random are refused).
  
 -<span id="subsection-Finetuning-on-RoboTwin2_0"></span>
 -### Fine-tuning on RoboTwin 2.0 benchmark
 -Benchmark InternVLA-A1-3B: [RoboTwin 2.0 Finetune Tutorial](tutorials/finetune_internvla_a1_with_robotwin.md) | [RoboTwin 2.0  Eval Tutorial](evaluation/RoboTwin/README.md).
 +```bash
-+# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 in config.json (pure Python)
++# write the deployment checkpoint: Und/Gen layers >= 14 removed, backbone_num_layers = 14 and the record early / 14 in
++# config.json (pure Python; the source must record early-layer fusion with N = 14, or carry no record)
 +python deploy/truncate_checkpoint.py outputs/qwena1/<run>/checkpoints/200000/pretrained_model ckpts/early14_deploy --layers 14
  
 -<span id="section-Evaluation"></span>
@@ -747,8 +756,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -- [COSMOS](https://github.com/nvidia-cosmos)
 -
 +```bash
-+python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json)
++python tests/test_truncate_checkpoint.py   # CPU, no torch needed: the checkpoint truncation (kept tensors byte for byte, dropped layers, config.json and its fusion record)
 +python tests/test_fusion_mask.py   # CPU, inside the training environment: block masks of both patterns (two pinned reference arrays), training == evaluation masking, the patched kernel
++python tests/test_fusion_metadata.py   # CPU, inside the training environment: the fusion record (resolution against flags, config validation, trainer flag logic, forward guard)
 +```
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
@@ -1670,8 +1680,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/deploy/truncate_checkpoint.py b/deploy/truncate_checkpoint.py
 --- a/deploy/truncate_checkpoint.py	1969-12-31 16:00:00
-+++ b/deploy/truncate_checkpoint.py	2026-11-30 22:37:15
-@@ -0,0 +1,176 @@
++++ b/deploy/truncate_checkpoint.py	2026-12-01 16:37:35
+@@ -0,0 +1,192 @@
 +#!/usr/bin/env python
 +"""Write the deployment checkpoint of an InternVLA-A1 policy trained under early-layer fusion.
 +
@@ -1682,9 +1692,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +
 +    python deploy/truncate_checkpoint.py <checkpoint_dir> <output_dir> --layers 14
 +
++The checkpoint's fusion record (QwenA1Config.fusion / fusion_layers / random_seed in config.json) must say early-layer
++fusion with N = --layers; a checkpoint written before the record existed gets `fusion = early, fusion_layers = N`
++written into the output, so every deployment checkpoint carries its pattern and is evaluated without flags.
++
 +Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
 +for byte. The output is checked by re-reading it. The full checkpoint stays the one to evaluate under the fusion mask
-+(--args.fusion early) or to fine-tune further; the truncated one is inference only.
++or to fine-tune further; the truncated one is inference only.
 +"""
 +from __future__ import annotations
 +
@@ -1801,6 +1815,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +    config = json.loads(config_path.read_text())
 +    if int(config.get("backbone_num_layers", 0) or 0) > 0:
 +        sys.exit(f"{config_path} already has backbone_num_layers={config['backbone_num_layers']}: start from the full checkpoint")
++    recorded = config.get("fusion")
++    if recorded is not None:
++        rec_layers = int(config.get("fusion_layers", 14))
++        if recorded != "early":
++            sys.exit(f"{config_path} records fusion={recorded!r}: only a checkpoint trained under early-layer fusion can be truncated")
++        if rec_layers != layers:
++            sys.exit(f"{config_path} records early-layer fusion with N = {rec_layers}: --layers must be {rec_layers}")
++        print(f"[meta] config.json records early-layer fusion with N = {rec_layers}")
++    else:
++        print(f"[meta] config.json has no fusion record (written before the fields existed): recording fusion=early fusion_layers={layers}")
 +
 +    header, metadata, data_start = read_header(weights)
 +    depths = {"und": depth(header, UND_LAYERS), "gen": depth(header, GEN_LAYERS), "act": depth(header, ACT_LAYERS)}
@@ -1836,22 +1860,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/de
 +        else:
 +            shutil.copy2(entry, out_dir / entry.name)
 +        print(f"[copy] {entry.name}")
-+    config["backbone_num_layers"] = layers
++    config.update({"backbone_num_layers": layers, "fusion": "early", "fusion_layers": layers})
++    config.setdefault("random_seed", 42)
 +    (out_dir / "config.json").write_text(json.dumps(config, indent=4) + "\n")
 +
 +    out_weights = out_dir / "model.safetensors"
 +    expected = write_truncated(weights, out_weights, kept, header, metadata, data_start)
 +    verify(out_weights, kept, header, expected)
-+    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); config.json: backbone_num_layers={layers}")
-+    print("[done] evaluate it with the default --args.fusion dense: the fusion is built into the model")
++    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); "
++          f"config.json: backbone_num_layers={layers} fusion=early fusion_layers={layers}")
++    print("[done] evaluate it without fusion flags (--args.fusion auto reads config.json); early with fusion_layers = N is the same thing")
 +
 +
 +if __name__ == "__main__":
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/README.md b/evaluation/LIBERO/README.md
 --- a/evaluation/LIBERO/README.md	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/README.md	2026-11-30 15:42:16
-@@ -0,0 +1,58 @@
++++ b/evaluation/LIBERO/README.md	2026-12-01 16:39:42
+@@ -0,0 +1,61 @@
 +# LIBERO evaluation for InternVLA-A1
 +
 +In-process port of the InternVLA-A1.5 LIBERO protocol, wired to this fork's policy loading and to the forward-time
@@ -1894,17 +1920,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +# single worker (debug)
 +PYTHONPATH=/path/to/LIBERO MUJOCO_GL=egl python evaluation/LIBERO/inference_libero_eval.py \
 +    --args.ckpt_path outputs/qwena1/<run>/checkpoints/050000/pretrained_model \
-+    --args.fusion early --args.fusion_layers 14 --args.task_pairs spatial:0,goal:3 --args.test_num 5
++    --args.task_pairs spatial:0,goal:3 --args.test_num 5
 +
 +# the paper's protocol: 4 suites x 10 tasks x 50 episodes, 8 GPUs x 2 workers
 +LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all \
 +    bash evaluation/LIBERO/eval_pool_libero.sh new \
-+         --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random_50k --yes
++         --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag random_50k --yes
 +```
 +
-+`--args.fusion` / `--fusion` must be the pattern the checkpoint was trained with: the mask lives in the forward pass,
-+not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks at start-up and, after the first
-+forward, the sequence layout the mask used; the pool's `run_meta.json` records the pattern. The pool needs bash ≥ 5.1.
++The pattern comes from the checkpoint: `--args.fusion auto` / `--fusion auto` (the defaults) read the
++`fusion` / `fusion_layers` / `random_seed` record of its `config.json`. An explicit `--args.fusion` / `--fusion` is
++optional and must agree with the record; a checkpoint written before the record existed is evaluated dense by default
++or under the flags given. The worker logs `[fusion] ...` with the removed blocks and the source of the pattern at
++start-up and, after the first forward, the sequence layout the mask used; the pool's `run_meta.json` records the
++flags and the checkpoint's record. The pool needs bash ≥ 5.1.
 +
 +Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run_meta.json` (the pool's settings) and, under `run/`,
 +`results.jsonl` (one line per task), `errors.jsonl` (crashed tasks, retried on `resume`), `summary.json` (per-suite
@@ -1912,8 +1941,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +`<suite>/NN_<task>/{success,failure}_<k>.mp4`.
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/eval_pool_libero.sh b/evaluation/LIBERO/eval_pool_libero.sh
 --- a/evaluation/LIBERO/eval_pool_libero.sh	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-11-30 22:37:15
-@@ -0,0 +1,476 @@
++++ b/evaluation/LIBERO/eval_pool_libero.sh	2026-12-01 16:35:11
+@@ -0,0 +1,514 @@
 +#!/usr/bin/env bash
 +###############################################################################
 +# eval_pool_libero.sh -- per-task pool scheduler for the LIBERO evaluation of InternVLA-A1.
@@ -1936,17 +1965,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +#
 +# Flags for 'new':
 +#   --ckpt PATH              checkpoint dir (.../checkpoints/<step>/pretrained_model) or HF repo id      (required)
-+#   --fusion MODE            dense (default) | early | random: the pattern the checkpoint was TRAINED with (the mask
-+#                            is not stored in the checkpoint; evaluating under another pattern is meaningless)
-+#   --fusion-layers N        early: layers >= N without cross-expert attention       (default: 14)
-+#   --random-seed S          random: seed of the mask                                (default: 42)
++#   --fusion MODE            auto (default) | dense | early | random. The checkpoint carries its pattern: auto evaluates
++#                            the fusion / fusion_layers / random_seed recorded in its config.json (dense for a checkpoint
++#                            written before the record existed). An explicit MODE is optional and is checked against
++#                            the record: a different one is refused (evaluating under another pattern is meaningless).
++#   --fusion-layers N        early (explicit only): layers >= N without cross-expert attention   (default: 14)
++#   --random-seed S          random (explicit only): seed of the mask                            (default: 42)
 +#   --test-num INT           episodes per (suite, task_idx)                          (default: 50)
 +#   --task-indices "0 1 .."  subset of the task indices                              (default: 0..9)
 +#   --tasks-per-worker K     pairs per worker process                                (default: 1)
 +#   --tag STR                suffix of the run dir name
 +#   --output-root PATH       default evaluation/LIBERO/output
 +#   --no-videos              do not save rollout mp4s
-+#   --extra-args "..."       verbatim extra --args.* flags for inference_libero_eval.py
++#   --extra-args "..."       verbatim extra --args.* flags for inference_libero_eval.py (not the fusion flags: use
++#                            --fusion / --fusion-layers / --random-seed, so the record check and run_meta see them)
 +#   --yes, -y                skip the confirmation prompt
 +#
 +# Examples:
@@ -1955,8 +1987,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +#          --ckpt outputs/qwena1/<run>/checkpoints/040000/pretrained_model --test-num 50 --tag dense_40k --yes
 +#   LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3" PER_GPU=2 \
 +#     bash evaluation/LIBERO/eval_pool_libero.sh new \
-+#          --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion early --fusion-layers 14 \
-+#          --test-num 50 --tag early14_50k --yes
++#          --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag early14_50k --yes
++#          (no --fusion: the pattern comes from the checkpoint's config.json; a checkpoint written before the record
++#          existed takes --fusion early --fusion-layers 14 as before)
 +#   LIBERO_ROOT=/path/to/LIBERO bash evaluation/LIBERO/eval_pool_libero.sh resume evaluation/LIBERO/output/eval_pool_libero_<ts>_<tag>
 +###############################################################################
 +
@@ -2002,7 +2035,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +shift
 +
 +CKPT=""
-+FUSION="dense"
++FUSION="auto"
 +FUSION_LAYERS="14"
 +RANDOM_SEED="42"
 +TEST_NUM="50"
@@ -2021,8 +2054,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +            --fusion)
 +                FUSION="$2"
 +                case "$FUSION" in
-+                    dense|early|random) ;;
-+                    *) echo "ERROR: --fusion must be dense|early|random, got '$FUSION'"; exit 1 ;;
++                    auto|dense|early|random) ;;
++                    *) echo "ERROR: --fusion must be auto|dense|early|random, got '$FUSION'"; exit 1 ;;
 +                esac
 +                shift 2 ;;
 +            --fusion-layers) FUSION_LAYERS="$2"; shift 2 ;;
@@ -2033,7 +2066,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +            --tasks-per-worker) TASKS_PER_WORKER="$2"; shift 2 ;;
 +            --output-root)   DEFAULT_OUTPUT_ROOT="$2"; shift 2 ;;
 +            --no-videos)     SAVE_VIDEOS=0; shift ;;
-+            --extra-args)    EXTRA_ARGS="$2"; shift 2 ;;
++            --extra-args)
++                EXTRA_ARGS="$2"
++                if [[ "$EXTRA_ARGS" =~ --args\.(fusion|fusion_layers|random_seed)([\ =]|$) ]]; then
++                    echo "ERROR: give the pattern with --fusion / --fusion-layers / --random-seed, not inside --extra-args (tyro silently takes the last occurrence)"; exit 1
++                fi
++                shift 2 ;;
 +            --yes|-y)        ASSUME_YES=1; shift ;;
 +            *) echo "ERROR: unknown flag '$1' for 'new'"; exit 1 ;;
 +        esac
@@ -2079,11 +2117,35 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    done
 +}
 +
++
++check_fusion_record() {
++    # The checkpoint carries its pattern (fusion / fusion_layers / random_seed in config.json). For a LOCAL checkpoint dir,
++    # print the record and refuse an explicit --fusion that differs, before any run dir exists; a Hub repo id is resolved
++    # by the workers (inference_*_eval.py does the same check after the download). No record (a checkpoint written before
++    # the fields existed): the flags are taken as given, dense by default, exactly as before.
++    [[ -f "${CKPT}/config.json" ]] || return 0
++    python3 - "${CKPT}/config.json" "${FUSION}" "${FUSION_LAYERS}" "${RANDOM_SEED}" <<'PY'
++import json, sys
++cfg = json.load(open(sys.argv[1])); mode, layers, seed = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
++if "fusion" not in cfg:
++    sys.exit(0)
++rec = (cfg["fusion"], int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
++print(f"[fusion] config.json records fusion={rec[0]} fusion_layers={rec[1]} random_seed={rec[2]}")
++if mode == "auto":
++    sys.exit(0)
++same = mode == rec[0] and (mode != "early" or layers == rec[1]) and (mode != "random" or seed == rec[2])   # = fusion_mask.same_pattern
++if not same:
++    sys.exit(f"ERROR: --fusion {mode} (fusion_layers {layers}, random_seed {seed}) differs from the record above: "
++             f"drop --fusion (the default auto evaluates the recorded pattern) or pass the recorded one")
++PY
++}
++
 +if [[ "${SUBCMD}" == "new" ]]; then
 +    parse_new_flags "$@"
 +    if [[ -z "${CKPT}" ]]; then
 +        echo "ERROR: --ckpt is required for 'new'"; exit 1
 +    fi
++    check_fusion_record
 +    if [[ -z "${TASK_INDICES_STR}" ]]; then
 +        TASK_INDICES_STR="${ALL_INDICES[*]}"
 +    fi
@@ -2101,15 +2163,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +import os
 +parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag, save_videos, extra_args, libero_root = sys.argv[1:13]
 +cfg_path = os.path.join(ckpt, "config.json")
-+structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
++record = json.load(open(cfg_path)) if os.path.exists(cfg_path) else {}   # a Hub repo id: nothing local, the workers resolve it
++structural = int(record.get("backbone_num_layers", 0) or 0)
 +meta = {
-+    "meta_version": 3,
++    "meta_version": 4,
 +    "benchmark": "libero",
 +    "tag": tag,
 +    "ckpt_path": ckpt,
-+    "fusion": fusion,
-+    "fusion_layers": int(layers),
++    "fusion": fusion,                 # as given: "auto" = the pattern recorded in the checkpoint's config.json
++    "fusion_layers": int(layers),     # meaningful only with an explicit fusion
 +    "random_seed": int(seed),
++    # the record of a LOCAL checkpoint (None: no record, or a Hub repo id); the workers' run_meta_resume_*.json carry the
++    # resolved pattern and fusion_source
++    "checkpoint_fusion": ({k: record.get(k) for k in ("fusion", "fusion_layers", "random_seed")} if "fusion" in record else None),
 +    "test_num": int(tn),
 +    "task_configs": cfgs.split(),
 +    "task_indices": [int(i) for i in idxs.split()],
@@ -2231,6 +2297,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +echo "TAG          = ${TAG}"
 +echo "CKPT         = ${CKPT}"
 +case "${FUSION}" in
++    auto)   echo "FUSION       = auto (the pattern recorded in the checkpoint's config.json; dense for a checkpoint without the record)" ;;
 +    dense)  echo "FUSION       = dense (native attention)" ;;
 +    early)  echo "FUSION       = early (layers >= ${FUSION_LAYERS} without cross-expert attention)" ;;
 +    random) echo "FUSION       = random (seed ${RANDOM_SEED})" ;;
@@ -2392,8 +2459,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +fi
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/LIBERO/inference_libero_eval.py b/evaluation/LIBERO/inference_libero_eval.py
 --- a/evaluation/LIBERO/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/LIBERO/inference_libero_eval.py	2026-11-30 22:37:15
-@@ -0,0 +1,679 @@
++++ b/evaluation/LIBERO/inference_libero_eval.py	2026-12-01 16:33:52
+@@ -0,0 +1,685 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
@@ -2402,9 +2469,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +evaluation/RoboTwin/inference_full_eval.py:
 +
 +  * loads the policy ONCE, iterates over (suite, task_idx) pairs,
-+  * re-applies the fusion pattern the checkpoint was trained with (--args.fusion dense | early | random)
-+    through lerobot.policies.InternVLA_A1_3B.fusion_mask.install_eval_mask (a deployment checkpoint with
-+    backbone_num_layers in its config.json takes the default dense flag: the fusion is built into the model),
++  * re-applies the fusion pattern the checkpoint was trained with: --args.fusion auto (default) reads the
++    fusion / fusion_layers / random_seed record of its config.json (fusion_mask.resolve_eval_spec); an explicit
++    --args.fusion dense | early | random is optional and must agree with the record; a checkpoint without the
++    record is evaluated dense by default or under the flags given (a deployment checkpoint with
++    backbone_num_layers in its config.json needs no flag: the fusion is built into the model),
 +  * writes results.jsonl / errors.jsonl / summary.json / run_meta*.json.
 +
 +Protocol (A1.5 parity unless noted):
@@ -2470,10 +2539,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +)
 +from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
 +    FusionSpec,
-+    check_spec_for_checkpoint,
 +    check_sequence_lengths,
 +    fusion_meta_fields,
 +    install_eval_mask,
++    resolve_eval_spec,
 +    uninstall_eval_mask,
 +)
 +from aggregate_eval_results import aggregate_and_write  # noqa: E402
@@ -2526,9 +2595,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +
 +    # ---- Checkpoint & fusion pattern (names mirror inference_full_eval.InferenceArgs) ----
 +    ckpt_path: str = ""
-+    fusion: str = "dense"          # dense | early | random: the pattern the checkpoint was trained with
-+    fusion_layers: int = 14        # early: layers >= fusion_layers lose cross-expert attention
-+    random_seed: int = 42          # random: seed of the mask
++    fusion: str = "auto"           # auto: the pattern recorded in the checkpoint's config.json (dense if it has none);
++                                   # dense | early | random: optional explicit pattern, must agree with the record
++    fusion_layers: int = 14        # early (explicit only): layers >= fusion_layers lose cross-expert attention
++    random_seed: int = 42          # random (explicit only): seed of the mask
 +
 +    # ---- Task selection ----
 +    task_configs: tuple[str, ...] = SUITES      # suite names
@@ -2907,9 +2977,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +        if s not in MAX_STEPS:
 +            raise ValueError(f"unknown suite {s!r} in task_configs (allowed: {sorted(MAX_STEPS)})")
 +
-+    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # fails fast on a typo, before the slow policy load
-+
-+    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
++    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
++    requested = None if args.fusion == "auto" else FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # typo fails fast
++    spec, fusion_source = resolve_eval_spec(requested, ckpt_dir)   # record vs flags, before the slow policy load
++    print(f"[fusion] {spec.describe()} (source: {fusion_source}; --args.fusion {args.fusion})", flush=True)
++    if requested is None and (args.fusion_layers != 14 or args.random_seed != 42):
++        print("[fusion] note: --args.fusion_layers / --args.random_seed are only read with an explicit --args.fusion", flush=True)
 +
 +    # ---- Run directory (fresh or resumed) ----
 +    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2943,7 +3016,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    policy, input_transforms, unnormalize_fn = build_policy_and_transforms(
 +        args.ckpt_path, args.stats_key, args.resize_size, dtype, num_cams=2
 +    )
-+    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
 +    stats = load_json(ckpt_dir / "stats.json")[args.stats_key]
 +    action_stats = {k: np.asarray(stats["action"][k], dtype=np.float32) for k in ("min", "max", "mean", "std")}
 +    action_dim = int(action_stats["mean"].shape[0])
@@ -2967,10 +3039,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +
 +    # ---- Meta file (for reproducibility) ----
 +    meta = {
-+        "meta_version": 3,
++        "meta_version": 4,
 +        "benchmark": "libero",
 +        "timestamp": timestamp,
 +        "ckpt_path": str(args.ckpt_path),
++        "fusion_flag": args.fusion,
 +        "stats_key": args.stats_key,
 +        "task_configs": list(args.task_configs),
 +        "task_indices": list(args.task_indices),
@@ -2992,7 +3065,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +        "dtype": args.dtype,
 +        "libero_bddl_root": str(_libero()[1]("bddl_files")),
 +    }
-+    meta.update(fusion_meta_fields(install))
++    meta.update(fusion_meta_fields(install, source=fusion_source))
 +    meta_name = f"run_meta_resume_{timestamp}.json" if args.resume_dir else "run_meta.json"
 +    with open(run_dir / meta_name, "w") as f:
 +        json.dump(meta, f, indent=2)
@@ -3182,8 +3255,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/eval_pool.sh b/evaluation/RoboTwin/eval_pool.sh
 --- a/evaluation/RoboTwin/eval_pool.sh	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/eval_pool.sh	2026-11-30 22:37:15
-@@ -0,0 +1,442 @@
++++ b/evaluation/RoboTwin/eval_pool.sh	2026-12-01 16:35:11
+@@ -0,0 +1,474 @@
 +#!/usr/bin/env bash
 +###############################################################################
 +# eval_pool.sh -- per-task pool scheduler for the RoboTwin 2.0 evaluation of InternVLA-A1.
@@ -3204,11 +3277,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +#
 +# Flags for 'new':
 +#   --ckpt PATH              checkpoint dir (.../checkpoints/<step>/pretrained_model) or HF repo id      (required)
-+#   --fusion MODE            dense (default) | early | random: the pattern the checkpoint was TRAINED with. The mask
-+#                            is applied at forward time and is not stored in the checkpoint, so evaluating a masked
-+#                            checkpoint as dense (or under another pattern) silently gives a meaningless number.
-+#   --fusion-layers N        early: layers >= N without cross-expert attention       (default: 14)
-+#   --random-seed S          random: seed of the mask                                (default: 42)
++#   --fusion MODE            auto (default) | dense | early | random. The checkpoint carries its pattern: auto evaluates
++#                            the fusion / fusion_layers / random_seed recorded in its config.json (dense for a checkpoint
++#                            written before the record existed). An explicit MODE is optional and is checked against
++#                            the record: a different one is refused, since a masked checkpoint evaluated under another
++#                            pattern silently gives a meaningless number.
++#   --fusion-layers N        early (explicit only): layers >= N without cross-expert attention   (default: 14)
++#   --random-seed S          random (explicit only): seed of the mask                            (default: 42)
 +#   --test-num INT           episodes per (task_config, task_idx)                    (default: 100)
 +#   --task-indices "0 1 .."  subset of the 50 task indices                           (default: all)
 +#   --tasks-per-worker K     pairs per worker process                                (default: 4)
@@ -3218,8 +3293,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +#
 +# Examples:
 +#   GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 CONFIGS=both bash evaluation/RoboTwin/eval_pool.sh new \
-+#        --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --fusion early --fusion-layers 14 \
-+#        --test-num 100 --tag early14_200k --yes
++#        --ckpt outputs/qwena1/<run>/checkpoints/200000/pretrained_model --test-num 100 --tag early14_200k --yes
++#        (no --fusion: the pattern comes from the checkpoint's config.json; a checkpoint written before the record
++#        existed takes --fusion early --fusion-layers 14 as before)
 +#   GPUS="0 1 2 3" bash evaluation/RoboTwin/eval_pool.sh resume evaluation/RoboTwin/output/eval_pool_<ts>_<tag>
 +#
 +# Workers run inside third_party/RoboTwin (the RoboTwin 2.0 checkout, see evaluation/RoboTwin/README.md).
@@ -3268,7 +3344,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +shift
 +
 +CKPT=""
-+FUSION="dense"
++FUSION="auto"
 +FUSION_LAYERS="14"
 +RANDOM_SEED="42"
 +TEST_NUM="100"
@@ -3285,8 +3361,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +            --fusion)
 +                FUSION="$2"
 +                case "$FUSION" in
-+                    dense|early|random) ;;
-+                    *) echo "ERROR: --fusion must be dense|early|random, got '$FUSION'"; exit 1 ;;
++                    auto|dense|early|random) ;;
++                    *) echo "ERROR: --fusion must be auto|dense|early|random, got '$FUSION'"; exit 1 ;;
 +                esac
 +                shift 2 ;;
 +            --fusion-layers) FUSION_LAYERS="$2"; shift 2 ;;
@@ -3332,11 +3408,35 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +    esac
 +}
 +
++
++check_fusion_record() {
++    # The checkpoint carries its pattern (fusion / fusion_layers / random_seed in config.json). For a LOCAL checkpoint dir,
++    # print the record and refuse an explicit --fusion that differs, before any run dir exists; a Hub repo id is resolved
++    # by the workers (inference_*_eval.py does the same check after the download). No record (a checkpoint written before
++    # the fields existed): the flags are taken as given, dense by default, exactly as before.
++    [[ -f "${CKPT}/config.json" ]] || return 0
++    python3 - "${CKPT}/config.json" "${FUSION}" "${FUSION_LAYERS}" "${RANDOM_SEED}" <<'PY'
++import json, sys
++cfg = json.load(open(sys.argv[1])); mode, layers, seed = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
++if "fusion" not in cfg:
++    sys.exit(0)
++rec = (cfg["fusion"], int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
++print(f"[fusion] config.json records fusion={rec[0]} fusion_layers={rec[1]} random_seed={rec[2]}")
++if mode == "auto":
++    sys.exit(0)
++same = mode == rec[0] and (mode != "early" or layers == rec[1]) and (mode != "random" or seed == rec[2])   # = fusion_mask.same_pattern
++if not same:
++    sys.exit(f"ERROR: --fusion {mode} (fusion_layers {layers}, random_seed {seed}) differs from the record above: "
++             f"drop --fusion (the default auto evaluates the recorded pattern) or pass the recorded one")
++PY
++}
++
 +if [[ "${SUBCMD}" == "new" ]]; then
 +    parse_new_flags "$@"
 +    if [[ -z "${CKPT}" ]]; then
 +        echo "ERROR: --ckpt is required for 'new'"; exit 1
 +    fi
++    check_fusion_record
 +    if [[ -z "${TASK_INDICES_STR}" ]]; then
 +        TASK_INDICES_STR="${ALL_INDICES[*]}"
 +    fi
@@ -3354,14 +3454,18 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +import os
 +parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag = sys.argv[1:10]
 +cfg_path = os.path.join(ckpt, "config.json")
-+structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
++record = json.load(open(cfg_path)) if os.path.exists(cfg_path) else {}   # a Hub repo id: nothing local, the workers resolve it
++structural = int(record.get("backbone_num_layers", 0) or 0)
 +meta = {
-+    "meta_version": 3,
++    "meta_version": 4,
 +    "tag": tag,
 +    "ckpt_path": ckpt,
-+    "fusion": fusion,
-+    "fusion_layers": int(layers),
++    "fusion": fusion,                 # as given: "auto" = the pattern recorded in the checkpoint's config.json
++    "fusion_layers": int(layers),     # meaningful only with an explicit fusion
 +    "random_seed": int(seed),
++    # the record of a LOCAL checkpoint (None: no record, or a Hub repo id); the workers' run_meta_resume_*.json carry the
++    # resolved pattern and fusion_source
++    "checkpoint_fusion": ({k: record.get(k) for k in ("fusion", "fusion_layers", "random_seed")} if "fusion" in record else None),
 +    "test_num": int(tn),
 +    "task_configs": cfgs.split(),
 +    "task_indices": [int(i) for i in idxs.split()],
@@ -3481,6 +3585,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +echo "TAG          = ${TAG}"
 +echo "CKPT         = ${CKPT}"
 +case "${FUSION}" in
++    auto)   echo "FUSION       = auto (the pattern recorded in the checkpoint's config.json; dense for a checkpoint without the record)" ;;
 +    dense)  echo "FUSION       = dense (native attention)" ;;
 +    early)  echo "FUSION       = early (layers >= ${FUSION_LAYERS} without cross-expert attention)" ;;
 +    random) echo "FUSION       = random (seed ${RANDOM_SEED})" ;;
@@ -3628,18 +3733,23 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +fi
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/evaluation/RoboTwin/inference_full_eval.py b/evaluation/RoboTwin/inference_full_eval.py
 --- a/evaluation/RoboTwin/inference_full_eval.py	1969-12-31 16:00:00
-+++ b/evaluation/RoboTwin/inference_full_eval.py	2026-11-30 22:37:15
-@@ -0,0 +1,482 @@
++++ b/evaluation/RoboTwin/inference_full_eval.py	2026-12-01 16:33:52
+@@ -0,0 +1,493 @@
 +#!/usr/bin/env python
 +"""RoboTwin 2.0 evaluation of InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 +
-+Loads the policy once, re-applies the fusion mask the checkpoint was trained with (--args.fusion dense | early |
-+random, see lerobot.policies.InternVLA_A1_3B.fusion_mask) and iterates over (task_config, task_idx) pairs with the
-+rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
-+30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
-+crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
-+A deployment checkpoint (deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) is evaluated with the default
-+--args.fusion dense: the early-layer fusion is built into the model and no mask is installed.
++Loads the policy once, re-applies the fusion mask the checkpoint was trained with and iterates over (task_config,
++task_idx) pairs with the rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default,
++instruction_type unseen, 30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per
++pair, resumable), crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from
++third_party/RoboTwin, as eval_pool.sh does.
++
++The pattern comes from the checkpoint: --args.fusion auto (default) reads the fusion / fusion_layers / random_seed
++record of its config.json (lerobot.policies.InternVLA_A1_3B.fusion_mask.resolve_eval_spec). An explicit
++--args.fusion dense | early | random is optional and must agree with the record; a checkpoint without the record (written
++before the fields existed) is evaluated dense by default or under the flags given. A deployment checkpoint
++(deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) needs no flag: the early-layer fusion is built
++into the model and no mask is installed.
 +"""
 +import json
 +import sys
@@ -3681,9 +3791,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +)
 +from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
 +    FusionSpec,
-+    check_spec_for_checkpoint,
 +    fusion_meta_fields,
 +    install_eval_mask,
++    resolve_eval_spec,
 +    uninstall_eval_mask,
 +)
 +
@@ -3694,9 +3804,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +
 +    # ---- Checkpoint & fusion pattern ----
 +    ckpt_path: str = ""
-+    fusion: str = "dense"          # dense | early | random: the pattern the checkpoint was trained with
-+    fusion_layers: int = 14        # early: layers >= fusion_layers lose cross-expert attention
-+    random_seed: int = 42          # random: seed of the mask
++    fusion: str = "auto"           # auto: the pattern recorded in the checkpoint's config.json (dense if it has none);
++                                   # dense | early | random: optional explicit pattern, must agree with the record
++    fusion_layers: int = 14        # early (explicit only): layers >= fusion_layers lose cross-expert attention
++    random_seed: int = 42          # random (explicit only): seed of the mask
 +
 +    # ---- Task selection ----
 +    task_configs: tuple[str, ...] = ("demo_clean", "demo_randomized")
@@ -3975,8 +4086,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +
 +    if not args.ckpt_path:
 +        raise ValueError("Must provide --args.ckpt_path")
-+    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)   # fails fast on a typo
-+    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
++    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
++    requested = None if args.fusion == "auto" else FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # typo fails fast
++    spec, fusion_source = resolve_eval_spec(requested, ckpt_dir)   # record vs flags; a deployment checkpoint refuses random / other N
++    print(f"[fusion] {spec.describe()} (source: {fusion_source}; --args.fusion {args.fusion})", flush=True)
++    if requested is None and (args.fusion_layers != 14 or args.random_seed != 42):
++        print("[fusion] note: --args.fusion_layers / --args.random_seed are only read with an explicit --args.fusion", flush=True)
 +
 +    # ---- Run directory (fresh or resumed) ----
 +    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -4020,15 +4135,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +        args.ckpt_path, args.stats_key, args.resize_size, dtype
 +    )
 +
-+    # ---- Install the fusion mask once (the mask is not in the checkpoint) ----
++    # ---- Install the fusion mask once (pattern resolved above from the checkpoint's record / the flags) ----
 +    install = install_eval_mask(policy, spec)
 +    print("=" * 80)
 +
 +    # ---- Meta file (for reproducibility) ----
 +    meta = {
-+        "meta_version": 3,
++        "meta_version": 4,
 +        "timestamp": timestamp,
 +        "ckpt_path": str(args.ckpt_path),
++        "fusion_flag": args.fusion,
 +        "task_configs": list(args.task_configs),
 +        "task_indices": list(args.task_indices),
 +        "test_num": args.test_num,
@@ -4037,7 +4153,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/ev
 +        "infer_horizon": args.infer_horizon,
 +        "action_horizon_size": args.action_horizon_size,
 +    }
-+    meta.update(fusion_meta_fields(install))
++    meta.update(fusion_meta_fields(install, source=fusion_source))
 +    meta_name = f"run_meta_resume_{timestamp}.json" if args.resume_dir else "run_meta.json"
 +    with open(run_dir / meta_name, "w") as f:
 +        json.dump(meta, f, indent=2)
@@ -4336,8 +4452,19 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +    --wandb.enable="${WANDB_ENABLE:-false}" --wandb.project=lerobot_lab_qwena1 --wandb.disable_artifact=true
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py	2026-02-27 00:15:23
-+++ b/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py	2026-11-30 21:08:30
-@@ -138,6 +138,16 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/configuration_internvla_a1.py	2026-12-01 16:32:51
+@@ -26,7 +26,10 @@
+ from lerobot.transforms.core import *
+ from lerobot.policies.InternVLA_A1_3B.transform_internvla_a1 import Qwen3_VLProcessorTransformFn, UnifyQwenA1InputsTransformFn
+ 
++# Fusion patterns of "Less Fusion, Same Action" (= fusion_mask.MODES; not imported here because fusion_mask needs torch).
++FUSION_MODES = ("dense", "early", "random")
+ 
++
+ @DatasetConfig.register_subclass("qwena1")
+ @dataclass
+ class QwenA1DatasetConfig(DatasetConfig):
+@@ -138,6 +141,26 @@
      scale_factor: int = 8  # param for pixel shuffle / unshuffle
      lambda_gen: float = 0.01
  
@@ -4351,23 +4478,50 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    # checkpoint is evaluated WITHOUT a fusion mask. Inference only: the joint training forward raises.
 +    backbone_num_layers: int = 0
 +
++    # The fusion pattern the checkpoint was trained under ("Less Fusion, Same Action"): recorded in config.json by the
++    # trainer (lerobot_train_with_fusion_mask.py) and read back by the evaluation harnesses, so a checkpoint carries its
++    # own pattern. fusion: dense | early | random. Only the parameter the mode uses matters: fusion_layers for early
++    # (layers >= fusion_layers lose cross-expert attention), random_seed for random (seed of the mask); dense uses
++    # neither. A config.json written before these fields existed loads with the defaults, i.e. dense; the harnesses
++    # tell the two apart by reading the raw file (fusion_mask.fusion_fields_of).
++    fusion: str = "dense"
++    fusion_layers: int = 14
++    random_seed: int = 42
++
      def __post_init__(self):
          super().__post_init__()
  
-@@ -149,6 +159,9 @@
+@@ -149,6 +172,26 @@
  
          if self.dtype not in ["bfloat16", "float32"]:
              raise ValueError(f"Invalid dtype: {self.dtype}")
 +
 +        if self.backbone_num_layers < 0:
 +            raise ValueError(f"backbone_num_layers must be >= 0, got {self.backbone_num_layers}")
++
++        self.validate_fusion()
++
++    def validate_fusion(self) -> None:
++        """The fusion record must be a valid pattern and must describe a deployment checkpoint. Also called by the
++        trainer after it assigns the fields (a dataclass does not re-validate on assignment)."""
++        if self.fusion not in FUSION_MODES:
++            raise ValueError(f"fusion must be one of {FUSION_MODES}, got {self.fusion!r}")
++        if self.fusion_layers < 0:
++            raise ValueError(f"fusion_layers must be >= 0, got {self.fusion_layers}")
++        n = self.backbone_num_layers
++        if n > 0 and (self.fusion == "random" or (self.fusion == "early" and self.fusion_layers != n)):
++            raise ValueError(
++                f"backbone_num_layers={n} builds early-layer fusion with N = {n} into the model; fusion={self.fusion!r} "
++                f"fusion_layers={self.fusion_layers} cannot describe it (allowed: early with fusion_layers = {n}, or dense "
++                f"for a deployment checkpoint written before the fusion fields existed)"
++            )
  
      def validate_features(self) -> None:
          """Validate and set up input/output features."""
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-11-30 22:39:16
-@@ -0,0 +1,467 @@
++++ b/src/lerobot/policies/InternVLA_A1_3B/fusion_mask.py	2026-12-01 16:32:51
+@@ -0,0 +1,541 @@
 +"""Sparsified expert connectivity for InternVLA-A1 ("Less Fusion, Same Action").
 +
 +InternVLA-A1 fuses three experts with one layer-aligned joint attention: at layer L the Act expert's queries read the
@@ -4388,20 +4542,27 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    _attn_score_modifier(scores, module)             pre-softmax  (training: one joint [B, H, L, L] matrix per layer)
 +    _attn_weight_modifier(probs, module, values)     post-softmax (evaluation: one forward per expert over the KV cache)
 +Masking a key block before the softmax and zeroing it after the softmax with renormalisation are the same operation;
-+training uses the former (no clone of the attention matrix), evaluation the latter. Nothing is written into the
-+checkpoint: a checkpoint has to be evaluated under the pattern it was trained with. The sequence layout (L_und, L_gen,
++training uses the former (no clone of the attention matrix), evaluation the latter. The sequence layout (L_und, L_gen,
 +L_act) is read from the model's own embedding calls (`SequenceLengths`), so no external metadata is needed.
 +
++A checkpoint carries its pattern. The trainer records `fusion` / `fusion_layers` / `random_seed` (QwenA1Config) in the
++config.json of every checkpoint; the harnesses read them by default (`--args.fusion auto`, `resolve_eval_spec`). An
++explicit flag is optional and must agree with the record (`same_pattern`), otherwise loading is refused. A checkpoint
++written before the fields existed has no record and is evaluated as before: dense by default, or under the flags given.
++
 +Deployment checkpoints (deploy/truncate_checkpoint.py) keep only the first N Und and Gen layers and carry
-+`backbone_num_layers = N` in their config.json: early-layer fusion with N layers is then built into the model
-+(QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a checkpoint is evaluated with the default
-+`dense` flag or, equivalently, with `early` and fusion_layers = N; any other pattern is refused.
++`backbone_num_layers = N` plus the record `fusion = early, fusion_layers = N` in their config.json: early-layer fusion
++with N layers is then built into the model (QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a
++checkpoint is evaluated without flags; `early` with fusion_layers = N is accepted as the same thing, dense and random
++are refused (a pre-record deployment checkpoint still takes the dense flag).
 +"""
 +
 +from __future__ import annotations
 +
 +import dataclasses
 +import functools
++import json
++import os
 +import random
 +from typing import Any, Callable, Optional
 +
@@ -4435,6 +4596,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +        if self.mode == "random":
 +            return f"random (seed {self.seed})"
 +        return "dense (native attention)"
++
++
++def same_pattern(a: FusionSpec, b: FusionSpec) -> bool:
++    """Same mask, not dataclass equality: dense ignores both parameters, early ignores the seed, random the layers."""
++    if a.mode != b.mode:
++        return False
++    if a.mode == "early":
++        return a.fusion_layers == b.fusion_layers
++    if a.mode == "random":
++        return a.seed == b.seed
++    return True
 +
 +
 +# ---------------------------------------------------------------------------------------------------------------------
@@ -4733,6 +4905,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +        for layer in layers:
 +            layer.self_attn._attn_score_modifier = modifier
 +    log(describe_skip(spec, skip))
++    policy._fusion_training_spec = spec   # QwenA1Policy.forward checks it against config.fusion (the record stays true)
 +    return TrainingInstall(spec=spec, num_layers=num_layers, skip=skip, lengths=lengths)
 +
 +
@@ -4748,9 +4921,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +
 +def backbone_layers_of(ckpt_dir) -> int:
 +    """backbone_num_layers recorded in <ckpt_dir>/config.json: 0 for a full checkpoint, N for a deployment checkpoint."""
-+    import json
-+    import os
-+
 +    path = os.path.join(str(ckpt_dir), "config.json")
 +    if not os.path.exists(path):
 +        return 0
@@ -4764,6 +4934,62 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    if n_backbone:
 +        _refuse_for_deployment(spec, n_backbone)
 +    return n_backbone
++
++
++# ---------------------------------------------------------------------------------------------------------------------
++# Checkpoint metadata: the pattern recorded in config.json (QwenA1Config.fusion / fusion_layers / random_seed)
++# ---------------------------------------------------------------------------------------------------------------------
++
++FUSION_META_KEYS = ("fusion", "fusion_layers", "random_seed")
++
++
++def fusion_fields_of_mapping(cfg: Optional[dict], where: str = "config.json") -> Optional[FusionSpec]:
++    """The pattern recorded in a raw config mapping; None when the `fusion` key is absent (a checkpoint written before
++    the fields existed). Raw JSON on purpose: a draccus-loaded config fills the defaults and hides the absence."""
++    if not cfg or "fusion" not in cfg:
++        return None
++    try:
++        return FusionSpec(str(cfg["fusion"]), int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
++    except (TypeError, ValueError) as e:
++        record = ", ".join(f"{k}={cfg.get(k)!r}" for k in FUSION_META_KEYS)
++        raise ValueError(f"{where}: unusable fusion record ({record}): {e}") from e
++
++
++def fusion_fields_of(ckpt_dir) -> Optional[FusionSpec]:
++    """The pattern recorded in <ckpt_dir>/config.json, or None when the checkpoint carries no record."""
++    path = os.path.join(str(ckpt_dir), "config.json")
++    if not os.path.exists(path):
++        return None
++    with open(path) as f:
++        return fusion_fields_of_mapping(json.load(f), where=path)
++
++
++def resolve_eval_spec(requested: Optional[FusionSpec], ckpt_dir) -> tuple[FusionSpec, str]:
++    """The pattern to evaluate <ckpt_dir> under. `requested` is None for `--args.fusion auto`.
++
++    Returns (spec, source) with source in {"checkpoint", "flags", "default"}:
++      * the checkpoint carries a record: auto -> the record; an explicit flag must be the same pattern (then the record
++        is returned, so the parameters the mode does not use come from the checkpoint), otherwise ValueError;
++      * no record: the flags as given, or dense by default (exactly the behaviour before the record existed).
++    Ends with check_spec_for_checkpoint, so a deployment checkpoint still refuses random / another N.
++    """
++    recorded = fusion_fields_of(ckpt_dir)
++    if recorded is not None:
++        if requested is None:
++            spec, source = recorded, "checkpoint"
++        elif same_pattern(requested, recorded):
++            spec, source = recorded, "flags"
++        else:
++            raise ValueError(
++                f"{os.path.join(str(ckpt_dir), 'config.json')} records {recorded.describe()} but the command line asks for "
++                f"{requested.describe()}: drop the fusion flag (auto evaluates the recorded pattern) or pass the recorded one"
++            )
++    elif requested is not None:
++        spec, source = requested, "flags"
++    else:
++        spec, source = FusionSpec(), "default"
++    check_spec_for_checkpoint(spec, ckpt_dir)
++    return spec, source
 +
 +
 +def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> EvalInstall:
@@ -4819,8 +5045,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    return d
 +
 +
-+def fusion_meta_fields(install) -> dict:
-+    """The fusion-related keys of a run's run_meta.json."""
++def fusion_meta_fields(install, source: Optional[str] = None) -> dict:
++    """The fusion-related keys of a run's run_meta.json. `source`: where the pattern came from (resolve_eval_spec)."""
 +    spec = install.spec
 +    fields: dict[str, Any] = {
 +        "fusion": spec.mode,
@@ -4828,6 +5054,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +        "random_seed": spec.seed if spec.mode == "random" else None,
 +        "num_layers": install.num_layers,
 +    }
++    if source is not None:
++        fields["fusion_source"] = source   # "checkpoint" (config.json record) | "flags" | "default"
 +    if getattr(install, "structural_layers", None) is not None:
 +        fields["structural_backbone_layers"] = install.structural_layers   # deployment checkpoint, no mask installed
 +    if spec.active and install.skip is not None:
@@ -4837,7 +5065,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    return fields
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py
 --- a/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-02-27 00:15:23
-+++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-11-30 22:37:15
++++ b/src/lerobot/policies/InternVLA_A1_3B/modeling_internvla_a1.py	2026-12-01 16:33:52
 @@ -202,6 +202,15 @@
      return outputs_embeds
  
@@ -5106,11 +5334,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
          suffix_out = suffix_out[:, -self.config.chunk_size :]
          suffix_out = suffix_out.to(dtype=torch.float32)
          return self.action_out_proj(suffix_out)
-@@ -966,6 +1100,38 @@
-         self.model.to(config.device)
+@@ -967,6 +1101,38 @@
  
          self.reset()
-+
+ 
 +    @classmethod
 +    def _load_as_safetensor(cls, model, model_file, map_location, strict):
 +        backbone_layers = int(getattr(model.config, "backbone_num_layers", 0) or 0)
@@ -5142,13 +5369,46 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +                "(dropped layers)", backbone_layers, len(not_loaded),
 +            )
 +        return super()._load_as_safetensor(model, model_file, map_location, strict)
- 
++
      def __str__(self) -> str:
          lines = []
+ 
+@@ -1086,6 +1252,7 @@
+ 
+     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
+         """Run the batch through the model and compute the loss for training."""
++        self._check_fusion_record()
+ 
+         # Prepare inputs
+         pixel_values = batch[f"{OBS_PREFIX}pixel_values"]
+@@ -1120,6 +1287,23 @@
+         })
+ 
+         return loss, loss_dict
++
++    def _check_fusion_record(self) -> None:
++        """config.fusion is written into every checkpoint's config.json, so training must apply exactly that pattern.
++        lerobot_train_with_fusion_mask.py installs the mask and sets _fusion_training_spec; lerobot_train.py started
++        from a sparse checkpoint (--policy.path) would inherit the record without the mask and save a false one."""
++        if self.config.fusion == "dense":
++            return
++        from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, same_pattern
++
++        recorded = FusionSpec(self.config.fusion, self.config.fusion_layers, self.config.random_seed)
++        installed = getattr(self, "_fusion_training_spec", None)
++        if installed is None or not same_pattern(installed, recorded):
++            raise RuntimeError(
++                f"config records fusion={recorded.describe()} but the training mask installed is "
++                f"{installed.describe() if installed is not None else 'none'}: train with "
++                f"lerobot_train_with_fusion_mask.py (--fusion auto inherits the record) so the saved config.json stays true"
++            )
+ 
+ 
+ if __name__ == "__main__":
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py
 --- a/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	1969-12-31 16:00:00
-+++ b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	2026-11-30 15:36:14
-@@ -0,0 +1,445 @@
++++ b/src/lerobot/scripts/lerobot_train_with_fusion_mask.py	2026-12-01 16:36:46
+@@ -0,0 +1,544 @@
 +#!/usr/bin/env python
 +
 +# Copyright 2024 The HuggingFace Inc. team. All rights reserved.
@@ -5167,16 +5427,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +"""lerobot_train.py plus the forward-time fusion mask of "Less Fusion, Same Action".
 +
 +Usage: the arguments of lerobot_train.py, preceded by
-+    --fusion {dense,early,random} [--fusion_layers N] [--random_seed S]
++    [--fusion {auto,dense,early,random}] [--fusion_layers N] [--random_seed S]
 +which are consumed here before draccus parses the rest. The mask is installed on the policy right after it is
 +created and before DDP wrapping (lerobot.policies.InternVLA_A1_3B.fusion_mask.install_training_mask); everything
 +else is lerobot_train.py. --fusion dense trains like lerobot_train.py (the only other difference is the PYTORCH_CUDA_ALLOC_CONF default set below).
++
++The pattern is recorded in every checkpoint (QwenA1Config.fusion / fusion_layers / random_seed in config.json and
++train_config.json), so a checkpoint carries its own pattern:
++  * --fusion auto (default) inherits the record of the checkpoint the run starts from (--policy.pretrained_path /
++    --policy.path), dense when it has none; on --resume it is the record of the run being resumed.
++  * an explicit --fusion wins when a new run starts from an init checkpoint (training the early arm from a dense init is
++    the normal recipe) and must agree with the record on --resume (a different pattern is refused).
 +"""
 +import argparse
++import json
 +import logging
 +import os
 +import sys
 +import time
++from pathlib import Path
 +
 +# Every rank keeps a CUDA context on GPU 0, so GPU 0 has less headroom than the other GPUs; under the mask the default
 +# allocator could fall into a per-step cudaFree/cudaMalloc cycle there that stalled all ranks. expandable_segments
@@ -5199,7 +5468,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +from lerobot.datasets.sampler import MultiLeRobotWeightedSampler
 +from lerobot.datasets.utils import cycle
 +from lerobot.optim.factory import make_optimizer_and_scheduler
-+from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, install_training_mask
++from lerobot.policies.InternVLA_A1_3B.fusion_mask import FusionSpec, fusion_fields_of_mapping, install_training_mask, same_pattern
 +from lerobot.policies.factory import make_policy
 +from lerobot.policies.pretrained import PreTrainedPolicy
 +from lerobot.rl.wandb_utils import WandBLogger
@@ -5331,6 +5600,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    # When using accelerate, only the main process should log to avoid duplicate outputs
 +    is_main_process = accelerator.is_main_process
 +
++    # ---- Fusion pattern: decided here and written into cfg.policy, which every checkpoint's config.json is saved from ----
++    fusion_spec = apply_fusion_args(cfg, _fusion_args, log=logging.info if is_main_process else (lambda _msg: None))
++
 +    # Only log on main process
 +    if is_main_process:
 +        logging.info(pformat(cfg.to_dict()))
@@ -5384,7 +5656,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +    )
 +
 +    # ---- Fusion mask: installed on the unwrapped policy, before DDP ----
-+    install_training_mask(policy, _fusion_spec, log=logging.info if is_main_process else (lambda _msg: None))
++    install_training_mask(policy, fusion_spec, log=logging.info if is_main_process else (lambda _msg: None))
 +
 +    # Wait for all processes to finish policy creation before continuing
 +    accelerator.wait_for_everyone()
@@ -5571,23 +5843,110 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sr
 +
 +
 +# Set by main() before train() runs (draccus owns the remaining command line).
-+_fusion_spec = FusionSpec()
++_fusion_args: argparse.Namespace = argparse.Namespace(fusion="auto", fusion_layers=None, random_seed=None)
++
++# The record is QwenA1Config's own fields, so draccus would also accept them as --policy.* overrides; the wrapper owns
++# the pattern (install + record in one place), so those are refused in favour of --fusion.
++FUSION_OVERRIDES = ("--policy.fusion", "--policy.fusion_layers", "--policy.random_seed")
 +
 +
-+def parse_fusion_args() -> FusionSpec:
++def parse_fusion_args(argv=None) -> argparse.Namespace:
 +    """Take --fusion / --fusion_layers / --random_seed out of sys.argv; draccus parses what remains."""
-+    p = argparse.ArgumentParser(add_help=False)
-+    p.add_argument("--fusion", default="dense", choices=["dense", "early", "random"])
-+    p.add_argument("--fusion_layers", type=int, default=14, help="early: layers >= N lose cross-expert attention")
-+    p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
-+    args, remaining = p.parse_known_args()
-+    sys.argv = [sys.argv[0]] + remaining
-+    return FusionSpec(args.fusion, args.fusion_layers, args.random_seed)
++    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
++    p.add_argument("--fusion", default="auto", choices=["auto", "dense", "early", "random"],
++                   help="auto: the record of the checkpoint the run starts from (dense if none)")
++    p.add_argument("--fusion_layers", type=int, default=None, help="early: layers >= N lose cross-expert attention (default 14)")
++    p.add_argument("--random_seed", type=int, default=None, help="random: seed of the mask (default 42)")
++    args, remaining = p.parse_known_args(argv)
++    if argv is None:
++        sys.argv = [sys.argv[0]] + remaining
++    return args
++
++
++def _checkpoint_config(path_or_repo) -> tuple[dict | None, str]:
++    """Raw config.json of a local pretrained_model dir or of a Hub repo id (only config.json is downloaded). The policy
++    loader never reads it when --policy.pretrained_path is used (make_policy passes cfg.policy as the config)."""
++    p = Path(str(path_or_repo)).expanduser()
++    if p.is_dir():
++        f = p / "config.json"
++        return (json.loads(f.read_text()) if f.exists() else None), str(f)
++    try:
++        from huggingface_hub import hf_hub_download
++
++        f = hf_hub_download(repo_id=str(path_or_repo), filename="config.json")   # lock-protected: safe on every rank
++    except Exception as e:  # offline and not cached, or not a repo id (make_policy reports the latter itself)
++        return None, f"{path_or_repo} (config.json not readable: {type(e).__name__})"
++    return json.loads(Path(f).read_text()), f"{path_or_repo}/config.json"
++
++
++def apply_fusion_args(cfg, fargs: argparse.Namespace, log=print, argv=None) -> FusionSpec:
++    """Decide the run's pattern, write it into cfg.policy (= policy.config, saved into every checkpoint) and return it.
++
++    Priority: an explicit --fusion; else the record of the checkpoint the run starts from (cfg.policy.pretrained_path,
++    i.e. the resumed checkpoint on --resume, the init checkpoint otherwise); else dense. On --resume an explicit pattern
++    must agree with the record (same run); from an init checkpoint the explicit pattern wins (new run).
++    """
++    pol = cfg.policy
++    if not hasattr(pol, "validate_fusion"):
++        raise ValueError(f"the fusion mask is implemented for --policy.type=qwena1 only (got {type(pol).__name__})")
++    argv = sys.argv[1:] if argv is None else argv
++    overrides = [a for a in argv if a.split("=", 1)[0] in FUSION_OVERRIDES]
++    if overrides:
++        raise ValueError(f"give the pattern with --fusion / --fusion_layers / --random_seed, not {overrides}")
++    explicit = fargs.fusion != "auto"
++    if not explicit and (fargs.fusion_layers is not None or fargs.random_seed is not None):
++        raise ValueError("--fusion_layers / --random_seed are only read with an explicit --fusion early / random")
++    requested = None
++    if explicit:
++        if fargs.fusion != "early" and fargs.fusion_layers is not None:
++            log(f"[fusion] note: --fusion_layers is not used by --fusion {fargs.fusion}")
++        if fargs.fusion != "random" and fargs.random_seed is not None:
++            log(f"[fusion] note: --random_seed is not used by --fusion {fargs.fusion}")
++        layers = fargs.fusion_layers if (fargs.fusion == "early" and fargs.fusion_layers is not None) else 14
++        seed = fargs.random_seed if (fargs.fusion == "random" and fargs.random_seed is not None) else 42
++        requested = FusionSpec(fargs.fusion, layers, seed)
++
++    if pol.pretrained_path:
++        init_cfg, where = _checkpoint_config(pol.pretrained_path)
++        if init_cfg is None and "not readable" in where:
++            log(f"[fusion] WARNING: {where}; treating the init checkpoint as having no fusion record")
++        recorded = fusion_fields_of_mapping(init_cfg, where) if init_cfg else None
++    else:
++        recorded, where = None, "no init checkpoint"
++
++    if cfg.resume:
++        if recorded is None:
++            if requested is None:
++                raise ValueError(
++                    f"[fusion] resuming a run whose checkpoint has no fusion record ({where}, written before the fields "
++                    f"existed): pass --fusion explicitly (the pattern the run was started with) so the resumed checkpoints record it"
++                )
++            spec, source = requested, "--fusion (the resumed checkpoint has no record)"
++        else:
++            if requested is not None and not same_pattern(requested, recorded):
++                raise ValueError(
++                    f"[fusion] resume mismatch: {where} records {recorded.describe()} but --fusion asks for "
++                    f"{requested.describe()}; a run keeps its pattern (drop --fusion, or start a new run from this checkpoint)"
++                )
++            spec, source = recorded, f"resumed run ({where})"
++    elif requested is not None:
++        spec, source = requested, "--fusion"
++        if recorded is not None and not same_pattern(requested, recorded):
++            log(f"[fusion] init {where} records {recorded.describe()}; this run trains under {requested.describe()}")
++    elif recorded is not None:
++        spec, source = recorded, f"inherited from {where}"
++    else:
++        spec, source = FusionSpec(pol.fusion, pol.fusion_layers, pol.random_seed), f"defaults ({where} has no record)"
++
++    pol.fusion, pol.fusion_layers, pol.random_seed = spec.mode, spec.fusion_layers, spec.seed
++    pol.validate_fusion()   # a dataclass does not re-validate on assignment
++    log(f"[fusion] {spec.describe()} ({source}); recorded in config.json / train_config.json of every checkpoint")
++    return spec
 +
 +
 +def main():
-+    global _fusion_spec
-+    _fusion_spec = parse_fusion_args()
++    global _fusion_args
++    _fusion_args = parse_fusion_args()
 +    register_third_party_plugins()
 +    train()
 +
@@ -5751,18 +6110,232 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +
 +if __name__ == "__main__":
 +    main()
+diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_fusion_metadata.py b/tests/test_fusion_metadata.py
+--- a/tests/test_fusion_metadata.py	1969-12-31 16:00:00
++++ b/tests/test_fusion_metadata.py	2026-12-01 16:39:42
+@@ -0,0 +1,207 @@
++"""Checks for the fusion record a checkpoint carries (QwenA1Config.fusion / fusion_layers / random_seed in config.json;
++CPU, run inside the training environment; no checkpoint needed, config.json files are written to a temp dir).
++
++    python tests/test_fusion_metadata.py
++
++  1. same_pattern: dense ignores both parameters, early compares fusion_layers, random compares the seed.
++  2. resolve_eval_spec without a record: auto -> dense (default); explicit flags honoured; a pre-record deployment
++     checkpoint still accepts dense / early N and refuses random / another N.
++  3. resolve_eval_spec with a record: auto -> the record; the same explicit pattern is accepted (the record is returned);
++     a different one is refused with both patterns in the message; a typo in the record names the file.
++  4. Deployment checkpoints with a record (early N + backbone_num_layers N): auto -> early N; dense and random refused.
++  5. QwenA1Config: the record is validated (also against backbone_num_layers) and survives a save / load round trip;
++     a config.json without the fields loads with the defaults.
++  6. apply_fusion_args of lerobot_train_with_fusion_mask.py: explicit flags win over an init record (new run), auto
++     inherits it, --policy.fusion* overrides and stray --fusion_layers / --random_seed are refused, resume keeps the
++     record and refuses a different explicit pattern or a record-less checkpoint under auto.
++  7. QwenA1Policy._check_fusion_record: a sparse record without the matching training mask is refused in forward.
++"""
++import argparse
++import importlib.util
++import json
++import os
++import sys
++import tempfile
++import types
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(HERE)
++sys.path.insert(0, os.path.join(ROOT, "src"))
++
++from lerobot.configs.policies import PreTrainedConfig  # noqa: E402
++from lerobot.policies.InternVLA_A1_3B.configuration_internvla_a1 import QwenA1Config  # noqa: E402
++from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
++    FusionSpec, check_spec_for_checkpoint, fusion_fields_of, resolve_eval_spec, same_pattern,
++)
++
++
++def check(name, ok):
++    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
++    return bool(ok)
++
++
++def raises(fn, exc=ValueError, contains=()):
++    try:
++        fn()
++    except exc as e:
++        msg = str(e)
++        return all(c in msg for c in contains) or print(f"        message lacks {contains}: {msg}") is not None and False
++    return False
++
++
++def write_config(d, record):
++    os.makedirs(d, exist_ok=True)
++    with open(os.path.join(d, "config.json"), "w") as f:
++        json.dump({"type": "qwena1", "chunk_size": 50, **record}, f)
++    return d
++
++
++def main():
++    ok = True
++    D, E14, E7, R42, R43 = (FusionSpec(), FusionSpec("early", 14), FusionSpec("early", 7), FusionSpec("random", 14, 42),
++                            FusionSpec("random", 14, 43))
++
++    print("1. same_pattern")
++    ok &= check("dense == dense whatever the parameters", same_pattern(D, FusionSpec("dense", 7, 1)))
++    ok &= check("early 14 == early 14 with another seed", same_pattern(E14, FusionSpec("early", 14, 7)))
++    ok &= check("early 14 != early 7", not same_pattern(E14, E7))
++    ok &= check("random 42 == random 42 with other layers", same_pattern(R42, FusionSpec("random", 3, 42)))
++    ok &= check("random 42 != random 43", not same_pattern(R42, R43))
++    ok &= check("early != random", not same_pattern(E14, R42))
++
++    with tempfile.TemporaryDirectory() as tmp:
++        print("2. resolve_eval_spec without a record")
++        norec = write_config(os.path.join(tmp, "norec"), {})
++        ok &= check("no record -> fusion_fields_of is None", fusion_fields_of(norec) is None)
++        ok &= check("auto -> dense / default", resolve_eval_spec(None, norec) == (D, "default"))
++        ok &= check("explicit early 14 honoured", resolve_eval_spec(E14, norec) == (E14, "flags"))
++        ok &= check("missing config.json -> dense", resolve_eval_spec(None, os.path.join(tmp, "nothing")) == (D, "default"))
++        legacy = write_config(os.path.join(tmp, "legacy_deploy"), {"backbone_num_layers": 14})
++        ok &= check("pre-record deployment: auto -> dense", resolve_eval_spec(None, legacy)[0] == D)
++        ok &= check("pre-record deployment: early 14 accepted", resolve_eval_spec(E14, legacy)[0] == E14)
++        ok &= check("pre-record deployment: random refused", raises(lambda: resolve_eval_spec(R42, legacy)))
++        ok &= check("pre-record deployment: early 7 refused", raises(lambda: resolve_eval_spec(E7, legacy)))
++
++        print("3. resolve_eval_spec with a record")
++        rec = write_config(os.path.join(tmp, "rec"), {"fusion": "early", "fusion_layers": 14, "random_seed": 42})
++        ok &= check("auto -> the record", resolve_eval_spec(None, rec) == (E14, "checkpoint"))
++        ok &= check("same explicit pattern accepted, record returned",
++                    resolve_eval_spec(FusionSpec("early", 14, 7), rec) == (E14, "flags"))
++        ok &= check("explicit dense refused", raises(lambda: resolve_eval_spec(D, rec), contains=("records", "early", "dense")))
++        ok &= check("explicit random refused", raises(lambda: resolve_eval_spec(R42, rec)))
++        ok &= check("explicit early 7 refused", raises(lambda: resolve_eval_spec(E7, rec)))
++        recr = write_config(os.path.join(tmp, "rec_random"), {"fusion": "random", "random_seed": 7})
++        ok &= check("random record -> random 7 (layers default)", resolve_eval_spec(None, recr) == (FusionSpec("random", 14, 7), "checkpoint"))
++        typo = write_config(os.path.join(tmp, "typo"), {"fusion": "ealry"})
++        ok &= check("typo in the record names the file", raises(lambda: resolve_eval_spec(None, typo), contains=("typo",)))
++
++        print("4. deployment checkpoints with a record")
++        dep = write_config(os.path.join(tmp, "dep"), {"backbone_num_layers": 14, "fusion": "early", "fusion_layers": 14})
++        ok &= check("auto -> early 14", resolve_eval_spec(None, dep) == (E14, "checkpoint"))
++        ok &= check("early 14 accepted", resolve_eval_spec(E14, dep) == (E14, "flags"))
++        ok &= check("dense refused (the record is the truth)", raises(lambda: resolve_eval_spec(D, dep)))
++        ok &= check("random refused", raises(lambda: resolve_eval_spec(R42, dep)))
++        badrec = write_config(os.path.join(tmp, "dep_bad"), {"backbone_num_layers": 14, "fusion": "random"})
++        ok &= check("random record on a truncated checkpoint refused", raises(lambda: resolve_eval_spec(None, badrec)))
++        ok &= check("check_spec_for_checkpoint depth", check_spec_for_checkpoint(E14, dep) == 14)
++
++        print("5. QwenA1Config validation and round trip")
++        ok &= check("random + backbone 14 refused", raises(lambda: QwenA1Config(fusion="random", backbone_num_layers=14)))
++        ok &= check("early 10 + backbone 14 refused", raises(lambda: QwenA1Config(fusion="early", fusion_layers=10, backbone_num_layers=14)))
++        ok &= check("early 14 + backbone 14 ok", QwenA1Config(fusion="early", fusion_layers=14, backbone_num_layers=14).fusion == "early")
++        ok &= check("backbone 14 with defaults (legacy) ok", QwenA1Config(backbone_num_layers=14).fusion == "dense")
++        ok &= check("unknown mode refused", raises(lambda: QwenA1Config(fusion="layercut")))
++        ok &= check("negative fusion_layers refused", raises(lambda: QwenA1Config(fusion_layers=-1)))
++        c = QwenA1Config()
++        c.fusion = "random"
++        c.backbone_num_layers = 14
++        ok &= check("validate_fusion after assignment refuses", raises(c.validate_fusion))
++        save_dir = os.path.join(tmp, "roundtrip")
++        os.makedirs(save_dir)
++        QwenA1Config(fusion="early", fusion_layers=14, random_seed=5)._save_pretrained(__import__("pathlib").Path(save_dir))
++        loaded = PreTrainedConfig.from_pretrained(save_dir)
++        ok &= check("save / load keeps the record", (loaded.fusion, loaded.fusion_layers, loaded.random_seed) == ("early", 14, 5))
++        ok &= check("raw file carries the keys", fusion_fields_of(save_dir) == FusionSpec("early", 14, 5))
++        old = PreTrainedConfig.from_pretrained(norec)
++        ok &= check("config.json without the fields loads with the defaults", (old.fusion, old.fusion_layers, old.random_seed) == ("dense", 14, 42))
++
++        print("6. apply_fusion_args (trainer)")
++        spec_mod = importlib.util.spec_from_file_location(
++            "train_wrapper", os.path.join(ROOT, "src", "lerobot", "scripts", "lerobot_train_with_fusion_mask.py"))
++        wrapper = importlib.util.module_from_spec(spec_mod)
++        spec_mod.loader.exec_module(wrapper)
++        logs = []
++        log = logs.append
++
++        def fa(fusion="auto", layers=None, seed=None):
++            return argparse.Namespace(fusion=fusion, fusion_layers=layers, random_seed=seed)
++
++        def cfg_with(pretrained_path=None, resume=False, **policy_kwargs):
++            pol = QwenA1Config(**policy_kwargs)
++            pol.pretrained_path = pretrained_path
++            return types.SimpleNamespace(policy=pol, resume=resume)
++
++        parsed = wrapper.parse_fusion_args(["--fusion", "early", "--fusion_layers", "7", "--steps", "10"])
++        ok &= check("parse_fusion_args takes its flags and leaves the rest", (parsed.fusion, parsed.fusion_layers, parsed.random_seed) == ("early", 7, None))
++        parsed = wrapper.parse_fusion_args(["--steps", "10"])
++        ok &= check("parse_fusion_args default auto / None", (parsed.fusion, parsed.fusion_layers, parsed.random_seed) == ("auto", None, None))
++
++        cfg = cfg_with(norec)
++        s = wrapper.apply_fusion_args(cfg, fa("early"), log=log, argv=[])
++        ok &= check("explicit early without layers -> 14, written into cfg.policy",
++                    s == E14 and (cfg.policy.fusion, cfg.policy.fusion_layers, cfg.policy.random_seed) == ("early", 14, 42))
++        cfg = cfg_with(norec)
++        s = wrapper.apply_fusion_args(cfg, fa("dense", seed=7), log=log, argv=[])
++        ok &= check("dense ignores --random_seed (noted), record dense/14/42", s == D and cfg.policy.random_seed == 42 and any("not used" in m for m in logs))
++        cfg = cfg_with(recr)
++        s = wrapper.apply_fusion_args(cfg, fa(), log=log, argv=[])
++        ok &= check("auto inherits the init record (random 7)", s == FusionSpec("random", 14, 7) and cfg.policy.random_seed == 7)
++        cfg = cfg_with(recr)
++        s = wrapper.apply_fusion_args(cfg, fa("early", layers=14), log=log, argv=[])
++        ok &= check("explicit early wins over the init's random record (new run), logged",
++                    s == E14 and any("this run trains under" in m for m in logs))
++        cfg = cfg_with(norec)
++        s = wrapper.apply_fusion_args(cfg, fa(), log=log, argv=[])
++        ok &= check("auto with a record-less init -> dense", s == D)
++        cfg = cfg_with(None)
++        s = wrapper.apply_fusion_args(cfg, fa("random", seed=3), log=log, argv=[])
++        ok &= check("no init checkpoint: explicit random 3", s == FusionSpec("random", 14, 3))
++        ok &= check("--policy.fusion override refused",
++                    raises(lambda: wrapper.apply_fusion_args(cfg_with(norec), fa("early"), log=log, argv=["--policy.fusion=early"])))
++        ok &= check("--fusion_layers under auto refused",
++                    raises(lambda: wrapper.apply_fusion_args(cfg_with(norec), fa(layers=10), log=log, argv=[])))
++        cfg = cfg_with(rec, resume=True)
++        s = wrapper.apply_fusion_args(cfg, fa(), log=log, argv=[])
++        ok &= check("resume + auto -> the record", s == E14)
++        cfg = cfg_with(rec, resume=True)
++        s = wrapper.apply_fusion_args(cfg, fa("early", layers=14), log=log, argv=[])
++        ok &= check("resume + same explicit pattern ok", s == E14)
++        ok &= check("resume + different explicit pattern refused",
++                    raises(lambda: wrapper.apply_fusion_args(cfg_with(rec, resume=True), fa("random"), log=log, argv=[]), contains=("resume mismatch",)))
++        ok &= check("resume of a record-less run under auto refused",
++                    raises(lambda: wrapper.apply_fusion_args(cfg_with(norec, resume=True), fa(), log=log, argv=[]), contains=("no fusion record",)))
++        cfg = cfg_with(norec, resume=True)
++        s = wrapper.apply_fusion_args(cfg, fa("early"), log=log, argv=[])
++        ok &= check("resume of a record-less run with explicit --fusion recorded from now on", s == E14 and cfg.policy.fusion == "early")
++        ok &= check("non-qwena1 policy refused",
++                    raises(lambda: wrapper.apply_fusion_args(types.SimpleNamespace(policy=object(), resume=False), fa(), log=log, argv=[])))
++
++        print("7. QwenA1Policy._check_fusion_record")
++        from lerobot.policies.InternVLA_A1_3B.modeling_internvla_a1 import QwenA1Policy
++        stub = types.SimpleNamespace(config=QwenA1Config(fusion="early", fusion_layers=14))
++        ok &= check("sparse record without a mask refused", raises(lambda: QwenA1Policy._check_fusion_record(stub), RuntimeError, ("no", "lerobot_train_with_fusion_mask")) or
++                    raises(lambda: QwenA1Policy._check_fusion_record(stub), RuntimeError))
++        stub._fusion_training_spec = FusionSpec("early", 7)
++        ok &= check("sparse record with another mask refused", raises(lambda: QwenA1Policy._check_fusion_record(stub), RuntimeError))
++        stub._fusion_training_spec = FusionSpec("early", 14, 99)
++        QwenA1Policy._check_fusion_record(stub)
++        ok &= check("matching mask passes", True)
++        QwenA1Policy._check_fusion_record(types.SimpleNamespace(config=QwenA1Config()))
++        ok &= check("dense record never checks", True)
++
++    print("\nfusion_metadata", "PASS" if ok else "FAIL")
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tests/test_truncate_checkpoint.py b/tests/test_truncate_checkpoint.py
 --- a/tests/test_truncate_checkpoint.py	1969-12-31 16:00:00
-+++ b/tests/test_truncate_checkpoint.py	2026-11-30 22:58:15
-@@ -0,0 +1,122 @@
++++ b/tests/test_truncate_checkpoint.py	2026-12-01 16:37:35
+@@ -0,0 +1,145 @@
 +"""Checks for deploy/truncate_checkpoint.py (pure Python, no torch needed; a synthetic checkpoint is built in a temp dir).
 +
 +    python tests/test_truncate_checkpoint.py
 +
 +  1. Und/Gen layers >= N are removed, every other tensor is kept byte for byte with its dtype and shape, data offsets
 +     stay contiguous and the file size matches the header.
-+  2. config.json gets backbone_num_layers = N; stats.json is copied, train_config.json (local paths of the training run) is not.
++  2. config.json gets backbone_num_layers = N and the fusion record early / N; stats.json is copied, train_config.json
++     (local paths of the training run) is not.
 +  3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
++  4. A source recording early / N is accepted and its record kept; a source recording early / another N, random or dense
++     is refused (also under --dry-run).
 +"""
 +import json
 +import struct
@@ -5779,7 +6352,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +DEPTH = 4
 +
 +
-+def synthetic_checkpoint(root: Path) -> dict:
++def synthetic_checkpoint(root: Path, config: dict | None = None) -> dict:
 +    """model.safetensors with 4-layer Und/Gen/Act towers plus a few non-layer tensors; returns key -> bytes."""
 +    tensors = {}
 +    rng_state = 1
@@ -5811,7 +6384,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        f.write(hb)
 +        for k in order:
 +            f.write(tensors[k][2])
-+    (root / "config.json").write_text(json.dumps({"type": "qwena1", "chunk_size": 50}))
++    (root / "config.json").write_text(json.dumps(config or {"type": "qwena1", "chunk_size": 50}))
 +    (root / "stats.json").write_text("{}")
 +    (root / "train_config.json").write_text("{}")
 +    return {k: v[2] for k, v in tensors.items()}
@@ -5863,8 +6436,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +
 +        cfg = json.loads((dst / "config.json").read_text())
 +        assert cfg["backbone_num_layers"] == N and cfg["type"] == "qwena1", cfg
++        assert (cfg["fusion"], cfg["fusion_layers"], cfg["random_seed"]) == ("early", N, 42), cfg
 +        assert (dst / "stats.json").exists() and not (dst / "train_config.json").exists()
-+        print(f"2. config.json backbone_num_layers={N}, stats.json copied, train_config.json skipped ✓")
++        print(f"2. config.json backbone_num_layers={N} + record fusion=early fusion_layers={N}, stats.json copied, train_config.json skipped ✓")
 +
 +        run([dst, tmp / "again", "--layers", 1], expect_ok=False)          # already truncated
 +        run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)        # N == depth
@@ -5872,6 +6446,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/te
 +        r = run([src, tmp / "dry", "--layers", N, "--dry-run"])
 +        assert "[plan]" in r.stdout and not (tmp / "dry").exists()
 +        print("3. refuses an already-truncated checkpoint and N outside [1, depth-1]; --dry-run writes nothing ✓")
++
++        def source_with(record, name):
++            d = tmp / name
++            d.mkdir()
++            synthetic_checkpoint(d, {"type": "qwena1", "chunk_size": 50, **record})
++            return d
++        ok_src = source_with({"fusion": "early", "fusion_layers": N, "random_seed": 7}, "rec_ok")
++        r = run([ok_src, tmp / "rec_ok_out", "--layers", N])
++        assert f"records early-layer fusion with N = {N}" in r.stdout, r.stdout
++        cfg = json.loads((tmp / "rec_ok_out" / "config.json").read_text())
++        assert (cfg["fusion"], cfg["fusion_layers"], cfg["random_seed"], cfg["backbone_num_layers"]) == ("early", N, 7, N), cfg
++        for record, name in (({"fusion": "early", "fusion_layers": N + 1}, "rec_otherN"),
++                             ({"fusion": "random", "random_seed": 42}, "rec_random"),
++                             ({"fusion": "dense"}, "rec_dense")):
++            bad = source_with(record, name)
++            run([bad, tmp / f"{name}_out", "--layers", N], expect_ok=False)
++            run([bad, tmp / f"{name}_dry", "--layers", N, "--dry-run"], expect_ok=False)
++            assert not (tmp / f"{name}_out").exists() and not (tmp / f"{name}_dry").exists()
++        print(f"4. a source recording early/{N} is accepted and kept; early/{N + 1}, random and dense sources are refused (also --dry-run) ✓")
 +    print("all checks passed")
 +
 +

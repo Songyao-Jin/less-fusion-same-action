@@ -184,6 +184,16 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
 
+        # The fusion pattern this run trains under, so the checkpoint carries it (read back by
+        # policy_config.create_trained_policy; PI05_FUSION* become optional at serving time).
+        from openpi.models_pytorch import fusion_mask as _fusion_mask
+
+        _fusion_mask.write_fusion_json(
+            tmp_ckpt_dir, _fusion_mask.get_spec(),
+            note="expert-connectivity mask of the Action expert, applied at forward time; written by scripts/train_pytorch.py, "
+                 "read by openpi.policies.policy_config.create_trained_policy (PI05_FUSION* optional, must agree)",
+        )
+
         # save norm stats
         norm_stats = data_config.norm_stats
         if norm_stats is not None:
@@ -718,10 +728,16 @@ def train_loop(config: _config.TrainConfig):
 def main():
     init_logging()
     config = _config.cli()
-    # Fail fast on a mistyped PI05_FUSION* variable (the mask is otherwise first read at the first forward pass).
+    # The fusion pattern of this run: an explicit PI05_FUSION* wins; otherwise the fusion.json of the resumed checkpoint
+    # or of the init checkpoint (pytorch_weight_path) is inherited; otherwise dense. Fails fast on a mistyped variable
+    # (the mask is otherwise first read at the first forward pass). Every checkpoint records the pattern (save_checkpoint).
     from openpi.models_pytorch import fusion_mask as _fusion_mask
 
-    _fusion_mask.get_spec()
+    resume_dir = None
+    if config.resume and config.checkpoint_dir.exists():
+        step = get_latest_checkpoint_step(config.checkpoint_dir)
+        resume_dir = config.checkpoint_dir / str(step) if step is not None else None
+    _fusion_mask.resolve_train_spec(resume_dir=resume_dir, init_dir=config.pytorch_weight_path)
     if os.environ.get("OPENPI_AMP", "0") == "1":
         # fp32 master weights + bf16 autocast (see train_loop). The default pure-bf16 params silently freeze every
         # element whose bf16 half-ULP exceeds the Adam step: at lr 2.5e-5 that is |w| >~ 0.008, i.e. ~86% of the

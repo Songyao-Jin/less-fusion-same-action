@@ -19,8 +19,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-12-01 14:36:40
-@@ -1,201 +1,132 @@
++++ b/README.md	2026-12-01 16:50:28
+@@ -1,201 +1,144 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
@@ -72,16 +72,16 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -## Overview
 +| Where | What |
 +|---|---|
-+| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
++| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random / cross-only random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation; the checkpoint's fusion record (`fusion.json`: write, read, resolve against the flags) |
 +| `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
-+| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
++| `train/train.py` | `--fusion / --fusion_layers / --random_seed` (default `auto`: the record of the checkpoint the run starts from), the pattern written to every checkpoint's `pytorch_model/fusion.json`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
 +| `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
 +| `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random,_random_cross}.yaml` | The paper's arms (and the cross-only random control of Appendix F.2) |
 +| `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
-+| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
++| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask read from the checkpoint's `fusion.json` (`paths_config.yml` can pin it explicitly); T5 can stay on the CPU |
 +| `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
 +| `scripts/less_fusion/` | Training launchers for the paper's arms |
-+| `train/test_fusion_mask.py` | Mask unit tests (two pinned reference masks) |
++| `train/test_fusion_mask.py` | Mask unit tests (four pinned reference masks: random and cross-only random, seeds 42 and 7) and the fusion-record helpers |
  
 -**Motus** is a **unified latent action world model** that leverages existing pretrained models and rich, sharable motion information. Motus introduces a **Mixture-of-Transformers (MoT)** architecture to integrate three experts (understanding, action, and video generation) and adopts a **UniDiffuser-style scheduler** to enable flexible switching between different modeling modes (World Models, Vision-Language-Action Models, Inverse Dynamics Models, Video Generation Models, and Video-Action Joint Prediction Models). Motus further leverages **optical flow** to learn **latent actions** and adopts a **three-phase training pipeline** and **six-layer data pyramid**, thereby extracting pixel-level "delta action" and enabling large-scale action pretraining.
 +## Fusion patterns: paper ↔ code
@@ -101,17 +101,22 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -- **87.02%** average success rate (+15% over X-VLA, +45% over π₀.₅)
 +| Paper | Flags | Removed blocks |
 +|---|---|---|
-+| Dense | `--fusion dense` (default) | none |
++| Dense | `--fusion dense` (what a run inherits when its init checkpoint has no record) | none |
 +| Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the 6 cross-expert blocks of layers N–29 |
 +| Early-half fusion (N = 15, the paper's setting) | `--fusion early --fusion_layers 15` | the same blocks of layers 15–29 (90 blocks) |
 +| Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
 +| Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
  
 -## Updates
-+The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
-+through `paths_config.yml`, `inference/libero/inference_libero_eval.py` through `--args.fusion ...`). The mask lives
-+in the forward pass, not in the checkpoint: evaluate a checkpoint with the settings it was trained with. A different
-+seed is a different random mask.
++The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern**: the trainer
++writes `fusion.json` next to the weights (`checkpoint_step_N/pytorch_model/fusion.json`) and both evaluators
++(`inference/robotwin/Motus/inference_runner.py` through `paths_config.yml`, `inference/libero/inference_libero_eval.py`
++through `--args.fusion`) read it by default (`auto`). Explicit evaluation flags are optional and are checked against the
++record: a different pattern is refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is
++evaluated as before: under the flags given, dense by default. With no `--fusion`, training inherits the record of the
++checkpoint it starts from (`finetune.checkpoint_path`), dense if none; an explicit `--fusion` wins when a new run starts
++from an init checkpoint and must agree with the record of a resumed checkpoint (`resume.checkpoint_path`). The mask
++itself lives in the forward pass. A different seed is a different random mask.
  
 -- [2025-12-16] **Initial release of Motus with pretrained checkpoints and training code.**
 -- [2025-12-20] **Simple RoboTwin inference**
@@ -144,8 +149,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
 +`configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
 +optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
-+which is the directory the evaluators and `finetune.checkpoint_path` take. The configs assume 8 GPUs; on fewer GPUs
-+raise `gradient_accumulation_steps` to keep the effective batch at 256.
++which is the directory the evaluators and `finetune.checkpoint_path` take; it holds the DeepSpeed model states and
++`fusion.json`, the run's fusion pattern. The configs assume 8 GPUs; on fewer GPUs raise `gradient_accumulation_steps`
++to keep the effective batch at 256.
  
 -```bash
 -# Clone the repository
@@ -225,8 +231,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +[`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
 +set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run. The cross-only
 +random arm of Table 22 is released as
-+[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross)
-+(evaluate it with `--args.fusion random_cross --args.random_seed 42`).
++[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross).
++Both repos carry `pytorch_model/fusion.json`, so the evaluators pick the pattern up themselves
++(`--args.fusion random_cross --args.random_seed 42` is accepted as the same thing).
  
 -## Data Format
 +## Evaluation
@@ -242,8 +249,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -- **RoboTwin 2.0**: Simulation data with clean/randomized splits
 -- **Real-World**: AC-One, Aloha-Agilex-2 robot data
 +Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
-+`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
-+`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
++`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths
++(`t5_device: cpu` keeps ~11 GB of GPU memory free). The `fusion*` fields default to `auto`, the pattern recorded in the
++checkpoint's `fusion.json`; a checkpoint without the record (the upstream `Motus_robotwin2`, older runs) takes them as
++given, dense by default. Then, from this directory:
  
 -**Data Conversion Tools:**
 -- [RoboTwin Dataset Converter](data/robotwin2/robotwin_data_convert/README.md)
@@ -307,17 +316,20 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -}
 +```bash
 +MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new \
-+    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"
++    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag>
  ```
  
 -Thank you!
-+`--extra-args` carries the arm's pattern: `--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`
-+or `--args.fusion random_cross --args.random_seed 42`; omit it for a dense checkpoint.
++The evaluator reads the arm's pattern from the checkpoint's `fusion.json`. `--extra-args` may still carry it
++explicitly (`--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`,
++`--args.fusion random_cross --args.random_seed 42`), which is checked against the record; a checkpoint written before the
++record existed needs it.
  
 +## Tests
 +
-+`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
-+mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
++`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random and
++cross-only random mask construction (four pinned reference masks), NaN safety, the `fusion.json` record (round trip,
++lookup, resolution against the flags), and that the evaluation copy of the module is identical.
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README_upstream.md b/README_upstream.md
 --- a/README_upstream.md	1969-12-31 16:00:00
 +++ b/README_upstream.md	2026-11-30 03:04:06
@@ -767,13 +779,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +  checkpoint_path: "pretrained_models/Motus"   # released Stage-2 Motus checkpoint; the action input encoder / decoder are re-initialised for LIBERO
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_early.yaml b/configs/libero_early.yaml
 --- a/configs/libero_early.yaml	1969-12-31 16:00:00
-+++ b/configs/libero_early.yaml	2026-11-30 15:36:14
++++ b/configs/libero_early.yaml	2026-12-01 16:50:28
 @@ -0,0 +1,104 @@
 +# Motus x LIBERO, early-layer fusion arm (Less Fusion, Same Action).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
 +# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 +# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
-+# The mask is selected at launch: --fusion early --fusion_layers 15.
++# The mask is selected at launch: --fusion early --fusion_layers 15. The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 +
 +common:
 +  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
@@ -875,13 +887,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_random.yaml b/configs/libero_random.yaml
 --- a/configs/libero_random.yaml	1969-12-31 16:00:00
-+++ b/configs/libero_random.yaml	2026-11-30 15:36:14
++++ b/configs/libero_random.yaml	2026-12-01 16:50:28
 @@ -0,0 +1,104 @@
 +# Motus x LIBERO, random sparsification arm (Less Fusion, Same Action).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
 +# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 +# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
-+# The mask is selected at launch: --fusion random --random_seed <seed>.
++# The mask is selected at launch: --fusion random --random_seed <seed>. The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 +
 +common:
 +  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
@@ -983,13 +995,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/libero_random_cross.yaml b/configs/libero_random_cross.yaml
 --- a/configs/libero_random_cross.yaml	1969-12-31 16:00:00
-+++ b/configs/libero_random_cross.yaml	2026-12-01 14:34:53
++++ b/configs/libero_random_cross.yaml	2026-12-01 16:50:28
 @@ -0,0 +1,104 @@
 +# Motus x LIBERO, cross-only random sparsification arm (Less Fusion, Same Action, Appendix F.2).
 +# Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
 +# prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 +# 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
-+# The mask is selected at launch: --fusion random_cross --random_seed <seed>.
++# The mask is selected at launch: --fusion random_cross --random_seed <seed>. The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 +
 +common:
 +  action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)
@@ -1091,12 +1103,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/robotwin_early.yaml b/configs/robotwin_early.yaml
 --- a/configs/robotwin_early.yaml	1969-12-31 16:00:00
-+++ b/configs/robotwin_early.yaml	2026-11-30 15:36:14
++++ b/configs/robotwin_early.yaml	2026-12-01 16:50:28
 @@ -0,0 +1,174 @@
 +# Motus x RoboTwin 2.0, early-layer fusion arm (Less Fusion, Same Action).
 +# Same recipe as the released Stage-3 checkpoint's fine-tuning: 40k optimizer updates, effective batch 256
 +# (8 GPUs x micro-batch 4 x 8 accumulation), lr 5e-5 near-constant, warm-up 200. The mask is selected at launch:
-+# --fusion early --fusion_layers 15. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh).
++# --fusion early --fusion_layers 15. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh). The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 +
 +common:
 +  # Robot dimensions
@@ -1269,12 +1281,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/co
 +  filter_action_io: false
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/configs/robotwin_random.yaml b/configs/robotwin_random.yaml
 --- a/configs/robotwin_random.yaml	1969-12-31 16:00:00
-+++ b/configs/robotwin_random.yaml	2026-11-30 15:36:14
++++ b/configs/robotwin_random.yaml	2026-12-01 16:50:28
 @@ -0,0 +1,174 @@
 +# Motus x RoboTwin 2.0, random sparsification arm (Less Fusion, Same Action).
 +# Same recipe as the released Stage-3 checkpoint's fine-tuning: 40k optimizer updates, effective batch 256
 +# (8 GPUs x micro-batch 4 x 8 accumulation), lr 5e-5 near-constant, warm-up 200. The mask is selected at launch:
-+# --fusion random --random_seed <seed>. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh).
++# --fusion random --random_seed <seed>. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh). The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 +
 +common:
 +  # Robot dimensions
@@ -2472,8 +2484,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/eval_pool_libero.sh b/inference/libero/eval_pool_libero.sh
 --- a/inference/libero/eval_pool_libero.sh	1969-12-31 16:00:00
-+++ b/inference/libero/eval_pool_libero.sh	2026-11-29 23:50:49
-@@ -0,0 +1,136 @@
++++ b/inference/libero/eval_pool_libero.sh	2026-12-01 16:48:56
+@@ -0,0 +1,138 @@
 +#!/usr/bin/env bash
 +# eval_pool_libero.sh -- multi-GPU pool for Motus LIBERO eval (one worker per GPU).
 +#
@@ -2490,6 +2502,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +#
 +# Env: MOTUS_LIBERO_ENV (required: the Python env with LIBERO + the Motus deps), MOTUS_ROOT (repo),
 +#      WAN_PATH / VLM_PATH (default <repo>/pretrained_models/...), CONFIG (default configs/libero.yaml).
++# Fusion pattern: the evaluator reads the checkpoint's pytorch_model/fusion.json (--args.fusion auto, its default);
++# explicit flags in --extra-args ("--args.fusion early --args.fusion_layers 15") are optional and must agree with it.
 +set -euo pipefail
 +
 +SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2612,8 +2626,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "PARENT=${RUN_DIR}"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/libero/inference_libero_eval.py b/inference/libero/inference_libero_eval.py
 --- a/inference/libero/inference_libero_eval.py	1969-12-31 16:00:00
-+++ b/inference/libero/inference_libero_eval.py	2026-12-01 14:34:53
-@@ -0,0 +1,422 @@
++++ b/inference/libero/inference_libero_eval.py	2026-12-01 16:48:56
+@@ -0,0 +1,426 @@
 +#!/usr/bin/env python
 +"""LIBERO evaluation for Motus (in-process; the same protocol as the InternVLA-A1 evaluator of this repository).
 +
@@ -2646,6 +2660,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +from dataclasses import dataclass
 +from datetime import datetime
 +from pathlib import Path
++from typing import Optional
 +
 +import imageio
 +import numpy as np
@@ -2707,12 +2722,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    max_steps_override: int = 0
 +    camera_size: int = 256
 +    gripper_rule: str = "signed"             # signed | none
-+    # ---- expert-connectivity sparsification (MUST reproduce the mask the checkpoint trained with) ----
-+    # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged
-+    # model and the comparison is void. The mask is applied at forward time, not stored in the weights.
-+    fusion: str = "dense"                    # dense | early | random | random_cross
-+    fusion_layers: int = 15                  # early: layers >= fusion_layers keep only within-expert attention
-+    random_seed: int = 42                    # random: seed of the mask
++    # ---- expert-connectivity sparsification: the pattern the checkpoint was trained with ----
++    # A sparse checkpoint evaluated without its mask is a DIFFERENT model: it scores like a damaged model and the
++    # comparison is void. The checkpoint carries its pattern (pytorch_model/fusion.json, written by train/train.py):
++    # auto reads it (dense for a checkpoint without the record); an explicit mode is optional and must agree with it.
++    fusion: str = "auto"                     # auto | dense | early | random | random_cross
++    fusion_layers: Optional[int] = None      # early: layers >= fusion_layers keep only within-expert attention (record or 15)
++    random_seed: Optional[int] = None        # random / random_cross: seed of the mask (record or 42)
 +    # ---- misc ----
 +    save_videos: bool = True
 +    save_pred_frames: int = 0                # >0: dump the first N predicted-video grids per task (debug)
@@ -2744,19 +2760,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +
 +def install_fusion(policy, args) -> dict:
-+    """Install on the eval model the SAME expert-connectivity mask the run trained with.
++    """Install on the eval model the expert-connectivity mask the checkpoint was trained with.
 +
-+    No-op (and prints "Fusion: dense") for --args.fusion dense, so dense evaluation is unchanged.
-+    Returns the run_meta fields.
++    The pattern comes from the checkpoint's fusion.json by default (--args.fusion auto); explicit flags are optional
++    and must agree with it; a checkpoint without the record takes the flags as given, dense by default. Dense is a
++    no-op (prints "Fusion: dense"), so dense evaluation is unchanged. Returns the run_meta fields.
 +    """
-+    if args.fusion == "dense":
-+        print("Fusion: dense (native connectivity, no mask)")
-+        return {"fusion": "dense"}
-+
 +    # fusion_mask.py: the eval copy under inference/robotwin/Motus/ is first on sys.path
 +    # (motus_libero_policy put it there); it is byte-identical to train/fusion_mask.py.
 +    import fusion_mask
-+    from fusion_mask import install_fusion_mask, layout_from_config
++    from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
++
++    mode, layers, seed, source = resolve_fusion(args.fusion, args.fusion_layers, args.random_seed, args.ckpt_path)
++    if mode == "dense":
++        print(f"Fusion: dense (native connectivity, no mask; {source})")
++        return {"fusion": "dense", "fusion_source": source}
 +
 +    flog = logging.getLogger("fusion_mask")   # the mask report is logger.info
 +    flog.setLevel(logging.INFO)
@@ -2767,14 +2785,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    flog.propagate = False
 +
 +    L_v, L_a = layout_from_config(policy.config_dict["common"])
-+    install_fusion_mask(policy.model, mode=args.fusion, fusion_layers=args.fusion_layers,
-+                        random_seed=args.random_seed, L_v=L_v, L_a=L_a, is_main_process=True)
++    install_fusion_mask(policy.model, mode=mode, fusion_layers=layers, random_seed=seed, L_v=L_v, L_a=L_a, is_main_process=True)
 +    # attention.py reads MOTUS_FUSION_MASK lazily at call time: setting it here (after the model is
 +    # built) still routes the trimodal joint self-attention to the eager path.
 +    os.environ["MOTUS_FUSION_MASK"] = "1"
-+    desc = f"early(fusion_layers={args.fusion_layers})" if args.fusion == "early" else f"{args.fusion}(seed={args.random_seed})"
-+    print(f"Fusion: {desc}  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
-+    return {"fusion": args.fusion, "fusion_layers": args.fusion_layers, "random_seed": args.random_seed,
++    print(f"Fusion: {describe_fusion(mode, layers, seed)} ({source})  L_v={L_v} L_a={L_a}  module={fusion_mask.__file__}")
++    return {"fusion": mode, "fusion_layers": layers, "random_seed": seed, "fusion_source": source,
 +            "fusion_L_v": L_v, "fusion_L_a": L_a}
 +
 +
@@ -2964,6 +2980,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    print("=" * 80)
 +    print(f"Loading Motus from {args.ckpt_path}")
 +    from motus_libero_policy import MotusLiberoPolicy  # after sys.path setup
++    from fusion_mask import resolve_fusion
++    resolve_fusion(args.fusion, args.fusion_layers, args.random_seed, args.ckpt_path)   # a record / flag conflict fails before the slow load
 +
 +    policy = MotusLiberoPolicy(
 +        checkpoint_path=args.ckpt_path, config_path=args.config_path, wan_path=args.wan_path, vlm_path=args.vlm_path,
@@ -3586,8 +3604,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
          first_frame_pil = self._tensor_to_pil_image(current_frame.squeeze(0).cpu())
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/eval_pool_v2.sh b/inference/robotwin/Motus/eval_pool_v2.sh
 --- a/inference/robotwin/Motus/eval_pool_v2.sh	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-11-30 15:36:14
-@@ -0,0 +1,449 @@
++++ b/inference/robotwin/Motus/eval_pool_v2.sh	2026-12-01 16:48:56
+@@ -0,0 +1,453 @@
 +#!/bin/bash
 +# eval_pool_v2.sh — Motus pool-mode RoboTwin eval scheduler.
 +#
@@ -3692,8 +3710,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +TASKS_PER_WORKER=$(yaml_get_from "$RUN_CFG_FILE" tasks_per_worker)
 +TAG=$(yaml_get_from "$RUN_CFG_FILE" tag)
 +
-+# Expert-connectivity mask at eval (must match the checkpoint's training; see train/fusion_mask.py). Read from the
-+# run snapshot like the other run-level settings, so a resume cannot mix masks inside one results.jsonl.
++# Expert-connectivity mask at eval (see train/fusion_mask.py): fusion "auto" (default) reads the checkpoint's
++# pytorch_model/fusion.json; an explicit mode is optional and must agree with it. Read from the run snapshot like the
++# other run-level settings, so a resume cannot mix masks inside one results.jsonl.
 +FUSION=$(yaml_get_from "$RUN_CFG_FILE" fusion)
 +FUSION_LAYERS=$(yaml_get_from "$RUN_CFG_FILE" fusion_layers)
 +RANDOM_SEED=$(yaml_get_from "$RUN_CFG_FILE" random_seed)
@@ -3719,7 +3738,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +TEST_NUM=${TEST_NUM:-100}
 +TASKS_PER_WORKER=${TASKS_PER_WORKER:-4}
 +TAG=${TAG:-}
-+FUSION=${FUSION:-dense}; FUSION_LAYERS=${FUSION_LAYERS:-15}; RANDOM_SEED=${RANDOM_SEED:-42}
++FUSION=${FUSION:-auto}   # fusion_layers / random_seed stay empty unless the yml sets them (the runner then takes the record's values)
 +OUTPUT_ROOT=${OUTPUT_ROOT_CFG:-${POLICY_DIR}/output}
 +POLICY_NAME="Motus"
 +
@@ -3879,7 +3898,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "Test num per task  : $TEST_NUM"
 +echo "Tasks per worker   : $TASKS_PER_WORKER"
 +echo "GPUs               : ${GPU_IDS[*]}"
-+echo "Fusion             : $FUSION (fusion_layers=$FUSION_LAYERS random_seed=$RANDOM_SEED)"
++echo "Fusion             : $FUSION (fusion_layers=${FUSION_LAYERS:-from the checkpoint} random_seed=${RANDOM_SEED:-from the checkpoint})"
 +echo "Output dir         : $OUT_DIR"
 +echo "Pairs total        : $TOTAL_PAIRS"
 +echo "Pairs already done : $DONE_COUNT"
@@ -3942,8 +3961,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    done
 +}
 +
-+# Expert-connectivity mask flags (inference_runner.py installs the mask after loading the policy).
-+FUSION_FLAGS="--fusion $FUSION --fusion_layers $FUSION_LAYERS --random_seed $RANDOM_SEED"
++# Expert-connectivity mask flags (inference_runner.py resolves the pattern against the checkpoint's fusion.json and
++# installs the mask after loading the policy); the numeric flags are passed only when the yml sets them.
++FUSION_FLAGS="--fusion $FUSION"
++[[ -n "$FUSION_LAYERS" ]] && FUSION_FLAGS+=" --fusion_layers $FUSION_LAYERS"
++[[ -n "$RANDOM_SEED" ]] && FUSION_FLAGS+=" --random_seed $RANDOM_SEED"
 +
 +# ============================================================================
 +# Launch batches
@@ -4039,8 +4061,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +echo "[eval_pool_v2] DONE. Output at: $OUT_DIR"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/fusion_mask.py b/inference/robotwin/Motus/fusion_mask.py
 --- a/inference/robotwin/Motus/fusion_mask.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/fusion_mask.py	2026-12-01 14:34:53
-@@ -0,0 +1,326 @@
++++ b/inference/robotwin/Motus/fusion_mask.py	2026-12-01 16:48:56
+@@ -0,0 +1,451 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -4050,8 +4072,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +The mask is a pre-softmax `masked_fill(-inf)` applied by the eager attention path in
 +`bak/wan/modules/attention.py`, which looks for `_attn_score_modifier` on the WanSelfAttention module it is
 +given. `install_fusion_mask` attaches one shared closure to all 30 blocks; per-layer behaviour is routed via
-+`module._layer_idx`. Training and evaluation install the identical closure: the mask is applied at forward time
-+and is NOT stored in the checkpoint, so evaluate with the settings the checkpoint was trained with.
++`module._layer_idx`. Training and evaluation install the identical closure; the mask is applied at forward time.
++
++A checkpoint carries its pattern: train/train.py writes `fusion.json` next to the weights
++(checkpoint_step_N/pytorch_model/fusion.json, `write_fusion_json`) and the evaluators read it by default
++(`--fusion auto`, `resolve_fusion`). Explicit flags are optional and must agree with the record, otherwise loading is
++refused; a checkpoint without the record (the upstream releases, older runs) is evaluated under the flags given, dense
++by default. A new training run started from an init checkpoint inherits its record unless `--fusion` is given
++explicitly (the flags win there: a sparse arm trained from a dense init is the normal recipe); on resume the record
++of the resumed checkpoint is authoritative.
 +
 +Patterns:
 +  early  (fusion_layers=N): the first N layers keep the native connectivity; layers >= N keep only the
@@ -4067,9 +4096,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +from __future__ import annotations
 +
++import json
 +import logging
 +import random
-+from typing import Dict, Tuple
++from pathlib import Path
++from typing import Dict, Optional, Tuple
 +
 +import torch
 +import torch.nn as nn
@@ -4088,6 +4119,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 +
 +MODES = ("dense", "early", "random", "random_cross")
++
++# The checkpoint's fusion record (see the module docstring and `resolve_fusion`).
++FUSION_JSON = "fusion.json"
++FUSION_FORMAT = "less-fusion/fusion-v1"
++DEFAULT_FUSION_LAYERS = 15
++DEFAULT_RANDOM_SEED = 42
 +
 +
 +def layout_from_config(common) -> Tuple[int, int]:
@@ -4343,8 +4380,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +        blk.self_attn._attn_score_modifier = modifier
 +
 +    if is_main_process:
-+        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
-+        logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
++        logger.info(f"[fusion] mode={describe_fusion(mode, fusion_layers, random_seed)} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
 +        log_report(cell_mask)
 +
 +
@@ -4367,10 +4403,121 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +        ]
 +        if any(cell_mask[(L, q, k)] for q in Q_EXPERTS for k in K_MODES):
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
++
++
++# ---------------------------------------------------------------------------
++# Checkpoint metadata: fusion.json next to the weights
++# ---------------------------------------------------------------------------
++
++def describe_fusion(mode: str, fusion_layers=None, random_seed=None) -> str:
++    """One-line description of a pattern, e.g. 'early(fusion_layers=15)', 'random_cross(seed=42)', 'dense'."""
++    if mode == "dense":
++        return "dense"
++    if mode == "early":
++        return f"early(fusion_layers={fusion_layers})"
++    return f"{mode}(seed={random_seed})"
++
++
++def _pattern_key(mode: str, fusion_layers, random_seed):
++    if mode == "dense":
++        return ("dense",)
++    if mode == "early":
++        return ("early", int(fusion_layers))
++    return (mode, int(random_seed))   # random and random_cross are different modes even with the same seed
++
++
++def same_pattern(mode_a, layers_a, seed_a, mode_b, layers_b, seed_b) -> bool:
++    """Same mask: dense ignores both parameters, early compares fusion_layers, random / random_cross compare the seed."""
++    return _pattern_key(mode_a, layers_a, seed_a) == _pattern_key(mode_b, layers_b, seed_b)
++
++
++def fusion_json_path(path) -> Optional[Path]:
++    """The fusion.json of a checkpoint given as its pytorch_model dir, its checkpoint_step_N dir, a weights file or
++    the json itself; None when there is none."""
++    p = Path(path)
++    if p.is_file():
++        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
++        return p if p.is_file() else None
++    for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
++        if cand.is_file():
++            return cand
++    return None
++
++
++def read_fusion_json(path) -> Optional[dict]:
++    """The record of a checkpoint: {"fusion", "fusion_layers", "random_seed", "path"}, or None without a record.
++    A malformed record raises (never a silent dense)."""
++    fp = fusion_json_path(path)
++    if fp is None:
++        return None
++    d = json.loads(fp.read_text())
++    mode = d.get("fusion")
++    if mode not in MODES:
++        raise ValueError(f"{fp}: fusion must be one of {MODES}, got {mode!r}")
++    layers, seed = d.get("fusion_layers"), d.get("random_seed")
++    if mode == "early" and not isinstance(layers, int):
++        raise ValueError(f"{fp}: early-layer fusion needs an integer fusion_layers, got {layers!r}")
++    if mode in ("random", "random_cross") and not isinstance(seed, int):
++        raise ValueError(f"{fp}: {mode} needs an integer random_seed, got {seed!r}")
++    return {"fusion": mode, "fusion_layers": layers, "random_seed": seed, "path": str(fp)}
++
++
++def write_fusion_json(directory, mode: str, fusion_layers=None, random_seed=None, note: str = "") -> Path:
++    """Write <directory>/fusion.json; the parameter a mode does not use is null."""
++    if mode not in MODES:
++        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
++    out = Path(directory) / FUSION_JSON
++    out.write_text(json.dumps({
++        "fusion": mode,
++        "fusion_layers": int(fusion_layers) if mode == "early" else None,
++        "random_seed": int(random_seed) if mode in ("random", "random_cross") else None,
++        "num_layers": NUM_LAYERS,
++        "format": FUSION_FORMAT,
++        "note": note,
++    }, indent=2) + "\n")
++    return out
++
++
++def resolve_fusion(requested_mode: str, fusion_layers, random_seed, ckpt_path, *, on_conflict: str = "error"):
++    """The pattern to use for the checkpoint at `ckpt_path` -> (mode, fusion_layers, random_seed, source).
++
++    requested_mode "auto": the checkpoint's record, dense when it has none (source "fusion.json" / "default").
++    An explicit mode must agree with the record (same_pattern): on_conflict="error" raises (evaluation, resume);
++    on_conflict="override" lets the flags win with a log line (a new run trained from this init).
++    fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
++    """
++    meta = read_fusion_json(ckpt_path) if ckpt_path else None
++
++    def fill(mode, src):
++        layers = fusion_layers if fusion_layers is not None else (
++            src["fusion_layers"] if src is not None and src["fusion_layers"] is not None else DEFAULT_FUSION_LAYERS)
++        seed = random_seed if random_seed is not None else (
++            src["random_seed"] if src is not None and src["random_seed"] is not None else DEFAULT_RANDOM_SEED)
++        return mode, int(layers), int(seed)
++
++    if requested_mode == "auto":
++        if meta is None:
++            return (*fill("dense", None), "default")
++        mode, layers, seed = fill(meta["fusion"], meta)
++        if not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
++            raise ValueError(
++                f"--fusion_layers / --random_seed disagree with {meta['path']} "
++                f"({describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}): drop them or pass the recorded values")
++        return mode, layers, seed, "fusion.json"
++    if requested_mode not in MODES:
++        raise ValueError(f"fusion must be 'auto' or one of {MODES}, got {requested_mode!r}")
++    mode, layers, seed = fill(requested_mode, meta if meta is not None and meta["fusion"] == requested_mode else None)
++    if meta is not None and not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
++        msg = (f"the flags say {describe_fusion(mode, layers, seed)} but {meta['path']} records "
++               f"{describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}")
++        if on_conflict == "error":
++            raise ValueError(msg + ": drop the fusion flags (auto uses the checkpoint's own pattern) or pass the recorded one")
++        logger.info(f"[fusion] {msg}; the flags win (a new run trained from this init)")
++    return mode, layers, seed, "flags"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/inference_runner.py b/inference/robotwin/Motus/inference_runner.py
 --- a/inference/robotwin/Motus/inference_runner.py	1969-12-31 16:00:00
-+++ b/inference/robotwin/Motus/inference_runner.py	2026-12-01 14:34:53
-@@ -0,0 +1,607 @@
++++ b/inference/robotwin/Motus/inference_runner.py	2026-12-01 16:48:56
+@@ -0,0 +1,613 @@
 +"""
 +Multi-pair Motus eval runner.
 +
@@ -4382,8 +4529,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +  - Atomically appends one line to <output_dir>/results.jsonl per task
 +    (success_rate / suc / test_num) so eval_pool_v2.sh's resume mechanism
 +    can skip already-done pairs on restart
-+  - Installs the expert-connectivity mask (--fusion early|random) on the loaded
-+    policy, exactly as training did (the mask is not stored in the checkpoint)
++  - Installs the expert-connectivity mask the checkpoint was trained with on the loaded policy,
++    exactly as training did: the pattern is read from the checkpoint's fusion.json (--fusion auto,
++    the default); explicit --fusion flags are optional and must agree with it
 +
 +Avoids re-loading model per task: critical for 100-task runs where each
 +load is 1-3 minutes (would otherwise be 1-5 hours of pure model loading).
@@ -4398,7 +4546,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +      --vlm-path /path/to/Qwen3-VL-2B-Instruct \\
 +      --test-num 100 \\
 +      --seed 42 \\
-+      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
++      [--fusion auto (default: the checkpoint's fusion.json) | --fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
 +
 +Behaviour:
 +  - Skips any (task_config, task_name) already present in <output_dir>/results.jsonl
@@ -4452,11 +4600,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +                   help="Instruction sampling pool (passed to RoboTwin generate_episode_descriptions). "
 +                        "Matches Motus's deploy_policy.yml default.")
 +    p.add_argument("--policy-name", default="Motus")
-+    # Expert-connectivity sparsification at eval: MUST match what the checkpoint was trained with
-+    # (the mask is applied at forward time, not stored in the weights). Same flags as train/train.py.
-+    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"])
-+    p.add_argument("--fusion_layers", type=int, default=15, help="early: layers >= this keep only within-expert attention")
-+    p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
++    # Expert-connectivity sparsification at eval: the pattern the checkpoint was trained with. auto (default) reads
++    # the checkpoint's fusion.json (dense for a checkpoint without the record); an explicit mode is optional and must
++    # agree with the record. Same flags as train/train.py.
++    p.add_argument("--fusion", type=str, default="auto", choices=["auto", "dense", "early", "random", "random_cross"])
++    p.add_argument("--fusion_layers", type=int, default=None, help="early: layers >= this keep only within-expert attention (record or 15)")
++    p.add_argument("--random_seed", type=int, default=None, help="random / random_cross: seed of the mask (record or 42)")
 +    return p.parse_args()
 +
 +
@@ -4882,6 +5031,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +def main():
 +    args = parse_args()
++    from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
++    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load.
++    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
++        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
++    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
 +    pairs = parse_pairs(args.task_pairs)
 +
 +    output_dir = Path(args.output_dir).resolve()
@@ -4928,14 +5082,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    # ---------------------------- expert-connectivity mask (after model load)
 +    # Same wiring as train/train.py: install on policy.model (the raw Motus instance) and set
 +    # MOTUS_FUSION_MASK so attention.py routes the joint self-attention through the eager path.
-+    if args.fusion != "dense":
-+        from fusion_mask import install_fusion_mask, layout_from_config
++    if fusion_mode != "dense":
 +        L_v, L_a = layout_from_config(policy.config_dict["common"])
-+        install_fusion_mask(policy.model, mode=args.fusion, fusion_layers=args.fusion_layers,
-+                            random_seed=args.random_seed, L_v=L_v, L_a=L_a, is_main_process=True)
++        install_fusion_mask(policy.model, mode=fusion_mode, fusion_layers=fusion_layers,
++                            random_seed=fusion_seed, L_v=L_v, L_a=L_a, is_main_process=True)
 +        os.environ["MOTUS_FUSION_MASK"] = "1"
-+        print(f"[runner] fusion mask installed: {args.fusion} fusion_layers={args.fusion_layers} "
-+              f"random_seed={args.random_seed} L_v={L_v} L_a={L_a}; MOTUS_FUSION_MASK=1")
++        print(f"[runner] fusion mask installed: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source}) "
++              f"L_v={L_v} L_a={L_a}; MOTUS_FUSION_MASK=1")
 +
 +    # Disable the per-inference frame-grid PNG dump (deploy_policy.py:81 hardcodes
 +    # save_images=True). For a 100-task full eval that's ~75 GB of pure debug
@@ -4963,8 +5116,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +        # always append result (even errors, so resume can see them with "error")
 +        append_result(results_jsonl, record)
 +
-+        if i == 0 and args.fusion != "dense" and "error" not in record:
-+            # The mask lives in the forward pass, not in the checkpoint: make sure the hook actually fired.
++        if i == 0 and fusion_mode != "dense" and "error" not in record:
++            # The mask lives in the forward pass: make sure the hook actually fired.
 +            seen = {getattr(b.self_attn, "_observed_L_total", None) for b in policy.model.video_model.wan_model.blocks}
 +            seen.discard(None)
 +            if not seen:
@@ -4980,8 +5133,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +    sys.exit(main())
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/inference/robotwin/Motus/paths_config.yml b/inference/robotwin/Motus/paths_config.yml
 --- a/inference/robotwin/Motus/paths_config.yml	2026-01-05 08:43:59
-+++ b/inference/robotwin/Motus/paths_config.yml	2026-11-29 23:50:49
-@@ -21,4 +21,24 @@
++++ b/inference/robotwin/Motus/paths_config.yml	2026-12-01 16:48:56
+@@ -21,4 +21,25 @@
  # Task configuration
  task_config: "demo_randomized"
  seed: 42
@@ -4991,12 +5144,13 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/in
 +
 +# ============================================================================
 +# Expert-connectivity sparsification (Less Fusion, Same Action)
-+# Must match what the checkpoint was trained with: the mask is applied at
-+# forward time and is not stored in the weights.
++# The checkpoint carries its pattern (pytorch_model/fusion.json, written by
++# train/train.py): "auto" evaluates it, dense for a checkpoint without the
++# record. An explicit mode is optional and must agree with the record.
 +# ============================================================================
-+fusion: "dense"           # dense | early | random
-+fusion_layers: 15         # early: layers >= fusion_layers keep only within-expert attention
-+random_seed: 42           # random: seed of the mask
++fusion: "auto"            # auto | dense | early | random | random_cross
++fusion_layers:            # early: layers >= fusion_layers keep only within-expert attention (empty = the record's value, else 15)
++random_seed:              # random / random_cross: seed of the mask (empty = the record's value, else 42)
 +
 +# ============================================================================
 +# eval_pool_v2.sh - pool scheduler settings
@@ -5167,8 +5321,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/sc
 +    train/train.py --deepspeed configs/zero1.json --config "$CONFIG" --run_name "$RUN" --report_to "${REPORT_TO:-tensorboard}" $FLAGS
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/fusion_mask.py b/train/fusion_mask.py
 --- a/train/fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/fusion_mask.py	2026-12-01 14:34:53
-@@ -0,0 +1,326 @@
++++ b/train/fusion_mask.py	2026-12-01 16:48:56
+@@ -0,0 +1,451 @@
 +"""Expert-connectivity sparsification for Motus' trimodal joint self-attention ("Less Fusion, Same Action").
 +
 +Every WAN block fuses three experts in one joint self-attention: Video (queries Qv, keys V), Action (Qa, A)
@@ -5178,8 +5332,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +The mask is a pre-softmax `masked_fill(-inf)` applied by the eager attention path in
 +`bak/wan/modules/attention.py`, which looks for `_attn_score_modifier` on the WanSelfAttention module it is
 +given. `install_fusion_mask` attaches one shared closure to all 30 blocks; per-layer behaviour is routed via
-+`module._layer_idx`. Training and evaluation install the identical closure: the mask is applied at forward time
-+and is NOT stored in the checkpoint, so evaluate with the settings the checkpoint was trained with.
++`module._layer_idx`. Training and evaluation install the identical closure; the mask is applied at forward time.
++
++A checkpoint carries its pattern: train/train.py writes `fusion.json` next to the weights
++(checkpoint_step_N/pytorch_model/fusion.json, `write_fusion_json`) and the evaluators read it by default
++(`--fusion auto`, `resolve_fusion`). Explicit flags are optional and must agree with the record, otherwise loading is
++refused; a checkpoint without the record (the upstream releases, older runs) is evaluated under the flags given, dense
++by default. A new training run started from an init checkpoint inherits its record unless `--fusion` is given
++explicitly (the flags win there: a sparse arm trained from a dense init is the normal recipe); on resume the record
++of the resumed checkpoint is authoritative.
 +
 +Patterns:
 +  early  (fusion_layers=N): the first N layers keep the native connectivity; layers >= N keep only the
@@ -5195,9 +5356,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +
 +from __future__ import annotations
 +
++import json
 +import logging
 +import random
-+from typing import Dict, Tuple
++from pathlib import Path
++from typing import Dict, Optional, Tuple
 +
 +import torch
 +import torch.nn as nn
@@ -5216,6 +5379,12 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 +
 +MODES = ("dense", "early", "random", "random_cross")
++
++# The checkpoint's fusion record (see the module docstring and `resolve_fusion`).
++FUSION_JSON = "fusion.json"
++FUSION_FORMAT = "less-fusion/fusion-v1"
++DEFAULT_FUSION_LAYERS = 15
++DEFAULT_RANDOM_SEED = 42
 +
 +
 +def layout_from_config(common) -> Tuple[int, int]:
@@ -5471,8 +5640,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +        blk.self_attn._attn_score_modifier = modifier
 +
 +    if is_main_process:
-+        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
-+        logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
++        logger.info(f"[fusion] mode={describe_fusion(mode, fusion_layers, random_seed)} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
 +        log_report(cell_mask)
 +
 +
@@ -5495,10 +5663,121 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +        ]
 +        if any(cell_mask[(L, q, k)] for q in Q_EXPERTS for k in K_MODES):
 +            logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
++
++
++# ---------------------------------------------------------------------------
++# Checkpoint metadata: fusion.json next to the weights
++# ---------------------------------------------------------------------------
++
++def describe_fusion(mode: str, fusion_layers=None, random_seed=None) -> str:
++    """One-line description of a pattern, e.g. 'early(fusion_layers=15)', 'random_cross(seed=42)', 'dense'."""
++    if mode == "dense":
++        return "dense"
++    if mode == "early":
++        return f"early(fusion_layers={fusion_layers})"
++    return f"{mode}(seed={random_seed})"
++
++
++def _pattern_key(mode: str, fusion_layers, random_seed):
++    if mode == "dense":
++        return ("dense",)
++    if mode == "early":
++        return ("early", int(fusion_layers))
++    return (mode, int(random_seed))   # random and random_cross are different modes even with the same seed
++
++
++def same_pattern(mode_a, layers_a, seed_a, mode_b, layers_b, seed_b) -> bool:
++    """Same mask: dense ignores both parameters, early compares fusion_layers, random / random_cross compare the seed."""
++    return _pattern_key(mode_a, layers_a, seed_a) == _pattern_key(mode_b, layers_b, seed_b)
++
++
++def fusion_json_path(path) -> Optional[Path]:
++    """The fusion.json of a checkpoint given as its pytorch_model dir, its checkpoint_step_N dir, a weights file or
++    the json itself; None when there is none."""
++    p = Path(path)
++    if p.is_file():
++        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
++        return p if p.is_file() else None
++    for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
++        if cand.is_file():
++            return cand
++    return None
++
++
++def read_fusion_json(path) -> Optional[dict]:
++    """The record of a checkpoint: {"fusion", "fusion_layers", "random_seed", "path"}, or None without a record.
++    A malformed record raises (never a silent dense)."""
++    fp = fusion_json_path(path)
++    if fp is None:
++        return None
++    d = json.loads(fp.read_text())
++    mode = d.get("fusion")
++    if mode not in MODES:
++        raise ValueError(f"{fp}: fusion must be one of {MODES}, got {mode!r}")
++    layers, seed = d.get("fusion_layers"), d.get("random_seed")
++    if mode == "early" and not isinstance(layers, int):
++        raise ValueError(f"{fp}: early-layer fusion needs an integer fusion_layers, got {layers!r}")
++    if mode in ("random", "random_cross") and not isinstance(seed, int):
++        raise ValueError(f"{fp}: {mode} needs an integer random_seed, got {seed!r}")
++    return {"fusion": mode, "fusion_layers": layers, "random_seed": seed, "path": str(fp)}
++
++
++def write_fusion_json(directory, mode: str, fusion_layers=None, random_seed=None, note: str = "") -> Path:
++    """Write <directory>/fusion.json; the parameter a mode does not use is null."""
++    if mode not in MODES:
++        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
++    out = Path(directory) / FUSION_JSON
++    out.write_text(json.dumps({
++        "fusion": mode,
++        "fusion_layers": int(fusion_layers) if mode == "early" else None,
++        "random_seed": int(random_seed) if mode in ("random", "random_cross") else None,
++        "num_layers": NUM_LAYERS,
++        "format": FUSION_FORMAT,
++        "note": note,
++    }, indent=2) + "\n")
++    return out
++
++
++def resolve_fusion(requested_mode: str, fusion_layers, random_seed, ckpt_path, *, on_conflict: str = "error"):
++    """The pattern to use for the checkpoint at `ckpt_path` -> (mode, fusion_layers, random_seed, source).
++
++    requested_mode "auto": the checkpoint's record, dense when it has none (source "fusion.json" / "default").
++    An explicit mode must agree with the record (same_pattern): on_conflict="error" raises (evaluation, resume);
++    on_conflict="override" lets the flags win with a log line (a new run trained from this init).
++    fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
++    """
++    meta = read_fusion_json(ckpt_path) if ckpt_path else None
++
++    def fill(mode, src):
++        layers = fusion_layers if fusion_layers is not None else (
++            src["fusion_layers"] if src is not None and src["fusion_layers"] is not None else DEFAULT_FUSION_LAYERS)
++        seed = random_seed if random_seed is not None else (
++            src["random_seed"] if src is not None and src["random_seed"] is not None else DEFAULT_RANDOM_SEED)
++        return mode, int(layers), int(seed)
++
++    if requested_mode == "auto":
++        if meta is None:
++            return (*fill("dense", None), "default")
++        mode, layers, seed = fill(meta["fusion"], meta)
++        if not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
++            raise ValueError(
++                f"--fusion_layers / --random_seed disagree with {meta['path']} "
++                f"({describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}): drop them or pass the recorded values")
++        return mode, layers, seed, "fusion.json"
++    if requested_mode not in MODES:
++        raise ValueError(f"fusion must be 'auto' or one of {MODES}, got {requested_mode!r}")
++    mode, layers, seed = fill(requested_mode, meta if meta is not None and meta["fusion"] == requested_mode else None)
++    if meta is not None and not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
++        msg = (f"the flags say {describe_fusion(mode, layers, seed)} but {meta['path']} records "
++               f"{describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}")
++        if on_conflict == "error":
++            raise ValueError(msg + ": drop the fusion flags (auto uses the checkpoint's own pattern) or pass the recorded one")
++        logger.info(f"[fusion] {msg}; the flags win (a new run trained from this init)")
++    return mode, layers, seed, "flags"
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/test_fusion_mask.py b/train/test_fusion_mask.py
 --- a/train/test_fusion_mask.py	1969-12-31 16:00:00
-+++ b/train/test_fusion_mask.py	2026-12-01 14:35:51
-@@ -0,0 +1,164 @@
++++ b/train/test_fusion_mask.py	2026-12-01 16:50:26
+@@ -0,0 +1,229 @@
 +#!/usr/bin/env python
 +"""Checks for train/fusion_mask.py (no GPU, no model: pure mask algebra).
 +
@@ -5514,14 +5793,21 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +  4b. random_cross (Appendix F.2): 30 of each expert's 60 cross-expert blocks, within-expert blocks never removed,
 +     90 blocks in total = the early-half budget; seed-42 and seed-7 masks pinned by hash.
 +  5. No query row is entirely -inf and softmax has no NaN, in any mode, on all 30 layers.
-+  6. The hook records the observed sequence length on the module it ran on.
-+  7. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
++  6. The fusion record: describe_fusion / same_pattern (dense ignores the numbers, early compares fusion_layers,
++     random / random_cross compare the seed and differ from each other).
++  7. fusion.json round trip for all four modes (null for the unused parameter), lookup from the pytorch_model dir,
++     the checkpoint_step_N dir, the weights file or the json itself; a malformed record raises.
++  8. resolve_fusion: auto -> the record (dense without one); explicit flags must agree (error) or win under
++     on_conflict="override"; missing numbers come from the record, else 15 / 42.
++  9. The evaluation copy inference/robotwin/Motus/fusion_mask.py is byte-identical to train/fusion_mask.py.
 +"""
 +
 +from __future__ import annotations
 +
 +import hashlib
++import json
 +import sys
++import tempfile
 +from pathlib import Path
 +
 +import torch
@@ -5530,8 +5816,9 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +sys.path.insert(0, str(HERE))
 +
 +from fusion_mask import (  # noqa: E402
-+    K_MODES, NUM_LAYERS, Q_EXPERTS, SELF_REGION,
-+    build_early_cell_mask, build_random_cell_mask, build_random_cross_cell_mask, make_modifier, layout_from_config,
++    FUSION_JSON, K_MODES, NUM_LAYERS, Q_EXPERTS, SELF_REGION,
++    build_early_cell_mask, build_random_cell_mask, build_random_cross_cell_mask, describe_fusion, make_modifier,
++    layout_from_config, read_fusion_json, resolve_fusion, same_pattern, write_fusion_json,
 +)
 +
 +ROBOTWIN_COMMON = {"num_video_frames": 8, "video_action_freq_ratio": 2, "video_height": 384, "video_width": 320}
@@ -5571,6 +5858,14 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +def check(name: str, ok: bool) -> bool:
 +    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
 +    return ok
++
++
++def raises(fn) -> bool:
++    try:
++        fn()
++    except ValueError:
++        return True
++    return False
 +
 +
 +def main() -> None:
@@ -5651,7 +5946,56 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +                print(f"       {name} layer {L}: softmax produced NaN")
 +    ok &= check("no all -inf row and no NaN after softmax, all 30 layers, all modes", both_ok)
 +
-+    print("6. evaluation copy is byte-identical")
++    print("6. fusion record: describe_fusion / same_pattern")
++    ok &= check("describe strings", (describe_fusion("dense"), describe_fusion("early", 15), describe_fusion("random_cross", None, 42))
++                == ("dense", "early(fusion_layers=15)", "random_cross(seed=42)"))
++    ok &= check("dense ignores the numbers", same_pattern("dense", 3, 1, "dense", 15, 42))
++    ok &= check("early compares fusion_layers", same_pattern("early", 15, 1, "early", 15, 42) and not same_pattern("early", 15, 42, "early", 12, 42))
++    ok &= check("random compares the seed", same_pattern("random", 15, 42, "random", 3, 42) and not same_pattern("random", 15, 42, "random", 15, 7))
++    ok &= check("random != random_cross with the same seed", not same_pattern("random", 15, 42, "random_cross", 15, 42))
++
++    print("7. fusion.json round trip and lookup")
++    with tempfile.TemporaryDirectory() as tmp:
++        tmp = Path(tmp)
++        step = tmp / "checkpoint_step_15000"
++        pm = step / "pytorch_model"
++        pm.mkdir(parents=True)
++        (pm / "mp_rank_00_model_states.pt").write_bytes(b"\0")
++        for mode, layers, seed in (("dense", None, None), ("early", 15, None), ("random", None, 42), ("random_cross", None, 7)):
++            write_fusion_json(pm, mode, layers, seed, note="test")
++            raw = json.loads((pm / FUSION_JSON).read_text())
++            rec = read_fusion_json(pm)
++            ok &= check(f"{mode}: written (null for unused) and read back",
++                        (raw["fusion"], raw["fusion_layers"], raw["random_seed"], raw["num_layers"]) == (mode, layers, seed, NUM_LAYERS)
++                        and raw["format"] == "less-fusion/fusion-v1"
++                        and (rec["fusion"], rec["fusion_layers"], rec["random_seed"]) == (mode, layers, seed))
++        for p in (pm, step, pm / "mp_rank_00_model_states.pt", pm / FUSION_JSON):
++            ok &= check(f"lookup via {p.relative_to(tmp)}", read_fusion_json(p)["fusion"] == "random_cross")
++        ok &= check("no record -> None", read_fusion_json(tmp) is None)
++        (pm / FUSION_JSON).write_text(json.dumps({"fusion": "ealry"}))
++        ok &= check("malformed mode raises", raises(lambda: read_fusion_json(pm)))
++        (pm / FUSION_JSON).write_text(json.dumps({"fusion": "early", "fusion_layers": None}))
++        ok &= check("early without fusion_layers raises", raises(lambda: read_fusion_json(pm)))
++
++        print("8. resolve_fusion")
++        write_fusion_json(pm, "early", 12)
++        ok &= check("auto + record -> the record", resolve_fusion("auto", None, None, pm) == ("early", 12, 42, "fusion.json"))
++        ok &= check("auto + checkpoint_step dir -> the record", resolve_fusion("auto", None, None, step)[:2] == ("early", 12))
++        ok &= check("auto + no record -> dense / default", resolve_fusion("auto", None, None, tmp) == ("dense", 15, 42, "default"))
++        ok &= check("auto + no path -> dense", resolve_fusion("auto", None, None, None)[0] == "dense")
++        ok &= check("explicit early fills fusion_layers from the record", resolve_fusion("early", None, None, pm) == ("early", 12, 42, "flags"))
++        ok &= check("explicit early 12 agrees", resolve_fusion("early", 12, None, pm)[3] == "flags")
++        ok &= check("explicit early 15 vs record 12 -> error", raises(lambda: resolve_fusion("early", 15, None, pm)))
++        ok &= check("explicit dense vs record -> error", raises(lambda: resolve_fusion("dense", None, None, pm)))
++        ok &= check("on_conflict=override: the flags win", resolve_fusion("random", None, 7, pm, on_conflict="override") == ("random", 15, 7, "flags"))
++        ok &= check("auto + --fusion_layers 15 vs record 12 -> error", raises(lambda: resolve_fusion("auto", 15, None, pm)))
++        ok &= check("explicit + no record -> as given with the defaults", resolve_fusion("random_cross", None, None, tmp) == ("random_cross", 15, 42, "flags"))
++        ok &= check("unknown mode refused", raises(lambda: resolve_fusion("layercut", None, None, pm)))
++        write_fusion_json(pm, "random_cross", None, 42)
++        ok &= check("random vs a random_cross record -> error", raises(lambda: resolve_fusion("random", None, 42, pm)))
++        ok &= check("random_cross takes the seed from the record", resolve_fusion("random_cross", None, None, pm) == ("random_cross", 15, 42, "flags"))
++
++    print("9. evaluation copy is byte-identical")
 +    train_copy = HERE / "fusion_mask.py"
 +    eval_copy = HERE.parent / "inference" / "robotwin" / "Motus" / "fusion_mask.py"
 +    ok &= check(f"{eval_copy.relative_to(HERE.parent)} == train/fusion_mask.py",
@@ -5665,7 +6009,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +    main()
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/train/train.py b/train/train.py
 --- a/train/train.py	2026-01-05 08:43:59
-+++ b/train/train.py	2026-12-01 14:34:53
++++ b/train/train.py	2026-12-01 16:48:56
 @@ -23,7 +23,7 @@
  from torch.utils.tensorboard import SummaryWriter
  import wandb
@@ -5675,7 +6019,28 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
  import yaml
  from omegaconf import OmegaConf
  from datetime import datetime
-@@ -141,7 +141,7 @@
+@@ -35,6 +35,8 @@
+ from data.dataset import create_dataset, collate_fn
+ from utils.scheduler import create_scheduler
+ from sample import evaluate_model, log_evaluation_metrics
++# fusion_mask.py lives next to train.py (train/ is on sys.path, same convention as `sample`).
++from fusion_mask import FUSION_JSON, describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion, write_fusion_json
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -118,8 +120,11 @@
+         tb_writer: Optional[SummaryWriter] = None,
+         accelerator: Optional[Any] = None,
+         config: Optional[Any] = None,
++        fusion: Optional[Dict[str, Any]] = None,
+     ):
+         self.model = model
++        # The run's fusion pattern ({"fusion", "fusion_layers", "random_seed"}), recorded in every checkpoint.
++        self.fusion = fusion
+         self.train_dataloader = train_dataloader
+         self.val_dataloader = val_dataloader
+         self.optimizer = optimizer
+@@ -141,7 +146,7 @@
          # Create checkpoint directory
          if rank == 0:
              self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -5684,7 +6049,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          # Initialize tracking variables
          self.global_step = 0
          self.epoch = 0
-@@ -152,7 +152,7 @@
+@@ -152,11 +157,24 @@
      def save_checkpoint(self, suffix: str = ""):
          """Save complete training state using accelerator."""
          checkpoint_dir = self.checkpoint_dir / f"checkpoint_step_{self.global_step}{suffix}"
@@ -5693,7 +6058,24 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          # Use accelerator to save complete training state
          # This saves model, optimizer, scheduler, dataloader, and RNG states
          self.accelerator.save_state(str(checkpoint_dir))
-@@ -268,10 +268,20 @@
+         logger.info(f"Checkpoint saved to {checkpoint_dir}")
++        # The checkpoint carries its fusion pattern: fusion.json next to the weights (DeepSpeed layout:
++        # pytorch_model/mp_rank_00_model_states.pt), read back by the evaluators and by train.py (resume / finetune).
++        # save_state is a collective every rank reaches; only the main process writes. Deliberately not wrapped in
++        # try/except: a checkpoint without the record would be evaluated as dense by default.
++        if self.fusion is not None and self.accelerator.is_main_process:
++            target = checkpoint_dir / "pytorch_model"
++            if not target.is_dir():
++                target = checkpoint_dir
++            write_fusion_json(target, self.fusion["fusion"], self.fusion["fusion_layers"], self.fusion["random_seed"],
++                              note="expert-connectivity mask of the joint self-attention, applied at forward time; written by "
++                                   "train/train.py, read by the evaluators (flags optional, must agree) and by train.py")
++            logger.info(f"Wrote {FUSION_JSON} to {target}: "
++                        f"{describe_fusion(self.fusion['fusion'], self.fusion['fusion_layers'], self.fusion['random_seed'])}")
+         # Also save a config.json alongside weights for reproducibility
+         try:
+             from omegaconf import OmegaConf as _OmegaConf
+@@ -268,10 +286,20 @@
              logger.info(f"Current learning rate after checkpoint load (optimizer): {current_lr:.2e}")
      
      def train_step(self, batch: Dict[str, Any]) -> Dict[str, float]:
@@ -5717,7 +6099,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          first_frame = batch['first_frame'].to(self.device, dtype=self.dtype)          # [B, C, H, W]
          video_frames = batch['video_frames'].to(self.device, dtype=self.dtype)        # [B, num_video_frames, C, H, W]
          language_embeddings = batch['language_embedding']
-@@ -281,47 +291,56 @@
+@@ -281,47 +309,56 @@
          if state is not None:
              state = state.to(self.device, dtype=self.dtype)      # [B, state_dim]
          actions = batch['action_sequence'].to(self.device, dtype=self.dtype)  # [B, action_chunk_size, action_dim]
@@ -5810,7 +6192,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          return metrics
      
      def train(self, max_steps: int, resume_from: Optional[str] = None, val_interval: int = 500, reset_scheduler: Optional[bool] = None):
-@@ -346,43 +365,58 @@
+@@ -346,43 +383,58 @@
              
              self.load_checkpoint(resume_from, reset_scheduler=reset_scheduler)
          
@@ -5886,7 +6268,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  log_str = (
                      f"Step {self.global_step}/{max_steps}, "
                      f"Loss: {metrics['total_loss']:.4f} "
-@@ -390,8 +424,7 @@
+@@ -390,8 +442,7 @@
                      f"LR(main/wan): {lr_main:.2e}/{lr_wan:.2e}, Time: {step_time:.2f}s"
                  )
                  logger.info(log_str)
@@ -5896,7 +6278,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  if "wandb" in self.report_to:
                      wandb.log({
                          **metrics,
-@@ -400,9 +433,8 @@
+@@ -400,9 +451,8 @@
                          'step_time': step_time,
                          'epoch': epoch,
                          'global_step': self.global_step,
@@ -5908,7 +6290,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
                  if self.tb_writer is not None:
                      for key, value in metrics.items():
                          self.tb_writer.add_scalar(f'train/{key}', value, self.global_step)
-@@ -420,21 +452,31 @@
+@@ -420,21 +470,31 @@
                      )
                      logger.info(f"Validation - Step {self.global_step}")
                      log_evaluation_metrics(val_metrics, self.tb_writer, self.accelerator, self.global_step)
@@ -5945,27 +6327,31 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
              self.save_checkpoint()
  
  def create_model_and_optimizer(config: OmegaConf) -> tuple:
-@@ -561,7 +603,18 @@
+@@ -561,7 +621,22 @@
      # DeepSpeed settings
      parser.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed config file")
      parser.add_argument("--local_rank", type=int, default=-1, help="Local rank for distributed training")
 -    
 +
-+    # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward
-+    # time and is NOT stored in the checkpoint: evaluate with the same --fusion settings.
-+    parser.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"],
-+                        help="dense: native connectivity (default). early: the first --fusion_layers layers keep "
++    # Expert-connectivity sparsification (Less Fusion, Same Action). The mask is applied at forward time; the
++    # pattern is recorded in every checkpoint (pytorch_model/fusion.json) and read back by the evaluators, so
++    # evaluation needs no flags. auto (default): the record of the resumed checkpoint (resume.checkpoint_path) or of
++    # the init checkpoint (finetune.checkpoint_path), dense if none. An explicit --fusion wins over the init's
++    # record (a sparse arm from a dense init) and must agree with a resumed checkpoint's record.
++    parser.add_argument("--fusion", type=str, default="auto", choices=["auto", "dense", "early", "random", "random_cross"],
++                        help="auto: the pattern recorded in the checkpoint the run starts from (dense if none). "
++                             "dense: native connectivity. early: the first --fusion_layers layers keep "
 +                             "cross-expert attention, deeper layers keep only within-expert attention. random: "
 +                             "half of each query expert's (layer, key-expert) blocks removed at random (--random_seed). random_cross: the cross-only control of Appendix F.2, 30 of each query expert's 60 cross-expert blocks removed at random (--random_seed), within-expert blocks kept.")
-+    parser.add_argument("--fusion_layers", type=int, default=15,
-+                        help="early: number of layers that keep the native connectivity (15 of 30 = early-half fusion).")
-+    parser.add_argument("--random_seed", type=int, default=42,
-+                        help="random: seed of the mask; a different seed is a different mask.")
++    parser.add_argument("--fusion_layers", type=int, default=None,
++                        help="early: number of layers that keep the native connectivity (default 15 of 30 = early-half fusion, or the record's value).")
++    parser.add_argument("--random_seed", type=int, default=None,
++                        help="random / random_cross: seed of the mask (default 42, or the record's value); a different seed is a different mask.")
 +
      args = parser.parse_args()
      
      # Load configuration
-@@ -600,7 +653,10 @@
+@@ -600,7 +675,10 @@
          deepspeed_plugin=DeepSpeedPlugin(
              hf_ds_config=args.deepspeed
          ) if args.deepspeed is not None else None,
@@ -5977,7 +6363,30 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          mixed_precision="bf16",
          log_with=config.logging.get('report_to', 'tensorboard'),
          project_dir=config.system.checkpoint_dir,
-@@ -625,7 +681,7 @@
+@@ -610,6 +688,22 @@
+     rank = accelerator.process_index
+     world_size = accelerator.num_processes
+     setup_logging(rank, args.log_level)
++
++    # The run's fusion pattern, decided before anything heavy is built so a conflict fails in seconds. Resume: the
++    # resumed checkpoint's record is authoritative (a different explicit --fusion is refused). Otherwise an explicit
++    # --fusion wins over the init checkpoint's record, which auto inherits (dense if there is none).
++    resume_path = getattr(getattr(config, "resume", None), "checkpoint_path", None)
++    finetune_path = getattr(getattr(config, "finetune", None), "checkpoint_path", None)
++    if resume_path:
++        fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
++            args.fusion, args.fusion_layers, args.random_seed, resume_path, on_conflict="error")
++    else:
++        fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
++            args.fusion, args.fusion_layers, args.random_seed, finetune_path, on_conflict="override")
++    fusion_record = {"fusion": fusion_mode, "fusion_layers": fusion_layers, "random_seed": fusion_seed}
++    if accelerator.is_main_process:
++        logger.info(f"[fusion] {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source}); "
++                    f"recorded in pytorch_model/{FUSION_JSON} of every checkpoint")
+     
+     # Handle report_to settings - expand "all" to individual backends
+     report_to = config.logging.report_to
+@@ -625,7 +719,7 @@
      run_name = config.logging.get('run_name', None)
      if not run_name:
          run_name = f"unidiffuser_{config.dataset.type}_bs{config.training.batch_size}_lr{config.training.learning_rate}"
@@ -5986,7 +6395,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
      # Update checkpoint directory to include run name
      config.system.checkpoint_dir = os.path.join(config.system.checkpoint_dir, run_name)
      logger.info(f"Dataset: {dataset_name}")
-@@ -656,13 +712,40 @@
+@@ -656,13 +750,38 @@
          # Optional: load finetune weights for partial init
          finetune_ckpt = getattr(config.finetune, 'checkpoint_path', None) if hasattr(config, 'finetune') else None
          if getattr(config, 'training_mode', 'finetune') == 'finetune' and finetune_ckpt:
@@ -6009,17 +6418,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
 +
 +        # Expert-connectivity sparsification (bare model, before accelerator.prepare: ZeRO-1 does not
 +        # rebuild submodules, so the per-block attributes survive `prepare`; ZeRO-3 is not supported).
-+        if args.fusion != "dense":
-+            # fusion_mask.py lives next to train.py; train/ is on sys.path (same convention as `sample`).
-+            from fusion_mask import install_fusion_mask, layout_from_config
++        if fusion_mode != "dense":
 +            # L_v/L_a MUST come from this run's config (RoboTwin 360/21, LIBERO 360/37); a stale default
 +            # misaligns the mask silently.
 +            fusion_L_v, fusion_L_a = layout_from_config(config.common)
 +            install_fusion_mask(
 +                (model.module if hasattr(model, 'module') else model),
-+                mode=args.fusion,
-+                fusion_layers=args.fusion_layers,
-+                random_seed=args.random_seed,
++                mode=fusion_mode,
++                fusion_layers=fusion_layers,
++                random_seed=fusion_seed,
 +                L_v=fusion_L_v,
 +                L_a=fusion_L_a,
 +                is_main_process=accelerator.is_main_process,
@@ -6031,3 +6438,11 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/tr
          # Create dataloaders
          logger.info("Creating dataloaders...")
          train_dataloader, val_dataloader = create_dataloaders(config, rank, world_size)
+@@ -708,6 +827,7 @@
+             tb_writer=tb_writer,
+             accelerator=accelerator,
+             config=config,
++            fusion=fusion_record,
+         )
+         
+         # Start training

@@ -18,20 +18,27 @@ in place of transformers' eager Qwen3-VL attention. It honours two optional attr
     _attn_score_modifier(scores, module)             pre-softmax  (training: one joint [B, H, L, L] matrix per layer)
     _attn_weight_modifier(probs, module, values)     post-softmax (evaluation: one forward per expert over the KV cache)
 Masking a key block before the softmax and zeroing it after the softmax with renormalisation are the same operation;
-training uses the former (no clone of the attention matrix), evaluation the latter. Nothing is written into the
-checkpoint: a checkpoint has to be evaluated under the pattern it was trained with. The sequence layout (L_und, L_gen,
+training uses the former (no clone of the attention matrix), evaluation the latter. The sequence layout (L_und, L_gen,
 L_act) is read from the model's own embedding calls (`SequenceLengths`), so no external metadata is needed.
 
+A checkpoint carries its pattern. The trainer records `fusion` / `fusion_layers` / `random_seed` (QwenA1Config) in the
+config.json of every checkpoint; the harnesses read them by default (`--args.fusion auto`, `resolve_eval_spec`). An
+explicit flag is optional and must agree with the record (`same_pattern`), otherwise loading is refused. A checkpoint
+written before the fields existed has no record and is evaluated as before: dense by default, or under the flags given.
+
 Deployment checkpoints (deploy/truncate_checkpoint.py) keep only the first N Und and Gen layers and carry
-`backbone_num_layers = N` in their config.json: early-layer fusion with N layers is then built into the model
-(QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a checkpoint is evaluated with the default
-`dense` flag or, equivalently, with `early` and fusion_layers = N; any other pattern is refused.
+`backbone_num_layers = N` plus the record `fusion = early, fusion_layers = N` in their config.json: early-layer fusion
+with N layers is then built into the model (QwenA1.denoise_step) and `install_eval_mask` installs nothing. Such a
+checkpoint is evaluated without flags; `early` with fusion_layers = N is accepted as the same thing, dense and random
+are refused (a pre-record deployment checkpoint still takes the dense flag).
 """
 
 from __future__ import annotations
 
 import dataclasses
 import functools
+import json
+import os
 import random
 from typing import Any, Callable, Optional
 
@@ -65,6 +72,17 @@ class FusionSpec:
         if self.mode == "random":
             return f"random (seed {self.seed})"
         return "dense (native attention)"
+
+
+def same_pattern(a: FusionSpec, b: FusionSpec) -> bool:
+    """Same mask, not dataclass equality: dense ignores both parameters, early ignores the seed, random the layers."""
+    if a.mode != b.mode:
+        return False
+    if a.mode == "early":
+        return a.fusion_layers == b.fusion_layers
+    if a.mode == "random":
+        return a.seed == b.seed
+    return True
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -363,6 +381,7 @@ def install_training_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = 
         for layer in layers:
             layer.self_attn._attn_score_modifier = modifier
     log(describe_skip(spec, skip))
+    policy._fusion_training_spec = spec   # QwenA1Policy.forward checks it against config.fusion (the record stays true)
     return TrainingInstall(spec=spec, num_layers=num_layers, skip=skip, lengths=lengths)
 
 
@@ -378,9 +397,6 @@ def _refuse_for_deployment(spec: FusionSpec, n_backbone: int, num_layers: Option
 
 def backbone_layers_of(ckpt_dir) -> int:
     """backbone_num_layers recorded in <ckpt_dir>/config.json: 0 for a full checkpoint, N for a deployment checkpoint."""
-    import json
-    import os
-
     path = os.path.join(str(ckpt_dir), "config.json")
     if not os.path.exists(path):
         return 0
@@ -394,6 +410,62 @@ def check_spec_for_checkpoint(spec: FusionSpec, ckpt_dir) -> int:
     if n_backbone:
         _refuse_for_deployment(spec, n_backbone)
     return n_backbone
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Checkpoint metadata: the pattern recorded in config.json (QwenA1Config.fusion / fusion_layers / random_seed)
+# ---------------------------------------------------------------------------------------------------------------------
+
+FUSION_META_KEYS = ("fusion", "fusion_layers", "random_seed")
+
+
+def fusion_fields_of_mapping(cfg: Optional[dict], where: str = "config.json") -> Optional[FusionSpec]:
+    """The pattern recorded in a raw config mapping; None when the `fusion` key is absent (a checkpoint written before
+    the fields existed). Raw JSON on purpose: a draccus-loaded config fills the defaults and hides the absence."""
+    if not cfg or "fusion" not in cfg:
+        return None
+    try:
+        return FusionSpec(str(cfg["fusion"]), int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
+    except (TypeError, ValueError) as e:
+        record = ", ".join(f"{k}={cfg.get(k)!r}" for k in FUSION_META_KEYS)
+        raise ValueError(f"{where}: unusable fusion record ({record}): {e}") from e
+
+
+def fusion_fields_of(ckpt_dir) -> Optional[FusionSpec]:
+    """The pattern recorded in <ckpt_dir>/config.json, or None when the checkpoint carries no record."""
+    path = os.path.join(str(ckpt_dir), "config.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return fusion_fields_of_mapping(json.load(f), where=path)
+
+
+def resolve_eval_spec(requested: Optional[FusionSpec], ckpt_dir) -> tuple[FusionSpec, str]:
+    """The pattern to evaluate <ckpt_dir> under. `requested` is None for `--args.fusion auto`.
+
+    Returns (spec, source) with source in {"checkpoint", "flags", "default"}:
+      * the checkpoint carries a record: auto -> the record; an explicit flag must be the same pattern (then the record
+        is returned, so the parameters the mode does not use come from the checkpoint), otherwise ValueError;
+      * no record: the flags as given, or dense by default (exactly the behaviour before the record existed).
+    Ends with check_spec_for_checkpoint, so a deployment checkpoint still refuses random / another N.
+    """
+    recorded = fusion_fields_of(ckpt_dir)
+    if recorded is not None:
+        if requested is None:
+            spec, source = recorded, "checkpoint"
+        elif same_pattern(requested, recorded):
+            spec, source = recorded, "flags"
+        else:
+            raise ValueError(
+                f"{os.path.join(str(ckpt_dir), 'config.json')} records {recorded.describe()} but the command line asks for "
+                f"{requested.describe()}: drop the fusion flag (auto evaluates the recorded pattern) or pass the recorded one"
+            )
+    elif requested is not None:
+        spec, source = requested, "flags"
+    else:
+        spec, source = FusionSpec(), "default"
+    check_spec_for_checkpoint(spec, ckpt_dir)
+    return spec, source
 
 
 def install_eval_mask(policy, spec: FusionSpec, log: Callable[[str], Any] = print) -> EvalInstall:
@@ -449,8 +521,8 @@ def check_sequence_lengths(install: EvalInstall) -> dict:
     return d
 
 
-def fusion_meta_fields(install) -> dict:
-    """The fusion-related keys of a run's run_meta.json."""
+def fusion_meta_fields(install, source: Optional[str] = None) -> dict:
+    """The fusion-related keys of a run's run_meta.json. `source`: where the pattern came from (resolve_eval_spec)."""
     spec = install.spec
     fields: dict[str, Any] = {
         "fusion": spec.mode,
@@ -458,6 +530,8 @@ def fusion_meta_fields(install) -> dict:
         "random_seed": spec.seed if spec.mode == "random" else None,
         "num_layers": install.num_layers,
     }
+    if source is not None:
+        fields["fusion_source"] = source   # "checkpoint" (config.json record) | "flags" | "default"
     if getattr(install, "structural_layers", None) is not None:
         fields["structural_backbone_layers"] = install.structural_layers   # deployment checkpoint, no mask installed
     if spec.active and install.skip is not None:

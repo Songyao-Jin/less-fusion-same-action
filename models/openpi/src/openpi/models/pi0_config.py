@@ -39,7 +39,8 @@ class Pi0Config(_model.BaseModelConfig):
     # load_pytorch drops them from a full one) and their KV cache is never allocated. SigLIP, the language embedding
     # and the full-depth Action expert are untouched: expert layers >= N run plain self-attention over the action
     # tokens in PI0Pytorch.denoise_step, which is exactly what the fusion mask reduced them to, so a truncated
-    # checkpoint is served WITHOUT the fusion variables. The joint training forward raises.
+    # checkpoint is served without the fusion variables (its fusion.json records early / N, structural_prune.json the
+    # depth). The joint training forward raises.
     prefix_num_layers: int = 0
 
     def __post_init__(self):

@@ -7,8 +7,15 @@ within-expert attention, the six off-diagonal blocks are cross-expert attention.
 The mask is a pre-softmax `masked_fill(-inf)` applied by the eager attention path in
 `bak/wan/modules/attention.py`, which looks for `_attn_score_modifier` on the WanSelfAttention module it is
 given. `install_fusion_mask` attaches one shared closure to all 30 blocks; per-layer behaviour is routed via
-`module._layer_idx`. Training and evaluation install the identical closure: the mask is applied at forward time
-and is NOT stored in the checkpoint, so evaluate with the settings the checkpoint was trained with.
+`module._layer_idx`. Training and evaluation install the identical closure; the mask is applied at forward time.
+
+A checkpoint carries its pattern: train/train.py writes `fusion.json` next to the weights
+(checkpoint_step_N/pytorch_model/fusion.json, `write_fusion_json`) and the evaluators read it by default
+(`--fusion auto`, `resolve_fusion`). Explicit flags are optional and must agree with the record, otherwise loading is
+refused; a checkpoint without the record (the upstream releases, older runs) is evaluated under the flags given, dense
+by default. A new training run started from an init checkpoint inherits its record unless `--fusion` is given
+explicitly (the flags win there: a sparse arm trained from a dense init is the normal recipe); on resume the record
+of the resumed checkpoint is authoritative.
 
 Patterns:
   early  (fusion_layers=N): the first N layers keep the native connectivity; layers >= N keep only the
@@ -24,9 +31,11 @@ Patterns:
 
 from __future__ import annotations
 
+import json
 import logging
 import random
-from typing import Dict, Tuple
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -45,6 +54,12 @@ NUM_LAYERS = 30
 NUM_REGISTERS = 4   # models/motus.py: finetune mode always adds 4 register tokens
 
 MODES = ("dense", "early", "random", "random_cross")
+
+# The checkpoint's fusion record (see the module docstring and `resolve_fusion`).
+FUSION_JSON = "fusion.json"
+FUSION_FORMAT = "less-fusion/fusion-v1"
+DEFAULT_FUSION_LAYERS = 15
+DEFAULT_RANDOM_SEED = 42
 
 
 def layout_from_config(common) -> Tuple[int, int]:
@@ -300,8 +315,7 @@ def install_fusion_mask(model: nn.Module,
         blk.self_attn._attn_score_modifier = modifier
 
     if is_main_process:
-        desc = f"early(fusion_layers={fusion_layers})" if mode == "early" else f"{mode}(seed={random_seed})"
-        logger.info(f"[fusion] mode={desc} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
+        logger.info(f"[fusion] mode={describe_fusion(mode, fusion_layers, random_seed)} L_v={L_v} L_a={L_a} layers={NUM_LAYERS}")
         log_report(cell_mask)
 
 
@@ -324,3 +338,114 @@ def log_report(cell_mask: Dict[Tuple[int, str, str], bool]) -> None:
         ]
         if any(cell_mask[(L, q, k)] for q in Q_EXPERTS for k in K_MODES):
             logger.info(f"  L{L:2d}: removed {' | '.join(parts)}")
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint metadata: fusion.json next to the weights
+# ---------------------------------------------------------------------------
+
+def describe_fusion(mode: str, fusion_layers=None, random_seed=None) -> str:
+    """One-line description of a pattern, e.g. 'early(fusion_layers=15)', 'random_cross(seed=42)', 'dense'."""
+    if mode == "dense":
+        return "dense"
+    if mode == "early":
+        return f"early(fusion_layers={fusion_layers})"
+    return f"{mode}(seed={random_seed})"
+
+
+def _pattern_key(mode: str, fusion_layers, random_seed):
+    if mode == "dense":
+        return ("dense",)
+    if mode == "early":
+        return ("early", int(fusion_layers))
+    return (mode, int(random_seed))   # random and random_cross are different modes even with the same seed
+
+
+def same_pattern(mode_a, layers_a, seed_a, mode_b, layers_b, seed_b) -> bool:
+    """Same mask: dense ignores both parameters, early compares fusion_layers, random / random_cross compare the seed."""
+    return _pattern_key(mode_a, layers_a, seed_a) == _pattern_key(mode_b, layers_b, seed_b)
+
+
+def fusion_json_path(path) -> Optional[Path]:
+    """The fusion.json of a checkpoint given as its pytorch_model dir, its checkpoint_step_N dir, a weights file or
+    the json itself; None when there is none."""
+    p = Path(path)
+    if p.is_file():
+        p = p if p.name == FUSION_JSON else p.parent / FUSION_JSON
+        return p if p.is_file() else None
+    for cand in (p / FUSION_JSON, p / "pytorch_model" / FUSION_JSON):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def read_fusion_json(path) -> Optional[dict]:
+    """The record of a checkpoint: {"fusion", "fusion_layers", "random_seed", "path"}, or None without a record.
+    A malformed record raises (never a silent dense)."""
+    fp = fusion_json_path(path)
+    if fp is None:
+        return None
+    d = json.loads(fp.read_text())
+    mode = d.get("fusion")
+    if mode not in MODES:
+        raise ValueError(f"{fp}: fusion must be one of {MODES}, got {mode!r}")
+    layers, seed = d.get("fusion_layers"), d.get("random_seed")
+    if mode == "early" and not isinstance(layers, int):
+        raise ValueError(f"{fp}: early-layer fusion needs an integer fusion_layers, got {layers!r}")
+    if mode in ("random", "random_cross") and not isinstance(seed, int):
+        raise ValueError(f"{fp}: {mode} needs an integer random_seed, got {seed!r}")
+    return {"fusion": mode, "fusion_layers": layers, "random_seed": seed, "path": str(fp)}
+
+
+def write_fusion_json(directory, mode: str, fusion_layers=None, random_seed=None, note: str = "") -> Path:
+    """Write <directory>/fusion.json; the parameter a mode does not use is null."""
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    out = Path(directory) / FUSION_JSON
+    out.write_text(json.dumps({
+        "fusion": mode,
+        "fusion_layers": int(fusion_layers) if mode == "early" else None,
+        "random_seed": int(random_seed) if mode in ("random", "random_cross") else None,
+        "num_layers": NUM_LAYERS,
+        "format": FUSION_FORMAT,
+        "note": note,
+    }, indent=2) + "\n")
+    return out
+
+
+def resolve_fusion(requested_mode: str, fusion_layers, random_seed, ckpt_path, *, on_conflict: str = "error"):
+    """The pattern to use for the checkpoint at `ckpt_path` -> (mode, fusion_layers, random_seed, source).
+
+    requested_mode "auto": the checkpoint's record, dense when it has none (source "fusion.json" / "default").
+    An explicit mode must agree with the record (same_pattern): on_conflict="error" raises (evaluation, resume);
+    on_conflict="override" lets the flags win with a log line (a new run trained from this init).
+    fusion_layers / random_seed None: taken from the record when its mode is the resolved one, else 15 / 42.
+    """
+    meta = read_fusion_json(ckpt_path) if ckpt_path else None
+
+    def fill(mode, src):
+        layers = fusion_layers if fusion_layers is not None else (
+            src["fusion_layers"] if src is not None and src["fusion_layers"] is not None else DEFAULT_FUSION_LAYERS)
+        seed = random_seed if random_seed is not None else (
+            src["random_seed"] if src is not None and src["random_seed"] is not None else DEFAULT_RANDOM_SEED)
+        return mode, int(layers), int(seed)
+
+    if requested_mode == "auto":
+        if meta is None:
+            return (*fill("dense", None), "default")
+        mode, layers, seed = fill(meta["fusion"], meta)
+        if not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
+            raise ValueError(
+                f"--fusion_layers / --random_seed disagree with {meta['path']} "
+                f"({describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}): drop them or pass the recorded values")
+        return mode, layers, seed, "fusion.json"
+    if requested_mode not in MODES:
+        raise ValueError(f"fusion must be 'auto' or one of {MODES}, got {requested_mode!r}")
+    mode, layers, seed = fill(requested_mode, meta if meta is not None and meta["fusion"] == requested_mode else None)
+    if meta is not None and not same_pattern(mode, layers, seed, meta["fusion"], meta["fusion_layers"], meta["random_seed"]):
+        msg = (f"the flags say {describe_fusion(mode, layers, seed)} but {meta['path']} records "
+               f"{describe_fusion(meta['fusion'], meta['fusion_layers'], meta['random_seed'])}")
+        if on_conflict == "error":
+            raise ValueError(msg + ": drop the fusion flags (auto uses the checkpoint's own pattern) or pass the recorded one")
+        logger.info(f"[fusion] {msg}; the flags win (a new run trained from this init)")
+    return mode, layers, seed, "flags"

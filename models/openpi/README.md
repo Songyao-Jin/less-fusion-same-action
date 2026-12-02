@@ -14,15 +14,15 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 
 | Where | What |
 |---|---|
-| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-layer fusion / Random), configured by the `PI05_FUSION*` environment variables and applied by the same code in training and serving |
+| `src/openpi/models_pytorch/fusion_mask.py` | The sparsification mask (Dense / Early-layer fusion / Random), selected by the `PI05_FUSION*` environment variables at training time, recorded in the checkpoint's `fusion.json` and read back from there at serving time; applied by the same code in training and serving |
 | `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/models_pytorch/gemma_pytorch.py`, `src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py` | Per-layer attention masks in the training (joint) and inference (KV-cache) paths |
-| `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`, `OPENPI_EMA_DECAY`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS` (TF32 matmuls, cudnn.benchmark and DDP static_graph at 8 ranks), a multi-rank overwrite fix, fail-fast check of the fusion variables |
-| `scripts/serve_policy.py` | Fail-fast check of the fusion variables |
+| `scripts/train_pytorch.py` | fp32 master weights + bf16 autocast (`OPENPI_AMP`), EMA (`OPENPI_EMA`, `OPENPI_EMA_DECAY`), gradient accumulation (`OPENPI_GRAD_ACCUM`), fused AdamW (`OPENPI_ADAMW_FUSED`), `OPENPI_RANK8_TWEAKS` (TF32 matmuls, cudnn.benchmark and DDP static_graph at 8 ranks), a multi-rank overwrite fix, the fusion pattern resolved at start-up (explicit variables, else the resumed / init checkpoint's `fusion.json`) and written to every checkpoint's `fusion.json` |
+| `scripts/serve_policy.py`, `src/openpi/policies/policy_config.py` | Fail-fast check of the fusion variables; `create_trained_policy` reads the checkpoint's `fusion.json` and checks the variables against it |
 | `src/openpi/training/config.py` | `pi05_robotwin_cotrain` config; quantile normalization restored for the pi05 configs; RoboCasa imports made optional |
 | `src/openpi/policies/policy_config.py`, `src/openpi/serving/websocket_policy_server.py` | RoboCasa / GR00T data utilities imported only when available; no server-side websocket keepalive pings (the first request's `torch.compile` autotune exceeds the ping timeout and would drop the client) |
 | `robotwin/` | RoboTwin 2.0 evaluation adapter (`policy_pi05_ws`, a websocket client policy for RoboTwin's harness) |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
-| `tests/fusion_mask_check.py` | Mask unit tests and a GPU integration check |
+| `tests/fusion_mask_check.py`, `tests/fusion_metadata_check.py` | Mask unit tests and a GPU integration check; checks of the `fusion.json` record (round trip, resolution against the variables) |
 | `src/openpi/models/pi0_config.py` (`prefix_num_layers`), `src/openpi/models/model.py`, `src/openpi/models_pytorch/pi0_pytorch.py`, `src/openpi/models_pytorch/gemma_pytorch.py`, `src/openpi/policies/policy_config.py` | Deployment under early-layer fusion: the PaliGemma text stack built with N layers, the action expert at full depth with its layers ≥ N attending only the action tokens (`PI0Pytorch._expert_tower_structural`); the depth is read from the checkpoint's `structural_prune.json` or `PI05_PREFIX_LAYERS`; `sample_actions` split into a conditioning and a denoising stage |
 | `deploy/truncate_checkpoint.py`, `deploy/bench.py`, `tests/truncate_checkpoint_check.py` | Deployment checkpoint (pure Python), latency / memory bench and the equivalence gates against the masked full model |
 
@@ -34,14 +34,21 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 
 | Paper | `PI05_FUSION` | Parameters | Removed blocks |
 |---|---|---|---|
-| Dense | `dense` (default) | – | none |
+| Dense | `dense` (what a run inherits when its init checkpoint has no record) | – | none |
 | Early-layer fusion, N layers | `early` | `PI05_FUSION_LAYERS=N` | cross block of layers N–17 |
 | Early-half fusion (N = 9, the paper's setting) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
 | Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED=<seed>` | one of the two blocks in every layer, drawn from the seed |
 
-The mask is applied at forward time and is not stored in the checkpoint: serve and evaluate a checkpoint with the
-same variables it was trained with. Training and serving log `[fusion] FusionSpec(...)` at start-up and fail on a
-mistyped variable. A different seed is a different random mask.
+The variables select the pattern at training time. **A checkpoint carries its pattern**: `scripts/train_pytorch.py`
+writes `fusion.json` next to `model.safetensors` in every checkpoint, and `create_trained_policy` (hence
+`scripts/serve_policy.py`) reads it back by default, so a checkpoint trained with this code is served without any
+variable. The variables are optional at serving time and are checked against the record: a different pattern is
+refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is served as before: under the
+variables given, dense by default. With no `PI05_FUSION`, training inherits the record of the checkpoint it starts from
+(`--pytorch-weight-path`), dense if none; an explicit `PI05_FUSION` wins when a new run starts from an init checkpoint
+and must agree with the record on `--resume`. The mask itself is applied at forward time. Training and serving log
+`[fusion] FusionSpec(...)` with the source of the pattern at start-up and fail on a mistyped variable. A different
+seed is a different random mask.
 
 ## Setup
 
@@ -108,15 +115,19 @@ INIT=<pi05_libero pytorch weights dir>  bash scripts/less_fusion/train_libero.sh
 
 Both launchers take 8 GPUs and one micro-batch per step on 141 GB cards; on smaller cards raise `OPENPI_GRAD_ACCUM`
 (same global batch, smaller micro-batches). Checkpoints land in `checkpoints/<config>/<exp_name>/<step>/` (weights,
-optimizer state and `assets/` with the normalization statistics; about 40 GB each, 55 GB with the EMA copy) every
-`SAVE_INTERVAL` steps (default 5000); `RESUME=1` continues a run. The launcher headers list the remaining variables.
+optimizer state, `assets/` with the normalization statistics and `fusion.json` with the run's fusion pattern; about
+40 GB each, 55 GB with the EMA copy) every `SAVE_INTERVAL` steps (default 5000); `RESUME=1` continues a run. The
+launcher headers list the remaining variables.
 
 ## Evaluation
 
-Start a policy server with the arm's variables, then run the benchmark client against it:
+Start a policy server on the checkpoint, then run the benchmark client against it. The server reads the pattern from
+the checkpoint's `fusion.json`; a checkpoint written before the record existed takes the arm's variables
+(`PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py ...`), which are otherwise optional and must
+agree with the record:
 
 ```bash
-PI05_FUSION=early PI05_FUSION_LAYERS=9 python scripts/serve_policy.py --port 8000 \
+python scripts/serve_policy.py --port 8000 \
     policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
 ```
 
@@ -134,10 +145,11 @@ checkpoint drops them: `Pi0Config.prefix_num_layers = N` builds the text stack w
 expert at full depth, whose layers ≥ N attend only the action tokens (`PI0Pytorch._expert_tower_structural`). SigLIP,
 the language embedding and the expert are untouched. Such a checkpoint is served without the fusion variables: its
 depth is read from `structural_prune.json` next to `model.safetensors` (`PI05_PREFIX_LAYERS=N` requests the same build
-from a full checkpoint).
+from a full checkpoint) and its `fusion.json` records early-layer fusion with N layers.
 
 ```bash
-# write the deployment checkpoint: PaliGemma text layers >= 9 removed, structural_prune.json written (pure Python)
+# write the deployment checkpoint: PaliGemma text layers >= 9 removed, structural_prune.json and fusion.json (early / 9)
+# written (pure Python; the source must record early-layer fusion with N = 9, or carry no record)
 python deploy/truncate_checkpoint.py checkpoints/pi05_robotwin_cotrain/<exp_name>/200000 ckpts/early9_deploy --layers 9
 
 # serve it like any checkpoint, without PI05_FUSION*
@@ -159,6 +171,8 @@ The full checkpoint stays the one to fine-tune or to serve under the mask; the d
 ## Tests
 
 `python tests/truncate_checkpoint_check.py` checks the checkpoint truncation on CPU (no torch needed).
+`python tests/fusion_metadata_check.py` checks the `fusion.json` record on CPU (torch needed): round trip, resolution
+against the variables at serving and training time, the truncation script's record.
 `python tests/fusion_mask_check.py --skip-integration` runs the mask-construction checks on CPU; with
 `--ckpt <pytorch weights dir>` on a GPU it also verifies that the masks change the model outputs (no silent no-op) and
 that the N = 18 mask is bit-identical to Dense.

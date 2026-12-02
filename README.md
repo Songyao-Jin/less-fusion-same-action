@@ -117,14 +117,18 @@ For the other four pairs the dense model is the upstream release: `pi05_libero` 
 ([lingbot-va-posttrain-libero-long](https://huggingface.co/robbyant/lingbot-va-posttrain-libero-long) for LIBERO-Long).
 
 **Control arm of Appendix F.2.** The cross-only random arm of Motus × LIBERO (Table 22) is
-[🤗 less-fusion-motus-libero-random-cross](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross); evaluate it
-with `--fusion random_cross --random_seed 42` (see the Motus README).
+[🤗 less-fusion-motus-libero-random-cross](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross); its
+`fusion.json` records the pattern (`random_cross`, seed 42), so the Motus evaluators pick it up without flags.
 
 **Using a checkpoint**
 
-- Evaluate it under the pattern it was trained with (the flags are in the next section): the mask is applied inside
-  attention at forward time and is not stored in the weights. The deployment checkpoint needs no flag; its depth is in
-  its own metadata.
+- **A checkpoint carries its fusion pattern.** Training writes it into the checkpoint (InternVLA-A1: `fusion` /
+  `fusion_layers` / `random_seed` in `config.json`; π0.5 and Motus: `fusion.json` next to the weights; LingBot-VA:
+  `layer_cutoff` / `pruning_mode` / `random_seed` in `transformer/config.json`), and evaluation reads it by default.
+  The fusion flags and variables of the next section are optional at evaluation time; one that disagrees with the
+  record is refused. A checkpoint without the record (the upstream releases, checkpoints written before the record
+  existed) is evaluated as before: under the flags given, dense by default. The deployment checkpoint needs no flag;
+  its depth and its pattern are in its own metadata.
 - InternVLA-A1 loads by repo id (`--ckpt Songyao-Jin/<name>`). π0.5, Motus and LingBot-VA: download the repo and point the
   launcher at the directory.
 - LingBot-VA repos hold `transformer/` only; link `vae/`, `text_encoder/` and `tokenizer/` from the upstream checkpoint
@@ -193,9 +197,12 @@ half, *early-half fusion*) and **Random** (half of each expert's attention block
 | Motus | 30 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` (`random_cross`: the cross-only control of Appendix F.2) |
 | LingBot-VA | 30 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
-π0.5 and LingBot-VA read the pattern from environment variables, so their upstream entry points keep their command
-lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is `fusion_layers=N`; a different seed is
-a different random mask.
+These select the pattern at training time: π0.5 and LingBot-VA read it from environment variables, so their upstream
+entry points keep their command lines; InternVLA-A1 and Motus take flags. Every checkpoint written by this code records
+its pattern, and evaluation reads the record by default (`auto`), so the same flags are optional there and are checked
+against the record. With no flag, a new training run inherits the pattern of the checkpoint it starts from; an explicit
+flag wins when starting from an init checkpoint and must agree with the record when resuming. Early-layer fusion with
+another N is `fusion_layers=N`; a different seed is a different random mask.
 
 **Training.** Each policy directory has two launchers, `scripts/less_fusion/train_robotwin.sh` and
 `scripts/less_fusion/train_libero.sh`, which take `early | random` and reproduce the paper's sparse arms with the
@@ -308,7 +315,7 @@ The deployment code is in each policy's `deploy/` directory (Motus is not part o
 | InternVLA-A1 | Und and Gen layers ≥ N (`QwenA1Config.backbone_num_layers`) | [`models/InternVLA-A1/deploy/`](models/InternVLA-A1/deploy/): `truncate_checkpoint.py`, `check_equivalence.py`, `bench.py` |
 | LingBot-VA | The historical KV cache of layers ≥ N (`structural_cut`, `LINGBOT_STRUCTURAL_CUT=1` at the server; the weights are unchanged) | [`models/lingbot-va/deploy/`](models/lingbot-va/deploy/): `bench.py` |
 
-A deployment checkpoint carries its depth in its own metadata and is evaluated or served without any fusion flag; the
+A deployment checkpoint carries its depth and its pattern in its own metadata and is evaluated or served without any fusion flag; the
 equivalence gates check that it produces the same actions as the full checkpoint under the mask (details in the
 policy READMEs).
 

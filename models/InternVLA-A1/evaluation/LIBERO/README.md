@@ -40,17 +40,20 @@ rendering); `LIBERO_ROOT` is added to `PYTHONPATH` by the pool.
 # single worker (debug)
 PYTHONPATH=/path/to/LIBERO MUJOCO_GL=egl python evaluation/LIBERO/inference_libero_eval.py \
     --args.ckpt_path outputs/qwena1/<run>/checkpoints/050000/pretrained_model \
-    --args.fusion early --args.fusion_layers 14 --args.task_pairs spatial:0,goal:3 --args.test_num 5
+    --args.task_pairs spatial:0,goal:3 --args.test_num 5
 
 # the paper's protocol: 4 suites x 10 tasks x 50 episodes, 8 GPUs x 2 workers
 LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3 4 5 6 7" PER_GPU=2 SUITES=all \
     bash evaluation/LIBERO/eval_pool_libero.sh new \
-         --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion random --test-num 50 --tag random_50k --yes
+         --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag random_50k --yes
 ```
 
-`--args.fusion` / `--fusion` must be the pattern the checkpoint was trained with: the mask lives in the forward pass,
-not in the checkpoint. The worker logs `[fusion] ...` with the removed blocks at start-up and, after the first
-forward, the sequence layout the mask used; the pool's `run_meta.json` records the pattern. The pool needs bash ≥ 5.1.
+The pattern comes from the checkpoint: `--args.fusion auto` / `--fusion auto` (the defaults) read the
+`fusion` / `fusion_layers` / `random_seed` record of its `config.json`. An explicit `--args.fusion` / `--fusion` is
+optional and must agree with the record; a checkpoint written before the record existed is evaluated dense by default
+or under the flags given. The worker logs `[fusion] ...` with the removed blocks and the source of the pattern at
+start-up and, after the first forward, the sequence layout the mask used; the pool's `run_meta.json` records the
+flags and the checkpoint's record. The pool needs bash ≥ 5.1.
 
 Outputs: `<output_root>/eval_pool_libero_<ts>_<tag>/run_meta.json` (the pool's settings) and, under `run/`,
 `results.jsonl` (one line per task), `errors.jsonl` (crashed tasks, retried on `resume`), `summary.json` (per-suite

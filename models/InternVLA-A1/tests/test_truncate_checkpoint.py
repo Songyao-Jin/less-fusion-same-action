@@ -4,8 +4,11 @@
 
   1. Und/Gen layers >= N are removed, every other tensor is kept byte for byte with its dtype and shape, data offsets
      stay contiguous and the file size matches the header.
-  2. config.json gets backbone_num_layers = N; stats.json is copied, train_config.json (local paths of the training run) is not.
+  2. config.json gets backbone_num_layers = N and the fusion record early / N; stats.json is copied, train_config.json
+     (local paths of the training run) is not.
   3. A checkpoint that is already truncated, or an N outside [1, depth-1], is refused.
+  4. A source recording early / N is accepted and its record kept; a source recording early / another N, random or dense
+     is refused (also under --dry-run).
 """
 import json
 import struct
@@ -22,7 +25,7 @@ import truncate_checkpoint as tc  # noqa: E402
 DEPTH = 4
 
 
-def synthetic_checkpoint(root: Path) -> dict:
+def synthetic_checkpoint(root: Path, config: dict | None = None) -> dict:
     """model.safetensors with 4-layer Und/Gen/Act towers plus a few non-layer tensors; returns key -> bytes."""
     tensors = {}
     rng_state = 1
@@ -54,7 +57,7 @@ def synthetic_checkpoint(root: Path) -> dict:
         f.write(hb)
         for k in order:
             f.write(tensors[k][2])
-    (root / "config.json").write_text(json.dumps({"type": "qwena1", "chunk_size": 50}))
+    (root / "config.json").write_text(json.dumps(config or {"type": "qwena1", "chunk_size": 50}))
     (root / "stats.json").write_text("{}")
     (root / "train_config.json").write_text("{}")
     return {k: v[2] for k, v in tensors.items()}
@@ -106,8 +109,9 @@ def main():
 
         cfg = json.loads((dst / "config.json").read_text())
         assert cfg["backbone_num_layers"] == N and cfg["type"] == "qwena1", cfg
+        assert (cfg["fusion"], cfg["fusion_layers"], cfg["random_seed"]) == ("early", N, 42), cfg
         assert (dst / "stats.json").exists() and not (dst / "train_config.json").exists()
-        print(f"2. config.json backbone_num_layers={N}, stats.json copied, train_config.json skipped ✓")
+        print(f"2. config.json backbone_num_layers={N} + record fusion=early fusion_layers={N}, stats.json copied, train_config.json skipped ✓")
 
         run([dst, tmp / "again", "--layers", 1], expect_ok=False)          # already truncated
         run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)        # N == depth
@@ -115,6 +119,25 @@ def main():
         r = run([src, tmp / "dry", "--layers", N, "--dry-run"])
         assert "[plan]" in r.stdout and not (tmp / "dry").exists()
         print("3. refuses an already-truncated checkpoint and N outside [1, depth-1]; --dry-run writes nothing ✓")
+
+        def source_with(record, name):
+            d = tmp / name
+            d.mkdir()
+            synthetic_checkpoint(d, {"type": "qwena1", "chunk_size": 50, **record})
+            return d
+        ok_src = source_with({"fusion": "early", "fusion_layers": N, "random_seed": 7}, "rec_ok")
+        r = run([ok_src, tmp / "rec_ok_out", "--layers", N])
+        assert f"records early-layer fusion with N = {N}" in r.stdout, r.stdout
+        cfg = json.loads((tmp / "rec_ok_out" / "config.json").read_text())
+        assert (cfg["fusion"], cfg["fusion_layers"], cfg["random_seed"], cfg["backbone_num_layers"]) == ("early", N, 7, N), cfg
+        for record, name in (({"fusion": "early", "fusion_layers": N + 1}, "rec_otherN"),
+                             ({"fusion": "random", "random_seed": 42}, "rec_random"),
+                             ({"fusion": "dense"}, "rec_dense")):
+            bad = source_with(record, name)
+            run([bad, tmp / f"{name}_out", "--layers", N], expect_ok=False)
+            run([bad, tmp / f"{name}_dry", "--layers", N, "--dry-run"], expect_ok=False)
+            assert not (tmp / f"{name}_out").exists() and not (tmp / f"{name}_dry").exists()
+        print(f"4. a source recording early/{N} is accepted and kept; early/{N + 1}, random and dense sources are refused (also --dry-run) ✓")
     print("all checks passed")
 
 

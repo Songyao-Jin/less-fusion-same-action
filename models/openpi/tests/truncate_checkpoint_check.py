@@ -4,9 +4,11 @@
 
   1. PaliGemma text layers >= N are removed, every other tensor (expert, SigLIP, projections) is kept byte for byte
      with its dtype and shape, data offsets stay contiguous and the file size matches the header.
-  2. structural_prune.json carries prefix_num_layers = N; assets/ is copied; other *.safetensors files, optimizer.pt
-     and metadata.pt are not.
+  2. structural_prune.json carries prefix_num_layers = N and fusion.json records early / N (num_layers = the expert
+     depth); assets/ is copied; other *.safetensors files, optimizer.pt and metadata.pt are not.
   3. An already-truncated directory and an N outside [1, depth-1] are refused.
+  4. A source whose fusion.json records early / N is accepted and the file carried over unchanged; a source recording
+     early / another N, random or dense is refused and nothing is written.
 """
 import json
 import struct
@@ -102,9 +104,12 @@ def main():
 
         marker = json.loads((dst / tc.MARKER).read_text())
         assert marker["prefix_num_layers"] == N, marker
+        fusion = json.loads((dst / tc.FUSION_JSON).read_text())
+        assert (fusion["fusion"], fusion["fusion_layers"], fusion["random_seed"], fusion["num_layers"]) == ("early", N, None, DEPTH), fusion
+        assert fusion["format"] == "less-fusion/fusion-v1", fusion
         assert (dst / "assets" / "norm_stats.json").exists() and not (dst / "model_raw.safetensors").exists()
         assert not (dst / "optimizer.pt").exists() and not (dst / "metadata.pt").exists()
-        print(f"2. {tc.MARKER} prefix_num_layers={N}; assets/ copied; model_raw.safetensors / optimizer.pt / metadata.pt skipped ✓")
+        print(f"2. {tc.MARKER} prefix_num_layers={N}; {tc.FUSION_JSON} early/{N}; assets/ copied; model_raw.safetensors / optimizer.pt / metadata.pt skipped ✓")
 
         run([dst, tmp / "again", "--layers", 1], expect_ok=False)
         run([src, tmp / "bad", "--layers", DEPTH], expect_ok=False)
@@ -112,6 +117,26 @@ def main():
         r = run([src, tmp / "dry", "--layers", N, "--dry-run"])
         assert "[plan]" in r.stdout and not (tmp / "dry").exists()
         print("3. refuses an already-truncated directory and N outside [1, depth-1]; --dry-run writes nothing ✓")
+
+        def source_with(record, name):
+            d = tmp / name
+            d.mkdir()
+            synthetic_checkpoint(d)
+            (d / tc.FUSION_JSON).write_text(json.dumps(record, indent=2) + "\n")
+            return d
+        ok_src = source_with({"fusion": "early", "fusion_layers": N, "random_seed": None, "num_layers": DEPTH,
+                              "format": "less-fusion/fusion-v1", "note": "test"}, "rec_ok")
+        r = run([ok_src, tmp / "rec_ok_out", "--layers", N])
+        assert f"records early-layer fusion with N = {N}" in r.stdout, r.stdout
+        assert (tmp / "rec_ok_out" / tc.FUSION_JSON).read_bytes() == (ok_src / tc.FUSION_JSON).read_bytes()
+        for record, name in (({"fusion": "early", "fusion_layers": N + 1}, "rec_otherN"),
+                             ({"fusion": "random", "random_seed": 42}, "rec_random"),
+                             ({"fusion": "dense"}, "rec_dense")):
+            bad = source_with(record, name)
+            run([bad, tmp / f"{name}_out", "--layers", N], expect_ok=False)
+            run([bad, tmp / f"{name}_dry", "--layers", N, "--dry-run"], expect_ok=False)
+            assert not (tmp / f"{name}_out").exists() and not (tmp / f"{name}_dry").exists()
+        print(f"4. a source recording early/{N} is accepted and its {tc.FUSION_JSON} carried over; early/{N + 1}, random and dense sources are refused ✓")
     print("all checks passed")
 
 

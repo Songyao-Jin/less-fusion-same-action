@@ -2,7 +2,7 @@
 # Data: data/libero/libero_converter.py output of HF `lerobot/libero` (4 suites, 1693 episodes); the canvas, text
 # prefix and qpos layout are defined once in data/libero/libero_common.py and shared with inference/libero/.
 # 15k optimizer updates from the dense run's 15k checkpoint, effective batch 256 (8 GPUs x 8 x 4), lr 5e-5 near-constant.
-# The mask is selected at launch: --fusion early --fusion_layers 15.
+# The mask is selected at launch: --fusion early --fusion_layers 15. The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 
 common:
   action_dim: 7          # LIBERO: OSC delta(6) + gripper (+1 close / -1 open); NOT normalized (like RoboTwin's raw qpos)

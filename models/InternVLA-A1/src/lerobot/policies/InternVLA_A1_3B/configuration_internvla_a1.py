@@ -26,6 +26,9 @@ from lerobot.utils.constants import OBS_IMAGES
 from lerobot.transforms.core import *
 from lerobot.policies.InternVLA_A1_3B.transform_internvla_a1 import Qwen3_VLProcessorTransformFn, UnifyQwenA1InputsTransformFn
 
+# Fusion patterns of "Less Fusion, Same Action" (= fusion_mask.MODES; not imported here because fusion_mask needs torch).
+FUSION_MODES = ("dense", "early", "random")
+
 
 @DatasetConfig.register_subclass("qwena1")
 @dataclass
@@ -148,6 +151,16 @@ class QwenA1Config(PreTrainedConfig):
     # checkpoint is evaluated WITHOUT a fusion mask. Inference only: the joint training forward raises.
     backbone_num_layers: int = 0
 
+    # The fusion pattern the checkpoint was trained under ("Less Fusion, Same Action"): recorded in config.json by the
+    # trainer (lerobot_train_with_fusion_mask.py) and read back by the evaluation harnesses, so a checkpoint carries its
+    # own pattern. fusion: dense | early | random. Only the parameter the mode uses matters: fusion_layers for early
+    # (layers >= fusion_layers lose cross-expert attention), random_seed for random (seed of the mask); dense uses
+    # neither. A config.json written before these fields existed loads with the defaults, i.e. dense; the harnesses
+    # tell the two apart by reading the raw file (fusion_mask.fusion_fields_of).
+    fusion: str = "dense"
+    fusion_layers: int = 14
+    random_seed: int = 42
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -162,6 +175,23 @@ class QwenA1Config(PreTrainedConfig):
 
         if self.backbone_num_layers < 0:
             raise ValueError(f"backbone_num_layers must be >= 0, got {self.backbone_num_layers}")
+
+        self.validate_fusion()
+
+    def validate_fusion(self) -> None:
+        """The fusion record must be a valid pattern and must describe a deployment checkpoint. Also called by the
+        trainer after it assigns the fields (a dataclass does not re-validate on assignment)."""
+        if self.fusion not in FUSION_MODES:
+            raise ValueError(f"fusion must be one of {FUSION_MODES}, got {self.fusion!r}")
+        if self.fusion_layers < 0:
+            raise ValueError(f"fusion_layers must be >= 0, got {self.fusion_layers}")
+        n = self.backbone_num_layers
+        if n > 0 and (self.fusion == "random" or (self.fusion == "early" and self.fusion_layers != n)):
+            raise ValueError(
+                f"backbone_num_layers={n} builds early-layer fusion with N = {n} into the model; fusion={self.fusion!r} "
+                f"fusion_layers={self.fusion_layers} cannot describe it (allowed: early with fusion_layers = {n}, or dense "
+                f"for a deployment checkpoint written before the fusion fields existed)"
+            )
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""

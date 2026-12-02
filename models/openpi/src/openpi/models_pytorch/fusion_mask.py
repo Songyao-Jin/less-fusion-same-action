@@ -7,9 +7,13 @@ an Action query natively reads two key blocks:
     "within" : keys [prefix_len, prefix_len + suffix_len)  -> the other action tokens (within-expert block)
 Und queries only ever read Und keys, so the Und stream is never sparsified.
 
-The fusion pattern is read from environment variables so that training (scripts/train_pytorch.py) and serving
-(scripts/serve_policy.py) apply the *identical* mask without any config plumbing. The mask is applied at forward
-time and is NOT baked into the weights: serve a checkpoint with the same variables it was trained with.
+The fusion pattern is selected with environment variables at training time, and a checkpoint carries its pattern:
+scripts/train_pytorch.py writes it to `fusion.json` next to model.safetensors, and serving
+(policies/policy_config.create_trained_policy) reads it back by default, so no variables are needed to serve a
+checkpoint trained with this code. The variables are optional at serving time and must agree with the record
+(`resolve_checkpoint_spec`), otherwise loading is refused; a checkpoint without `fusion.json` (upstream releases, older
+runs) is served under the variables as before, dense by default. The mask is applied at forward time, not baked into
+the weights.
 
     PI05_FUSION          dense | early | random   (default: dense = the native connectivity)
     PI05_FUSION_LAYERS   int, default 9 (early only). The first N layers keep the native connectivity; layers >= N
@@ -37,13 +41,17 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import logging
 import os
+import pathlib
 
 import numpy as np
 import torch
 
 _MODES = ("dense", "early", "random")
+FUSION_JSON = "fusion.json"                 # written next to model.safetensors by scripts/train_pytorch.py
+FUSION_FORMAT = "less-fusion/fusion-v1"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,24 +103,33 @@ class FusionSpec:
         )
 
 
-def spec_from_env() -> FusionSpec:
+def spec_from_env(base: FusionSpec | None = None) -> FusionSpec:
+    """The spec described by the PI05_FUSION* variables; a variable that is not set takes its value from `base`
+    (default: the module defaults), so a comparison with a checkpoint's record only involves the variables actually set."""
+    d = base or FusionSpec()
     return FusionSpec(
-        mode=os.environ.get("PI05_FUSION", "dense").strip().lower(),
-        fusion_layers=int(os.environ.get("PI05_FUSION_LAYERS", "9")),
-        seed=int(os.environ.get("PI05_RANDOM_SEED", "42")),
-        num_layers=int(os.environ.get("PI05_NUM_LAYERS", "18")),
+        mode=os.environ.get("PI05_FUSION", d.mode).strip().lower(),
+        fusion_layers=int(os.environ.get("PI05_FUSION_LAYERS", d.fusion_layers)),
+        seed=int(os.environ.get("PI05_RANDOM_SEED", d.seed)),
+        num_layers=int(os.environ.get("PI05_NUM_LAYERS", d.num_layers)),
     )
 
 
+def env_is_explicit() -> bool:
+    """True when the pattern was given on the command line (PI05_FUSION set), as opposed to the module defaults."""
+    return "PI05_FUSION" in os.environ
+
+
 _SPEC: FusionSpec | None = None
+_SPEC_SOURCE: str | None = None   # "env" (get_spec) | "caller" (set_spec) | "checkpoint" (resolve_*): who set _SPEC
 
 
 def get_spec() -> FusionSpec:
-    """Process-wide spec, read once from the environment (logged on first use)."""
-    global _SPEC  # noqa: PLW0603
+    """Process-wide spec, read once from the environment (logged on first use) unless a resolver or a caller set it."""
+    global _SPEC, _SPEC_SOURCE  # noqa: PLW0603
     if _SPEC is None:
-        _SPEC = spec_from_env()
-        logging.info("[fusion] %s", _SPEC.describe())
+        _SPEC, _SPEC_SOURCE = spec_from_env(), "env"
+        logging.info("[fusion] %s (PI05_FUSION* / defaults)", _SPEC.describe())
         if _SPEC.mode == "random" and "PI05_RANDOM_SEED" not in os.environ:
             # A random mask is only reproducible with its own seed: serving a checkpoint under a
             # different seed silently applies the WRONG mask.
@@ -124,10 +141,132 @@ def get_spec() -> FusionSpec:
     return _SPEC
 
 
-def set_spec(spec: FusionSpec | None) -> None:
-    """Override the process-wide spec (tests / notebooks). None -> re-read env on next use."""
-    global _SPEC  # noqa: PLW0603
-    _SPEC = spec
+def set_spec(spec: FusionSpec | None, source: str = "caller") -> None:
+    """Override the process-wide spec (tests / notebooks / deploy/bench.py). None -> re-read env on next use.
+    A caller-pinned spec is never replaced by a checkpoint's record (resolve_checkpoint_spec only logs the record)."""
+    global _SPEC, _SPEC_SOURCE  # noqa: PLW0603
+    _SPEC, _SPEC_SOURCE = spec, (None if spec is None else source)
+
+
+def spec_source() -> str | None:
+    return _SPEC_SOURCE
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Checkpoint metadata: fusion.json next to model.safetensors
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def same_pattern(a: FusionSpec, b: FusionSpec) -> bool:
+    """Same mask, not dataclass equality: dense ignores layers and seed, early ignores the seed, random the layers."""
+    if a.mode != b.mode or a.num_layers != b.num_layers:
+        return False
+    if a.mode == "early":
+        return a.fusion_layers == b.fusion_layers
+    if a.mode == "random":
+        return a.seed == b.seed
+    return True
+
+
+def spec_to_dict(spec: FusionSpec, note: str = "") -> dict:
+    """The fusion.json content; the parameter a mode does not use is null."""
+    return {
+        "fusion": spec.mode,
+        "fusion_layers": spec.fusion_layers if spec.mode == "early" else None,
+        "random_seed": spec.seed if spec.mode == "random" else None,
+        "num_layers": spec.num_layers,
+        "format": FUSION_FORMAT,
+        "note": note,
+    }
+
+
+def read_fusion_json(ckpt_dir) -> FusionSpec | None:
+    """The pattern recorded in <ckpt_dir>/fusion.json, or None when the checkpoint carries no record."""
+    path = pathlib.Path(ckpt_dir) / FUSION_JSON
+    if not path.is_file():
+        return None
+    d = json.loads(path.read_text())
+    try:
+        fusion_layers = d.get("fusion_layers")
+        seed = d.get("random_seed")
+        return FusionSpec(
+            mode=str(d["fusion"]).strip().lower(),
+            fusion_layers=int(fusion_layers) if fusion_layers is not None else 9,
+            seed=int(seed) if seed is not None else 42,
+            num_layers=int(d.get("num_layers") or 18),
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"malformed {path}: {e}") from e
+
+
+def write_fusion_json(ckpt_dir, spec: FusionSpec, note: str = "") -> pathlib.Path:
+    path = pathlib.Path(ckpt_dir) / FUSION_JSON
+    path.write_text(json.dumps(spec_to_dict(spec, note), indent=2) + "\n")
+    return path
+
+
+def resolve_checkpoint_spec(ckpt_dir) -> tuple[FusionSpec, str]:
+    """Serving / evaluation: fix the process-wide spec for the checkpoint in <ckpt_dir>. Returns (spec, source).
+
+      * a caller-pinned spec (set_spec) wins; the record, if any, is only logged;
+      * the checkpoint carries fusion.json: with no PI05_FUSION in the environment the record is used; with the
+        variables set they must describe the same pattern (same_pattern), otherwise ValueError;
+      * no fusion.json: the variables / defaults, exactly as before the record existed.
+    """
+    global _SPEC, _SPEC_SOURCE  # noqa: PLW0603
+    recorded = read_fusion_json(ckpt_dir)
+    if _SPEC is not None and _SPEC_SOURCE == "caller":
+        if recorded is not None and not same_pattern(_SPEC, recorded):
+            logging.info("[fusion] caller-pinned %s; %s records %s (ignored)", _SPEC.describe(), FUSION_JSON, recorded.describe())
+        return _SPEC, "caller"
+    if recorded is None:
+        if _SPEC_SOURCE == "checkpoint":
+            set_spec(None)   # a previous checkpoint's record must not leak into this one
+        return get_spec(), "env"
+    if env_is_explicit():
+        requested = spec_from_env(base=recorded)
+        if not same_pattern(requested, recorded):
+            raise ValueError(
+                f"PI05_FUSION* describe {requested.describe()} but {pathlib.Path(ckpt_dir) / FUSION_JSON} records "
+                f"{recorded.describe()}: unset PI05_FUSION* to serve the checkpoint under its own pattern, or set the recorded one"
+            )
+        set_spec(recorded, "checkpoint")
+        logging.info("[fusion] %s (from %s; PI05_FUSION* agree)", recorded.describe(), FUSION_JSON)
+    else:
+        set_spec(recorded, "checkpoint")
+        logging.info("[fusion] %s (from %s)", recorded.describe(), FUSION_JSON)
+    return recorded, "checkpoint"
+
+
+def resolve_train_spec(*, resume_dir=None, init_dir=None) -> tuple[FusionSpec, str]:
+    """Training: fix the process-wide spec. Returns (spec, source).
+
+      * resuming a run whose checkpoint carries fusion.json: the record (PI05_FUSION* set to another pattern -> ValueError:
+        a run keeps its pattern);
+      * otherwise an explicit PI05_FUSION wins (a sparse arm trained from a dense init is the normal recipe);
+      * otherwise the record of the init checkpoint (pytorch_weight_path) is inherited; otherwise dense.
+    Fails fast on a mistyped variable (FusionSpec validates).
+    """
+    resumed = read_fusion_json(resume_dir) if resume_dir else None
+    if resumed is not None:
+        if env_is_explicit() and not same_pattern(spec_from_env(base=resumed), resumed):
+            raise ValueError(
+                f"PI05_FUSION* describe {spec_from_env(base=resumed).describe()} but the resumed checkpoint "
+                f"{resume_dir} records {resumed.describe()}: a run keeps its pattern (unset the variables)"
+            )
+        set_spec(resumed, "checkpoint")
+        logging.info("[fusion] %s (resumed checkpoint %s)", resumed.describe(), resume_dir)
+        return resumed, "resumed checkpoint"
+    if resume_dir is not None or env_is_explicit():
+        set_spec(None)
+        return get_spec(), "PI05_FUSION*"   # an old resumed run without the record, or the launcher's explicit arm
+    init = read_fusion_json(init_dir) if init_dir else None
+    if init is not None:
+        set_spec(init, "checkpoint")
+        logging.info("[fusion] %s (inherited from %s/%s)", init.describe(), init_dir, FUSION_JSON)
+        return init, "init checkpoint"
+    set_spec(None)
+    return get_spec(), "default"
 
 
 def apply_fusion_mask(

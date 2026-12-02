@@ -99,7 +99,8 @@ def create_policy(args: Args) -> _policy.Policy:
 def main(args: Args) -> None:
     from openpi.models_pytorch import fusion_mask as _fusion_mask
 
-    _fusion_mask.get_spec()  # fail fast on a mistyped PI05_FUSION* variable; logs the pattern once
+    _fusion_mask.spec_from_env()  # fail fast on a mistyped PI05_FUSION* variable; the pattern itself is resolved against
+    # the checkpoint's fusion.json (and logged once) in create_trained_policy
     policy = create_policy(args)
     policy_metadata = policy.metadata
 

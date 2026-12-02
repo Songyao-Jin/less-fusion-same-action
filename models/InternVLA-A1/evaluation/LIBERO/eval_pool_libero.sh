@@ -20,17 +20,20 @@
 #
 # Flags for 'new':
 #   --ckpt PATH              checkpoint dir (.../checkpoints/<step>/pretrained_model) or HF repo id      (required)
-#   --fusion MODE            dense (default) | early | random: the pattern the checkpoint was TRAINED with (the mask
-#                            is not stored in the checkpoint; evaluating under another pattern is meaningless)
-#   --fusion-layers N        early: layers >= N without cross-expert attention       (default: 14)
-#   --random-seed S          random: seed of the mask                                (default: 42)
+#   --fusion MODE            auto (default) | dense | early | random. The checkpoint carries its pattern: auto evaluates
+#                            the fusion / fusion_layers / random_seed recorded in its config.json (dense for a checkpoint
+#                            written before the record existed). An explicit MODE is optional and is checked against
+#                            the record: a different one is refused (evaluating under another pattern is meaningless).
+#   --fusion-layers N        early (explicit only): layers >= N without cross-expert attention   (default: 14)
+#   --random-seed S          random (explicit only): seed of the mask                            (default: 42)
 #   --test-num INT           episodes per (suite, task_idx)                          (default: 50)
 #   --task-indices "0 1 .."  subset of the task indices                              (default: 0..9)
 #   --tasks-per-worker K     pairs per worker process                                (default: 1)
 #   --tag STR                suffix of the run dir name
 #   --output-root PATH       default evaluation/LIBERO/output
 #   --no-videos              do not save rollout mp4s
-#   --extra-args "..."       verbatim extra --args.* flags for inference_libero_eval.py
+#   --extra-args "..."       verbatim extra --args.* flags for inference_libero_eval.py (not the fusion flags: use
+#                            --fusion / --fusion-layers / --random-seed, so the record check and run_meta see them)
 #   --yes, -y                skip the confirmation prompt
 #
 # Examples:
@@ -39,8 +42,9 @@
 #          --ckpt outputs/qwena1/<run>/checkpoints/040000/pretrained_model --test-num 50 --tag dense_40k --yes
 #   LIBERO_ROOT=/path/to/LIBERO GPUS="0 1 2 3" PER_GPU=2 \
 #     bash evaluation/LIBERO/eval_pool_libero.sh new \
-#          --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --fusion early --fusion-layers 14 \
-#          --test-num 50 --tag early14_50k --yes
+#          --ckpt outputs/qwena1/<run>/checkpoints/050000/pretrained_model --test-num 50 --tag early14_50k --yes
+#          (no --fusion: the pattern comes from the checkpoint's config.json; a checkpoint written before the record
+#          existed takes --fusion early --fusion-layers 14 as before)
 #   LIBERO_ROOT=/path/to/LIBERO bash evaluation/LIBERO/eval_pool_libero.sh resume evaluation/LIBERO/output/eval_pool_libero_<ts>_<tag>
 ###############################################################################
 
@@ -86,7 +90,7 @@ fi
 shift
 
 CKPT=""
-FUSION="dense"
+FUSION="auto"
 FUSION_LAYERS="14"
 RANDOM_SEED="42"
 TEST_NUM="50"
@@ -105,8 +109,8 @@ parse_new_flags() {
             --fusion)
                 FUSION="$2"
                 case "$FUSION" in
-                    dense|early|random) ;;
-                    *) echo "ERROR: --fusion must be dense|early|random, got '$FUSION'"; exit 1 ;;
+                    auto|dense|early|random) ;;
+                    *) echo "ERROR: --fusion must be auto|dense|early|random, got '$FUSION'"; exit 1 ;;
                 esac
                 shift 2 ;;
             --fusion-layers) FUSION_LAYERS="$2"; shift 2 ;;
@@ -117,7 +121,12 @@ parse_new_flags() {
             --tasks-per-worker) TASKS_PER_WORKER="$2"; shift 2 ;;
             --output-root)   DEFAULT_OUTPUT_ROOT="$2"; shift 2 ;;
             --no-videos)     SAVE_VIDEOS=0; shift ;;
-            --extra-args)    EXTRA_ARGS="$2"; shift 2 ;;
+            --extra-args)
+                EXTRA_ARGS="$2"
+                if [[ "$EXTRA_ARGS" =~ --args\.(fusion|fusion_layers|random_seed)([\ =]|$) ]]; then
+                    echo "ERROR: give the pattern with --fusion / --fusion-layers / --random-seed, not inside --extra-args (tyro silently takes the last occurrence)"; exit 1
+                fi
+                shift 2 ;;
             --yes|-y)        ASSUME_YES=1; shift ;;
             *) echo "ERROR: unknown flag '$1' for 'new'"; exit 1 ;;
         esac
@@ -163,11 +172,35 @@ resolve_suites() {
     done
 }
 
+
+check_fusion_record() {
+    # The checkpoint carries its pattern (fusion / fusion_layers / random_seed in config.json). For a LOCAL checkpoint dir,
+    # print the record and refuse an explicit --fusion that differs, before any run dir exists; a Hub repo id is resolved
+    # by the workers (inference_*_eval.py does the same check after the download). No record (a checkpoint written before
+    # the fields existed): the flags are taken as given, dense by default, exactly as before.
+    [[ -f "${CKPT}/config.json" ]] || return 0
+    python3 - "${CKPT}/config.json" "${FUSION}" "${FUSION_LAYERS}" "${RANDOM_SEED}" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1])); mode, layers, seed = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+if "fusion" not in cfg:
+    sys.exit(0)
+rec = (cfg["fusion"], int(cfg.get("fusion_layers", 14)), int(cfg.get("random_seed", 42)))
+print(f"[fusion] config.json records fusion={rec[0]} fusion_layers={rec[1]} random_seed={rec[2]}")
+if mode == "auto":
+    sys.exit(0)
+same = mode == rec[0] and (mode != "early" or layers == rec[1]) and (mode != "random" or seed == rec[2])   # = fusion_mask.same_pattern
+if not same:
+    sys.exit(f"ERROR: --fusion {mode} (fusion_layers {layers}, random_seed {seed}) differs from the record above: "
+             f"drop --fusion (the default auto evaluates the recorded pattern) or pass the recorded one")
+PY
+}
+
 if [[ "${SUBCMD}" == "new" ]]; then
     parse_new_flags "$@"
     if [[ -z "${CKPT}" ]]; then
         echo "ERROR: --ckpt is required for 'new'"; exit 1
     fi
+    check_fusion_record
     if [[ -z "${TASK_INDICES_STR}" ]]; then
         TASK_INDICES_STR="${ALL_INDICES[*]}"
     fi
@@ -185,15 +218,19 @@ import json, sys
 import os
 parent, ckpt, fusion, layers, seed, tn, cfgs, idxs, tag, save_videos, extra_args, libero_root = sys.argv[1:13]
 cfg_path = os.path.join(ckpt, "config.json")
-structural = int(json.load(open(cfg_path)).get("backbone_num_layers", 0) or 0) if os.path.exists(cfg_path) else 0
+record = json.load(open(cfg_path)) if os.path.exists(cfg_path) else {}   # a Hub repo id: nothing local, the workers resolve it
+structural = int(record.get("backbone_num_layers", 0) or 0)
 meta = {
-    "meta_version": 3,
+    "meta_version": 4,
     "benchmark": "libero",
     "tag": tag,
     "ckpt_path": ckpt,
-    "fusion": fusion,
-    "fusion_layers": int(layers),
+    "fusion": fusion,                 # as given: "auto" = the pattern recorded in the checkpoint's config.json
+    "fusion_layers": int(layers),     # meaningful only with an explicit fusion
     "random_seed": int(seed),
+    # the record of a LOCAL checkpoint (None: no record, or a Hub repo id); the workers' run_meta_resume_*.json carry the
+    # resolved pattern and fusion_source
+    "checkpoint_fusion": ({k: record.get(k) for k in ("fusion", "fusion_layers", "random_seed")} if "fusion" in record else None),
     "test_num": int(tn),
     "task_configs": cfgs.split(),
     "task_indices": [int(i) for i in idxs.split()],
@@ -315,6 +352,7 @@ echo "PARENT       = ${PARENT}"
 echo "TAG          = ${TAG}"
 echo "CKPT         = ${CKPT}"
 case "${FUSION}" in
+    auto)   echo "FUSION       = auto (the pattern recorded in the checkpoint's config.json; dense for a checkpoint without the record)" ;;
     dense)  echo "FUSION       = dense (native attention)" ;;
     early)  echo "FUSION       = early (layers >= ${FUSION_LAYERS} without cross-expert attention)" ;;
     random) echo "FUSION       = random (seed ${RANDOM_SEED})" ;;

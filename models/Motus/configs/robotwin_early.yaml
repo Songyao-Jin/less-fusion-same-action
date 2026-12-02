@@ -1,7 +1,7 @@
 # Motus x RoboTwin 2.0, early-layer fusion arm (Less Fusion, Same Action).
 # Same recipe as the released Stage-3 checkpoint's fine-tuning: 40k optimizer updates, effective batch 256
 # (8 GPUs x micro-batch 4 x 8 accumulation), lr 5e-5 near-constant, warm-up 200. The mask is selected at launch:
-# --fusion early --fusion_layers 15. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh).
+# --fusion early --fusion_layers 15. Starting point: the released Motus_robotwin2 checkpoint (weights only; optimizer and schedule start fresh). The pattern is recorded in every checkpoint's pytorch_model/fusion.json.
 
 common:
   # Robot dimensions

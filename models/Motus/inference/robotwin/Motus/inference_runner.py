@@ -9,8 +9,9 @@ flow. One invocation of this script:
   - Atomically appends one line to <output_dir>/results.jsonl per task
     (success_rate / suc / test_num) so eval_pool_v2.sh's resume mechanism
     can skip already-done pairs on restart
-  - Installs the expert-connectivity mask (--fusion early|random) on the loaded
-    policy, exactly as training did (the mask is not stored in the checkpoint)
+  - Installs the expert-connectivity mask the checkpoint was trained with on the loaded policy,
+    exactly as training did: the pattern is read from the checkpoint's fusion.json (--fusion auto,
+    the default); explicit --fusion flags are optional and must agree with it
 
 Avoids re-loading model per task: critical for 100-task runs where each
 load is 1-3 minutes (would otherwise be 1-5 hours of pure model loading).
@@ -25,7 +26,7 @@ CLI:
       --vlm-path /path/to/Qwen3-VL-2B-Instruct \\
       --test-num 100 \\
       --seed 42 \\
-      [--fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
+      [--fusion auto (default: the checkpoint's fusion.json) | --fusion early --fusion_layers 15 | --fusion random --random_seed 42 | --fusion random_cross --random_seed 42]
 
 Behaviour:
   - Skips any (task_config, task_name) already present in <output_dir>/results.jsonl
@@ -79,11 +80,12 @@ def parse_args() -> argparse.Namespace:
                    help="Instruction sampling pool (passed to RoboTwin generate_episode_descriptions). "
                         "Matches Motus's deploy_policy.yml default.")
     p.add_argument("--policy-name", default="Motus")
-    # Expert-connectivity sparsification at eval: MUST match what the checkpoint was trained with
-    # (the mask is applied at forward time, not stored in the weights). Same flags as train/train.py.
-    p.add_argument("--fusion", type=str, default="dense", choices=["dense", "early", "random", "random_cross"])
-    p.add_argument("--fusion_layers", type=int, default=15, help="early: layers >= this keep only within-expert attention")
-    p.add_argument("--random_seed", type=int, default=42, help="random: seed of the mask")
+    # Expert-connectivity sparsification at eval: the pattern the checkpoint was trained with. auto (default) reads
+    # the checkpoint's fusion.json (dense for a checkpoint without the record); an explicit mode is optional and must
+    # agree with the record. Same flags as train/train.py.
+    p.add_argument("--fusion", type=str, default="auto", choices=["auto", "dense", "early", "random", "random_cross"])
+    p.add_argument("--fusion_layers", type=int, default=None, help="early: layers >= this keep only within-expert attention (record or 15)")
+    p.add_argument("--random_seed", type=int, default=None, help="random / random_cross: seed of the mask (record or 42)")
     return p.parse_args()
 
 
@@ -509,6 +511,11 @@ def run_one_pair(
 
 def main():
     args = parse_args()
+    from fusion_mask import describe_fusion, install_fusion_mask, layout_from_config, resolve_fusion
+    # The fusion pattern, resolved against the checkpoint's fusion.json before the slow model load.
+    fusion_mode, fusion_layers, fusion_seed, fusion_source = resolve_fusion(
+        args.fusion, args.fusion_layers, args.random_seed, args.checkpoint)
+    print(f"[runner] fusion: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source})")
     pairs = parse_pairs(args.task_pairs)
 
     output_dir = Path(args.output_dir).resolve()
@@ -555,14 +562,13 @@ def main():
     # ---------------------------- expert-connectivity mask (after model load)
     # Same wiring as train/train.py: install on policy.model (the raw Motus instance) and set
     # MOTUS_FUSION_MASK so attention.py routes the joint self-attention through the eager path.
-    if args.fusion != "dense":
-        from fusion_mask import install_fusion_mask, layout_from_config
+    if fusion_mode != "dense":
         L_v, L_a = layout_from_config(policy.config_dict["common"])
-        install_fusion_mask(policy.model, mode=args.fusion, fusion_layers=args.fusion_layers,
-                            random_seed=args.random_seed, L_v=L_v, L_a=L_a, is_main_process=True)
+        install_fusion_mask(policy.model, mode=fusion_mode, fusion_layers=fusion_layers,
+                            random_seed=fusion_seed, L_v=L_v, L_a=L_a, is_main_process=True)
         os.environ["MOTUS_FUSION_MASK"] = "1"
-        print(f"[runner] fusion mask installed: {args.fusion} fusion_layers={args.fusion_layers} "
-              f"random_seed={args.random_seed} L_v={L_v} L_a={L_a}; MOTUS_FUSION_MASK=1")
+        print(f"[runner] fusion mask installed: {describe_fusion(fusion_mode, fusion_layers, fusion_seed)} ({fusion_source}) "
+              f"L_v={L_v} L_a={L_a}; MOTUS_FUSION_MASK=1")
 
     # Disable the per-inference frame-grid PNG dump (deploy_policy.py:81 hardcodes
     # save_images=True). For a 100-task full eval that's ~75 GB of pure debug
@@ -590,8 +596,8 @@ def main():
         # always append result (even errors, so resume can see them with "error")
         append_result(results_jsonl, record)
 
-        if i == 0 and args.fusion != "dense" and "error" not in record:
-            # The mask lives in the forward pass, not in the checkpoint: make sure the hook actually fired.
+        if i == 0 and fusion_mode != "dense" and "error" not in record:
+            # The mask lives in the forward pass: make sure the hook actually fired.
             seen = {getattr(b.self_attn, "_observed_L_total", None) for b in policy.model.video_model.wan_model.blocks}
             seen.discard(None)
             if not seen:

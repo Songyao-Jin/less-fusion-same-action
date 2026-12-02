@@ -15,16 +15,16 @@ documentation (`TRAINING.md`, `INFERENCE.md`, `DATA_FORMAT.md` and the upstream 
 
 | Where | What |
 |---|---|
-| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation |
+| `train/fusion_mask.py` (identical copy in `inference/robotwin/Motus/fusion_mask.py`) | The sparsification mask (early-layer / random / cross-only random): a pre-softmax score mask installed on the 30 joint self-attention blocks, by the same code in training and evaluation; the checkpoint's fusion record (`fusion.json`: write, read, resolve against the flags) |
 | `bak/wan/modules/attention.py`, `bak/wan/modules/model.py` (both copies) | An eager attention path that applies the mask when `MOTUS_FUSION_MASK=1`; the joint self-attention hands its module to the hook |
-| `train/train.py` | `--fusion / --fusion_layers / --random_seed`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
+| `train/train.py` | `--fusion / --fusion_layers / --random_seed` (default `auto`: the record of the checkpoint the run starts from), the pattern written to every checkpoint's `pytorch_model/fusion.json`; steps counted in optimizer updates with gradient accumulation (`accelerator.accumulate`, counter kept in step with DeepSpeed across epochs), so `max_steps` and the intervals are optimizer updates; gradient clipping only outside DeepSpeed; a collective final save; `finetune.filter_action_io` |
 | `models/motus.py` | `load_pretrain_weights(filter_action_io=False)` keeps the trained action encoder / decoder when starting from a Stage-3 checkpoint |
 | `configs/robotwin_{early,random}.yaml`, `configs/libero{,_early,_random,_random_cross}.yaml` | The paper's arms (and the cross-only random control of Appendix F.2) |
 | `data/libero/`, `data/robotwin2/` | LIBERO converter (HF `lerobot/libero` → Motus layout) with a `state_action_split` dataset option; a multi-GPU T5 fix in the RoboTwin converter, whose `config.yml` now writes the T5 embeddings the dataset requires (`enable_t5_embeddings: true`) |
-| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask; `paths_config.yml` carries the fusion settings; T5 can stay on the CPU |
+| `inference/robotwin/Motus/` | RoboTwin 2.0 evaluation pool (`eval_pool_v2.sh`, `inference_runner.py`, `aggregate_results.py`; replaces upstream's `auto_eval.sh` / `eval.sh`) that loads the policy once per worker and installs the mask read from the checkpoint's `fusion.json` (`paths_config.yml` can pin it explicitly); T5 can stay on the CPU |
 | `inference/libero/` | LIBERO evaluation (`inference_libero_eval.py`, `eval_pool_libero.sh`) |
 | `scripts/less_fusion/` | Training launchers for the paper's arms |
-| `train/test_fusion_mask.py` | Mask unit tests (two pinned reference masks) |
+| `train/test_fusion_mask.py` | Mask unit tests (four pinned reference masks: random and cross-only random, seeds 42 and 7) and the fusion-record helpers |
 
 ## Fusion patterns: paper ↔ code
 
@@ -34,16 +34,21 @@ within-expert attention, the six off-diagonal ones are cross-expert attention.
 
 | Paper | Flags | Removed blocks |
 |---|---|---|
-| Dense | `--fusion dense` (default) | none |
+| Dense | `--fusion dense` (what a run inherits when its init checkpoint has no record) | none |
 | Early-layer fusion, N layers | `--fusion early --fusion_layers N` | the 6 cross-expert blocks of layers N–29 |
 | Early-half fusion (N = 15, the paper's setting) | `--fusion early --fusion_layers 15` | the same blocks of layers 15–29 (90 blocks) |
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
 | Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
 
-The same flags go to training (`train/train.py`) and to evaluation (`inference/robotwin/Motus/inference_runner.py`
-through `paths_config.yml`, `inference/libero/inference_libero_eval.py` through `--args.fusion ...`). The mask lives
-in the forward pass, not in the checkpoint: evaluate a checkpoint with the settings it was trained with. A different
-seed is a different random mask.
+The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern**: the trainer
+writes `fusion.json` next to the weights (`checkpoint_step_N/pytorch_model/fusion.json`) and both evaluators
+(`inference/robotwin/Motus/inference_runner.py` through `paths_config.yml`, `inference/libero/inference_libero_eval.py`
+through `--args.fusion`) read it by default (`auto`). Explicit evaluation flags are optional and are checked against the
+record: a different pattern is refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is
+evaluated as before: under the flags given, dense by default. With no `--fusion`, training inherits the record of the
+checkpoint it starts from (`finetune.checkpoint_path`), dense if none; an explicit `--fusion` wins when a new run starts
+from an init checkpoint and must agree with the record of a resumed checkpoint (`resume.checkpoint_path`). The mask
+itself lives in the forward pass. A different seed is a different random mask.
 
 ## Training
 
@@ -61,8 +66,9 @@ Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.
 with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
 `configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
 optimizer updates. Checkpoints are written to `checkpoints/<config>/<run_name>/checkpoint_step_N/pytorch_model/`,
-which is the directory the evaluators and `finetune.checkpoint_path` take. The configs assume 8 GPUs; on fewer GPUs
-raise `gradient_accumulation_steps` to keep the effective batch at 256.
+which is the directory the evaluators and `finetune.checkpoint_path` take; it holds the DeepSpeed model states and
+`fusion.json`, the run's fusion pattern. The configs assume 8 GPUs; on fewer GPUs raise `gradient_accumulation_steps`
+to keep the effective batch at 256.
 
 ### RoboTwin 2.0
 
@@ -92,8 +98,9 @@ The 15k dense checkpoint is released as
 [`Songyao-Jin/less-fusion-motus-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-dense): download it and
 set `finetune.checkpoint_path` to `<download>/pytorch_model` to train the sparse arms without the dense run. The cross-only
 random arm of Table 22 is released as
-[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross)
-(evaluate it with `--args.fusion random_cross --args.random_seed 42`).
+[`Songyao-Jin/less-fusion-motus-libero-random-cross`](https://huggingface.co/Songyao-Jin/less-fusion-motus-libero-random-cross).
+Both repos carry `pytorch_model/fusion.json`, so the evaluators pick the pattern up themselves
+(`--args.fusion random_cross --args.random_seed 42` is accepted as the same thing).
 
 ## Evaluation
 
@@ -103,8 +110,10 @@ expected sequence layout.
 ### RoboTwin 2.0
 
 Install `inference/robotwin/Motus/requirements.txt` into the RoboTwin environment and fill in
-`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths, the
-`fusion*` fields of the checkpoint (`t5_device: cpu` keeps ~11 GB of GPU memory free). Then, from this directory:
+`inference/robotwin/Motus/paths_config.yml`: RoboTwin checkout, environment, checkpoint and model paths
+(`t5_device: cpu` keeps ~11 GB of GPU memory free). The `fusion*` fields default to `auto`, the pattern recorded in the
+checkpoint's `fusion.json`; a checkpoint without the record (the upstream `Motus_robotwin2`, older runs) takes them as
+given, dense by default. Then, from this directory:
 
 ```bash
 bash inference/robotwin/Motus/eval_pool_v2.sh
@@ -120,13 +129,16 @@ The environment holds LIBERO (with robosuite), `tyro` and `imageio[ffmpeg]` on t
 
 ```bash
 MOTUS_LIBERO_ENV=<env> GPUS="0 1 2 3" bash inference/libero/eval_pool_libero.sh new \
-    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag> --extra-args "--args.fusion early --args.fusion_layers 15"
+    --ckpt <checkpoint_step_N/pytorch_model> --tag <tag>
 ```
 
-`--extra-args` carries the arm's pattern: `--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`
-or `--args.fusion random_cross --args.random_seed 42`; omit it for a dense checkpoint.
+The evaluator reads the arm's pattern from the checkpoint's `fusion.json`. `--extra-args` may still carry it
+explicitly (`--args.fusion early --args.fusion_layers 15`, `--args.fusion random --args.random_seed 42`,
+`--args.fusion random_cross --args.random_seed 42`), which is checked against the record; a checkpoint written before the
+record existed needs it.
 
 ## Tests
 
-`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random
-mask construction (two pinned reference masks), NaN safety, and that the evaluation copy of the module is identical.
+`python train/test_fusion_mask.py` (CPU): mask construction for both benchmarks' sequence layouts, the random and
+cross-only random mask construction (four pinned reference masks), NaN safety, the `fusion.json` record (round trip,
+lookup, resolution against the flags), and that the evaluation copy of the module is identical.

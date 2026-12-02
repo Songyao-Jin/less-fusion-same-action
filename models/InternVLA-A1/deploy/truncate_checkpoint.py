@@ -8,9 +8,13 @@ mask and no flags:
 
     python deploy/truncate_checkpoint.py <checkpoint_dir> <output_dir> --layers 14
 
+The checkpoint's fusion record (QwenA1Config.fusion / fusion_layers / random_seed in config.json) must say early-layer
+fusion with N = --layers; a checkpoint written before the record existed gets `fusion = early, fusion_layers = N`
+written into the output, so every deployment checkpoint carries its pattern and is evaluated without flags.
+
 Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
 for byte. The output is checked by re-reading it. The full checkpoint stays the one to evaluate under the fusion mask
-(--args.fusion early) or to fine-tune further; the truncated one is inference only.
+or to fine-tune further; the truncated one is inference only.
 """
 from __future__ import annotations
 
@@ -127,6 +131,16 @@ def main() -> None:
     config = json.loads(config_path.read_text())
     if int(config.get("backbone_num_layers", 0) or 0) > 0:
         sys.exit(f"{config_path} already has backbone_num_layers={config['backbone_num_layers']}: start from the full checkpoint")
+    recorded = config.get("fusion")
+    if recorded is not None:
+        rec_layers = int(config.get("fusion_layers", 14))
+        if recorded != "early":
+            sys.exit(f"{config_path} records fusion={recorded!r}: only a checkpoint trained under early-layer fusion can be truncated")
+        if rec_layers != layers:
+            sys.exit(f"{config_path} records early-layer fusion with N = {rec_layers}: --layers must be {rec_layers}")
+        print(f"[meta] config.json records early-layer fusion with N = {rec_layers}")
+    else:
+        print(f"[meta] config.json has no fusion record (written before the fields existed): recording fusion=early fusion_layers={layers}")
 
     header, metadata, data_start = read_header(weights)
     depths = {"und": depth(header, UND_LAYERS), "gen": depth(header, GEN_LAYERS), "act": depth(header, ACT_LAYERS)}
@@ -162,14 +176,16 @@ def main() -> None:
         else:
             shutil.copy2(entry, out_dir / entry.name)
         print(f"[copy] {entry.name}")
-    config["backbone_num_layers"] = layers
+    config.update({"backbone_num_layers": layers, "fusion": "early", "fusion_layers": layers})
+    config.setdefault("random_seed", 42)
     (out_dir / "config.json").write_text(json.dumps(config, indent=4) + "\n")
 
     out_weights = out_dir / "model.safetensors"
     expected = write_truncated(weights, out_weights, kept, header, metadata, data_start)
     verify(out_weights, kept, header, expected)
-    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); config.json: backbone_num_layers={layers}")
-    print("[done] evaluate it with the default --args.fusion dense: the fusion is built into the model")
+    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); "
+          f"config.json: backbone_num_layers={layers} fusion=early fusion_layers={layers}")
+    print("[done] evaluate it without fusion flags (--args.fusion auto reads config.json); early with fusion_layers = N is the same thing")
 
 
 if __name__ == "__main__":

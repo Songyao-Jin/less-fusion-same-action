@@ -9,6 +9,10 @@ variables:
 
     python deploy/truncate_checkpoint.py <checkpoint_dir> <output_dir> --layers 9
 
+The checkpoint's fusion record (fusion.json, written by scripts/train_pytorch.py) must say early-layer fusion with
+N = --layers and is carried over; a checkpoint written before the record existed gets a fusion.json recording early / N,
+so every deployment checkpoint carries its pattern.
+
 Pure Python (no torch / safetensors needed): the safetensors header is rewritten and the kept tensors are copied byte
 for byte. The output is checked by re-reading it. The full checkpoint stays the one to serve under the fusion
 variables or to fine-tune further; the truncated one is inference only.
@@ -25,6 +29,7 @@ from pathlib import Path
 PREFIX_LAYERS = "paligemma_with_expert.paligemma.model.language_model.layers."
 EXPERT_LAYERS = "paligemma_with_expert.gemma_expert.model.layers."
 MARKER = "structural_prune.json"
+FUSION_JSON = "fusion.json"   # the checkpoint's fusion record (openpi.models_pytorch.fusion_mask); kept torch-free here
 CHUNK = 64 << 20
 
 
@@ -117,6 +122,16 @@ def main() -> None:
         sys.exit(f"missing {weights}")
     if (src_dir / MARKER).exists():
         sys.exit(f"{src_dir / MARKER} exists: start from the full checkpoint")
+    src_fusion = json.loads((src_dir / FUSION_JSON).read_text()) if (src_dir / FUSION_JSON).exists() else None
+    if src_fusion is not None:
+        rec_mode, rec_layers = src_fusion.get("fusion"), src_fusion.get("fusion_layers")
+        if rec_mode != "early":
+            sys.exit(f"{src_dir / FUSION_JSON} records fusion={rec_mode!r}: only a checkpoint trained under early-layer fusion can be truncated")
+        if int(rec_layers if rec_layers is not None else -1) != layers:
+            sys.exit(f"{src_dir / FUSION_JSON} records early-layer fusion with N = {rec_layers}: --layers must be {rec_layers}")
+        print(f"[meta] {FUSION_JSON} records early-layer fusion with N = {rec_layers}")
+    else:
+        print(f"[meta] no {FUSION_JSON} (checkpoint written before the record existed): recording early-layer fusion with N = {layers}")
 
     header, metadata, data_start = read_header(weights)
     depths = {"prefix": depth(header, PREFIX_LAYERS), "expert": depth(header, EXPERT_LAYERS)}
@@ -162,8 +177,18 @@ def main() -> None:
         "source": src_dir.resolve().name,
         "note": "PaliGemma text layers >= prefix_num_layers removed; built by deploy/truncate_checkpoint.py",
     }, indent=2) + "\n")
-    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); {MARKER}: prefix_num_layers={layers}")
-    print("[done] serve it without PI05_FUSION*: the fusion is built into the model")
+    if src_fusion is None:   # the copy loop above carried an existing record over unchanged
+        (out_dir / FUSION_JSON).write_text(json.dumps({
+            "fusion": "early",
+            "fusion_layers": layers,
+            "random_seed": None,
+            "num_layers": depths["expert"],
+            "format": "less-fusion/fusion-v1",
+            "note": "early-layer fusion built into the model (PaliGemma text layers >= N removed); written by deploy/truncate_checkpoint.py",
+        }, indent=2) + "\n")
+    print(f"[done] {out_weights} ({expected / 2**30:.2f} GiB, {len(kept)} tensors); {MARKER}: prefix_num_layers={layers}; "
+          f"{FUSION_JSON}: early / {layers}")
+    print("[done] serve it without PI05_FUSION*: the fusion is built into the model and recorded in fusion.json")
 
 
 if __name__ == "__main__":

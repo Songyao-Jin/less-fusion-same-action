@@ -1,13 +1,18 @@
 #!/usr/bin/env python
 """RoboTwin 2.0 evaluation of InternVLA-A1 under a fusion pattern ("Less Fusion, Same Action").
 
-Loads the policy once, re-applies the fusion mask the checkpoint was trained with (--args.fusion dense | early |
-random, see lerobot.policies.InternVLA_A1_3B.fusion_mask) and iterates over (task_config, task_idx) pairs with the
-rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default, instruction_type unseen,
-30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per pair, resumable),
-crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from third_party/RoboTwin, as eval_pool.sh does.
-A deployment checkpoint (deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) is evaluated with the default
---args.fusion dense: the early-layer fusion is built into the model and no mask is installed.
+Loads the policy once, re-applies the fusion mask the checkpoint was trained with and iterates over (task_config,
+task_idx) pairs with the rollout protocol of evaluation/RoboTwin/inference.py (100 episodes per task by default,
+instruction_type unseen, 30 of the 50 predicted actions executed per chunk). Results go to results.jsonl (one line per
+pair, resumable), crashed pairs to errors.jsonl (retried on resume), the aggregate to summary.json. Run from
+third_party/RoboTwin, as eval_pool.sh does.
+
+The pattern comes from the checkpoint: --args.fusion auto (default) reads the fusion / fusion_layers / random_seed
+record of its config.json (lerobot.policies.InternVLA_A1_3B.fusion_mask.resolve_eval_spec). An explicit
+--args.fusion dense | early | random is optional and must agree with the record; a checkpoint without the record (written
+before the fields existed) is evaluated dense by default or under the flags given. A deployment checkpoint
+(deploy/truncate_checkpoint.py; backbone_num_layers in its config.json) needs no flag: the early-layer fusion is built
+into the model and no mask is installed.
 """
 import json
 import sys
@@ -49,9 +54,9 @@ from a1_eval_utils import (  # noqa: E402
 )
 from lerobot.policies.InternVLA_A1_3B.fusion_mask import (  # noqa: E402
     FusionSpec,
-    check_spec_for_checkpoint,
     fusion_meta_fields,
     install_eval_mask,
+    resolve_eval_spec,
     uninstall_eval_mask,
 )
 
@@ -62,9 +67,10 @@ class InferenceArgs:
 
     # ---- Checkpoint & fusion pattern ----
     ckpt_path: str = ""
-    fusion: str = "dense"          # dense | early | random: the pattern the checkpoint was trained with
-    fusion_layers: int = 14        # early: layers >= fusion_layers lose cross-expert attention
-    random_seed: int = 42          # random: seed of the mask
+    fusion: str = "auto"           # auto: the pattern recorded in the checkpoint's config.json (dense if it has none);
+                                   # dense | early | random: optional explicit pattern, must agree with the record
+    fusion_layers: int = 14        # early (explicit only): layers >= fusion_layers lose cross-expert attention
+    random_seed: int = 42          # random (explicit only): seed of the mask
 
     # ---- Task selection ----
     task_configs: tuple[str, ...] = ("demo_clean", "demo_randomized")
@@ -343,8 +349,12 @@ def main(args: InferenceArgs):
 
     if not args.ckpt_path:
         raise ValueError("Must provide --args.ckpt_path")
-    spec = FusionSpec(args.fusion, args.fusion_layers, args.random_seed)   # fails fast on a typo
-    check_spec_for_checkpoint(spec, resolve_ckpt_dir(args.ckpt_path))     # a deployment checkpoint refuses random / other N
+    ckpt_dir = resolve_ckpt_dir(args.ckpt_path)
+    requested = None if args.fusion == "auto" else FusionSpec(args.fusion, args.fusion_layers, args.random_seed)  # typo fails fast
+    spec, fusion_source = resolve_eval_spec(requested, ckpt_dir)   # record vs flags; a deployment checkpoint refuses random / other N
+    print(f"[fusion] {spec.describe()} (source: {fusion_source}; --args.fusion {args.fusion})", flush=True)
+    if requested is None and (args.fusion_layers != 14 or args.random_seed != 42):
+        print("[fusion] note: --args.fusion_layers / --args.random_seed are only read with an explicit --args.fusion", flush=True)
 
     # ---- Run directory (fresh or resumed) ----
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -388,15 +398,16 @@ def main(args: InferenceArgs):
         args.ckpt_path, args.stats_key, args.resize_size, dtype
     )
 
-    # ---- Install the fusion mask once (the mask is not in the checkpoint) ----
+    # ---- Install the fusion mask once (pattern resolved above from the checkpoint's record / the flags) ----
     install = install_eval_mask(policy, spec)
     print("=" * 80)
 
     # ---- Meta file (for reproducibility) ----
     meta = {
-        "meta_version": 3,
+        "meta_version": 4,
         "timestamp": timestamp,
         "ckpt_path": str(args.ckpt_path),
+        "fusion_flag": args.fusion,
         "task_configs": list(args.task_configs),
         "task_indices": list(args.task_indices),
         "test_num": args.test_num,
@@ -405,7 +416,7 @@ def main(args: InferenceArgs):
         "infer_horizon": args.infer_horizon,
         "action_horizon_size": args.action_horizon_size,
     }
-    meta.update(fusion_meta_fields(install))
+    meta.update(fusion_meta_fields(install, source=fusion_source))
     meta_name = f"run_meta_resume_{timestamp}.json" if args.resume_dir else "run_meta.json"
     with open(run_dir / meta_name, "w") as f:
         json.dump(meta, f, indent=2)

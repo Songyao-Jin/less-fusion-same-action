@@ -14,6 +14,8 @@
 #
 # Env: MOTUS_LIBERO_ENV (required: the Python env with LIBERO + the Motus deps), MOTUS_ROOT (repo),
 #      WAN_PATH / VLM_PATH (default <repo>/pretrained_models/...), CONFIG (default configs/libero.yaml).
+# Fusion pattern: the evaluator reads the checkpoint's pytorch_model/fusion.json (--args.fusion auto, its default);
+# explicit flags in --extra-args ("--args.fusion early --args.fusion_layers 15") are optional and must agree with it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
