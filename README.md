@@ -122,13 +122,9 @@ For the other four pairs the dense model is the upstream release: `pi05_libero` 
 
 **Using a checkpoint**
 
-- **A checkpoint carries its fusion pattern.** Training writes it into the checkpoint (InternVLA-A1: `fusion` /
-  `fusion_layers` / `random_seed` in `config.json`; π0.5 and Motus: `fusion.json` next to the weights; LingBot-VA:
-  `layer_cutoff` / `pruning_mode` / `random_seed` in `transformer/config.json`), and evaluation reads it by default.
-  The fusion flags and variables of the next section are optional at evaluation time; one that disagrees with the
-  record is refused. A checkpoint without the record (the upstream releases, checkpoints written before the record
-  existed) is evaluated as before: under the flags given, dense by default. The deployment checkpoint needs no flag;
-  its depth and its pattern are in its own metadata.
+- **Evaluate it without fusion flags.** Every released checkpoint records its fusion pattern and the evaluation code
+  reads it ([the rule](#fusion-record)); a flag that disagrees with the record is refused. The deployment checkpoints
+  carry their depth and their pattern in their own metadata.
 - InternVLA-A1 loads by repo id (`--ckpt Songyao-Jin/<name>`). π0.5, Motus and LingBot-VA: download the repo and point the
   launcher at the directory.
 - LingBot-VA repos hold `transformer/` only; link `vae/`, `text_encoder/` and `tokenizer/` from the upstream checkpoint
@@ -197,12 +193,33 @@ half, *early-half fusion*) and **Random** (half of each expert's attention block
 | Motus | 30 | `--fusion dense` | `--fusion early --fusion_layers 15` | `--fusion random --random_seed <seed>` (`random_cross`: the cross-only control of Appendix F.2) |
 | LingBot-VA | 30 | `LINGBOT_FUSION=dense` | `LINGBOT_FUSION=early LINGBOT_FUSION_LAYERS=15` | `LINGBOT_FUSION=random LINGBOT_RANDOM_SEED=<seed>` |
 
-These select the pattern at training time: π0.5 and LingBot-VA read it from environment variables, so their upstream
-entry points keep their command lines; InternVLA-A1 and Motus take flags. Every checkpoint written by this code records
-its pattern, and evaluation reads the record by default (`auto`), so the same flags are optional there and are checked
-against the record. With no flag, a new training run inherits the pattern of the checkpoint it starts from; an explicit
-flag wins when starting from an init checkpoint and must agree with the record when resuming. Early-layer fusion with
-another N is `fusion_layers=N`; a different seed is a different random mask.
+These select the pattern **at training time**: π0.5 and LingBot-VA read it from environment variables, so their
+upstream entry points keep their command lines; InternVLA-A1 and Motus take flags. Early-layer fusion with another N is
+`fusion_layers=N`; a different seed is a different random mask.
+
+<a id="fusion-record"></a>
+**A checkpoint carries its pattern.** One rule for every checkpoint written by this code:
+
+- **Training writes it.** Every saved checkpoint records the pattern it was trained under.
+- **Loading reads it by default (`auto`).** Evaluating or serving a checkpoint needs no fusion flag.
+- **The flags are optional.** If they are given anyway, they must describe the recorded pattern, or loading is refused.
+  This holds whenever the checkpoint is used as itself: evaluation, serving and resuming its run.
+- **Checkpoints without the record behave as before.** The upstream releases and checkpoints written before the record
+  existed take the flags as given, dense by default.
+- **Resuming a run:** the resumed checkpoint's record decides; a flag for another pattern is refused.
+- **A new run from a checkpoint:** an explicit flag wins, since training a sparse arm from a dense checkpoint is the
+  normal recipe; without one, the run inherits the starting checkpoint's pattern.
+
+| Policy | Where the record lives | Fusion flags at evaluation |
+|---|---|---|
+| π0.5 | `fusion.json` next to `model.safetensors` | `PI05_FUSION*`, optional |
+| InternVLA-A1 | `fusion`, `fusion_layers`, `random_seed` in `config.json` | `--fusion`, default `auto` |
+| Motus | `fusion.json` next to the weights in `pytorch_model/` | `--fusion`, default `auto` |
+| LingBot-VA | `layer_cutoff`, `pruning_mode`, `random_seed` in `transformer/config.json` | none |
+
+LingBot-VA's trainer differs in the last two points: it always takes the pattern from the `LINGBOT_FUSION*` variables,
+dense when they are unset, and its launchers always set them. A new run therefore does not inherit the starting
+checkpoint's pattern, and a resume has to name the run's pattern, which the trainer checks against the record.
 
 **Training.** Each policy directory has two launchers, `scripts/less_fusion/train_robotwin.sh` and
 `scripts/less_fusion/train_libero.sh`, which take `early | random` and reproduce the paper's sparse arms with the

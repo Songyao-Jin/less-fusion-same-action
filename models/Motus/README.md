@@ -40,15 +40,22 @@ within-expert attention, the six off-diagonal ones are cross-expert attention.
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 45 of each query expert's 90 blocks, at most 2 of the 3 key blocks of any (layer, query expert) row so no row is empty (135 blocks) |
 | Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
 
-The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern**: the trainer
-writes `fusion.json` next to the weights (`checkpoint_step_N/pytorch_model/fusion.json`) and both evaluators
-(`inference/robotwin/Motus/inference_runner.py` through `paths_config.yml`, `inference/libero/inference_libero_eval.py`
-through `--args.fusion`) read it by default (`auto`). Explicit evaluation flags are optional and are checked against the
-record: a different pattern is refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is
-evaluated as before: under the flags given, dense by default. With no `--fusion`, training inherits the record of the
-checkpoint it starts from (`finetune.checkpoint_path`), dense if none; an explicit `--fusion` wins when a new run starts
-from an init checkpoint and must agree with the record of a resumed checkpoint (`resume.checkpoint_path`). The mask
-itself lives in the forward pass. A different seed is a different random mask.
+The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern:**
+
+- **Training writes it:** `fusion.json` next to the weights, `checkpoint_step_N/pytorch_model/fusion.json`, written
+  before them.
+- **Loading reads it by default (`auto`):** both evaluators, `inference/robotwin/Motus/inference_runner.py` through
+  `paths_config.yml` and `inference/libero/inference_libero_eval.py` through `--args.fusion`.
+- **The flags are optional.** If they are given anyway, they must describe the recorded pattern, or loading is refused;
+  this holds for evaluation and for resuming.
+- **A checkpoint without `fusion.json`** (the upstream releases, older runs) is evaluated as before: the flags as given,
+  dense by default.
+- **Resuming** (`resume.checkpoint_path`): the resumed checkpoint's record decides; a `--fusion` for another pattern is
+  refused.
+- **A new run from a checkpoint** (`finetune.checkpoint_path`): an explicit `--fusion` wins; without one, the run
+  inherits the starting checkpoint's pattern, dense if it has none. The launchers always pass `--fusion`.
+
+The mask itself lives in the forward pass. A different seed is a different random mask.
 
 ## Training
 

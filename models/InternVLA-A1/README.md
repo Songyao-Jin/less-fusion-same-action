@@ -44,12 +44,19 @@ them cross-expert.
 | Random (ρ = 0.5) | `--fusion random --random_seed <seed>` | 42 of the 84 Act blocks, at most two per layer, plus one of the two Gen blocks in every layer (70 blocks) |
 
 The flags select the pattern at training time (`lerobot_train_with_fusion_mask.py`). **A checkpoint carries its
-pattern**: the trainer records `fusion` / `fusion_layers` / `random_seed` in the `config.json` of every checkpoint, and
-evaluation reads the record by default (`--args.fusion auto` in the harnesses, `--fusion auto` in the pools). An
-explicit evaluation flag is optional and is checked against the record: a different pattern is refused. A checkpoint
-written before the record existed (the upstream releases, older runs) is evaluated as before: dense by default, or under
-the flags given. With no `--fusion`, training inherits the record of the checkpoint it starts from (dense if none);
-an explicit `--fusion` wins when a new run starts from an init checkpoint and must agree with the record on `--resume`.
+pattern:**
+
+- **Training writes it:** `fusion` / `fusion_layers` / `random_seed` in the `config.json` and `train_config.json` of
+  every checkpoint.
+- **Loading reads it by default:** `--args.fusion auto` in the harnesses, `--fusion auto` in the pools.
+- **The flags are optional.** If they are given anyway, they must describe the recorded pattern, or loading is refused;
+  this holds for evaluation and for `--resume`.
+- **A checkpoint without the record** (the upstream releases, older runs) is evaluated as before: the flags as given,
+  dense by default.
+- **`--resume`:** the resumed checkpoint's record decides; a `--fusion` for another pattern is refused.
+- **A new run from a checkpoint** (`--policy.pretrained_path` or `--policy.path`): an explicit `--fusion` wins; without
+  one, the run inherits the starting checkpoint's pattern, dense if it has none. The launchers always name the arm;
+  their `dense` arm runs the plain `lerobot_train.py`, which records dense.
 
 The mask is applied at forward time. Training masks the removed key blocks before the softmax of the joint attention;
 evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and renormalises. The

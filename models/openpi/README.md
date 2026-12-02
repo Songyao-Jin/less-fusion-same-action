@@ -39,16 +39,22 @@ Everything not listed under *What was added* is upstream code, kept with its doc
 | Early-half fusion (N = 9, the paper's setting) | `early` | `PI05_FUSION_LAYERS=9` | cross block of layers 9–17 |
 | Random (ρ = 0.5) | `random` | `PI05_RANDOM_SEED=<seed>` | one of the two blocks in every layer, drawn from the seed |
 
-The variables select the pattern at training time. **A checkpoint carries its pattern**: `scripts/train_pytorch.py`
-writes `fusion.json` next to `model.safetensors` in every checkpoint, and `create_trained_policy` (hence
-`scripts/serve_policy.py`) reads it back by default, so a checkpoint trained with this code is served without any
-variable. The variables are optional at serving time and are checked against the record: a different pattern is
-refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is served as before: under the
-variables given, dense by default. With no `PI05_FUSION`, training inherits the record of the checkpoint it starts from
-(`--pytorch-weight-path`), dense if none; an explicit `PI05_FUSION` wins when a new run starts from an init checkpoint
-and must agree with the record on `--resume`. The mask itself is applied at forward time. Training and serving log
-`[fusion] FusionSpec(...)` with the source of the pattern at start-up and fail on a mistyped variable. A different
-seed is a different random mask.
+The variables select the pattern at training time. **A checkpoint carries its pattern:**
+
+- **Training writes it:** `scripts/train_pytorch.py` writes `fusion.json` next to `model.safetensors` in every checkpoint.
+- **Loading reads it by default:** `create_trained_policy`, hence `scripts/serve_policy.py`, serves a checkpoint without
+  any variable and pins the resolved pattern on the loaded model.
+- **The variables are optional.** Any `PI05_FUSION*` variable that is set must agree with the record, or loading is
+  refused; this holds for serving and for `--resume`.
+- **A checkpoint without `fusion.json`** (the upstream releases, older runs) is served as before: the variables as
+  given, dense by default.
+- **`--resume`:** the resumed checkpoint's record decides; variables describing another pattern are refused.
+- **A new run from a checkpoint** (`--pytorch-weight-path`): the variables that are set win and the others come from the
+  starting checkpoint's record; with none set, the run inherits its pattern, dense if it has none. The launchers always
+  set the pattern.
+
+The mask itself is applied at forward time. Training and serving log `[fusion] FusionSpec(...)` with the source of the
+pattern at start-up and fail on a mistyped variable. A different seed is a different random mask.
 
 ## Setup
 

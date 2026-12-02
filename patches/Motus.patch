@@ -19,8 +19,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 +eval_result/
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-01-05 08:43:59
-+++ b/README.md	2026-12-01 16:50:28
-@@ -1,201 +1,144 @@
++++ b/README.md	2026-12-01 20:06:14
+@@ -1,201 +1,151 @@
 +# Motus with sparsified expert connectivity
  
 -<!-- markdownlint-disable first-line-h1 -->
@@ -108,15 +108,7 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +| Cross-only Random (Appendix F.2, Table 22) | `--fusion random_cross --random_seed <seed>` | 30 of each query expert's 60 cross-expert blocks, sampled over all layers; within-expert blocks never removed (90 blocks, the budget of early-half fusion) |
  
 -## Updates
-+The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern**: the trainer
-+writes `fusion.json` next to the weights (`checkpoint_step_N/pytorch_model/fusion.json`) and both evaluators
-+(`inference/robotwin/Motus/inference_runner.py` through `paths_config.yml`, `inference/libero/inference_libero_eval.py`
-+through `--args.fusion`) read it by default (`auto`). Explicit evaluation flags are optional and are checked against the
-+record: a different pattern is refused. A checkpoint without `fusion.json` (the upstream releases, older runs) is
-+evaluated as before: under the flags given, dense by default. With no `--fusion`, training inherits the record of the
-+checkpoint it starts from (`finetune.checkpoint_path`), dense if none; an explicit `--fusion` wins when a new run starts
-+from an init checkpoint and must agree with the record of a resumed checkpoint (`resume.checkpoint_path`). The mask
-+itself lives in the forward pass. A different seed is a different random mask.
++The flags select the pattern at training time (`train/train.py`). **A checkpoint carries its pattern:**
  
 -- [2025-12-16] **Initial release of Motus with pretrained checkpoints and training code.**
 -- [2025-12-20] **Simple RoboTwin inference**
@@ -125,26 +117,48 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -- [2025-12-26] **MultiLeRobotDataset format support**
 -- [2025-12-27] **RoboTwin raw dataset conversion**
 -- [2025-12-27] **Three-view image concatenation scripts**
-+## Training
++- **Training writes it:** `fusion.json` next to the weights, `checkpoint_step_N/pytorch_model/fusion.json`, written
++  before them.
++- **Loading reads it by default (`auto`):** both evaluators, `inference/robotwin/Motus/inference_runner.py` through
++  `paths_config.yml` and `inference/libero/inference_libero_eval.py` through `--args.fusion`.
++- **The flags are optional.** If they are given anyway, they must describe the recorded pattern, or loading is refused;
++  this holds for evaluation and for resuming.
++- **A checkpoint without `fusion.json`** (the upstream releases, older runs) is evaluated as before: the flags as given,
++  dense by default.
++- **Resuming** (`resume.checkpoint_path`): the resumed checkpoint's record decides; a `--fusion` for another pattern is
++  refused.
++- **A new run from a checkpoint** (`finetune.checkpoint_path`): an explicit `--fusion` wins; without one, the run
++  inherits the starting checkpoint's pattern, dense if it has none. The launchers always pass `--fusion`.
  
 -We welcome community members to help maintain and extend Motus. Welcome to join the Motus community and contribute together!
-+### Data
++The mask itself lives in the forward pass. A different seed is a different random mask.
  
 -## Requirements
-+- **RoboTwin 2.0**: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
-+  `data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written.
-+- **LIBERO**: `python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts
-+  HF `lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
-+  environment).
++## Training
  
 -| Mode | VRAM | Recommended GPU |
 -|------|------|-----------------|
 -| Inference (with pre-encoded T5) | > 24 GB | RTX 5090 |
 -| Inference (without pre-encoded T5) | ~ 41 GB | A100 (40GB) / A100 (80GB) / H100 / B200 |
 -| Training | > 80 GB | A100 (80GB) / H100 / B200 |
-+### Recipe
++### Data
  
 -## Installation
++- **RoboTwin 2.0**: the upstream pipeline (`DATA_FORMAT.md`, `data/robotwin2/`), run with
++  `data/robotwin2/robotwin_data_convert/config.yml` as shipped here so that the UMT5 embeddings are written.
++- **LIBERO**: `python data/libero/libero_converter.py --dataset-root ... --output-root ... --wan-path ...` converts
++  HF `lerobot/libero` into the Motus layout (needs `av`, `pandas` and `opencv-python` in addition to the training
++  environment).
+ 
+-```bash
+-# Clone the repository
+-git clone https://github.com/thu-ml/Motus.git
+-cd Motus
++### Recipe
+ 
+-# Create conda environment
+-conda create -n motus python=3.10 -y
+-conda activate motus
 +Effective batch 256 on 8 GPUs (micro-batch × accumulation × 8), AdamW (0.9, 0.95) with weight decay 0.01, lr 5e-5
 +with a 200-step warm-up and a near-constant schedule, bf16 with fp32 master weights (DeepSpeed ZeRO-1,
 +`configs/zero1.json`), no gradient clipping. `max_steps`, `save_interval`, `warmup_steps` and `cycle_length` count
@@ -153,24 +167,15 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +`fusion.json`, the run's fusion pattern. The configs assume 8 GPUs; on fewer GPUs raise `gradient_accumulation_steps`
 +to keep the effective batch at 256.
  
--```bash
--# Clone the repository
--git clone https://github.com/thu-ml/Motus.git
--cd Motus
+-# install torch (cuda12.8)
+-pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 +### RoboTwin 2.0
  
--# Create conda environment
--conda create -n motus python=3.10 -y
--conda activate motus
+-# install flash 
+-pip install flash-attn --no-build-isolation
 +Dense is the released `Motus_robotwin2` checkpoint evaluated as is. The sparse arms start from its weights and run
 +40k optimizer updates under their mask. Set `dataset_dir` and the model paths in the config, then:
  
--# install torch (cuda12.8)
--pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
--
--# install flash 
--pip install flash-attn --no-build-isolation
--
 -# Install motus dependencies
 -pip install -r requirements.txt
 -

@@ -13,8 +13,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/.g
 Binary files a/LingBot_VA_paper.pdf and b/LingBot_VA_paper.pdf differ
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-04-28 23:34:14
-+++ b/README.md	2026-12-01 01:04:50
-@@ -1,581 +1,191 @@
++++ b/README.md	2026-12-01 20:06:14
+@@ -1,581 +1,193 @@
 -<h1 align="center">LingBot-VA: Causal World Modeling for Robot Control</h1>
 +# LingBot-VA with sparsified expert connectivity
  
@@ -77,8 +77,10 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`
 +plus `random_seed` for the random pattern. They are stored in `transformer/config.json`, so **evaluation needs no
 +flags**: the server restores the pattern a checkpoint was trained with and logs it as `[fusion] layer_cutoff=...
-+pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. A different seed is a
-+different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
++pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. Training takes the pattern
++from the `LINGBOT_FUSION*` variables, dense when they are unset, and the launchers always set them: a new run does not
++inherit the pattern of its starting checkpoint, and `LINGBOT_RESUME_FROM` checks the variables against the record of
++the checkpoint it resumes, refusing another pattern. A different seed is a different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
 +loads with `attn_mode='torch'`); the flash-attention path cannot apply it and warns.
  
 -- [News](#-news)

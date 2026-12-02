@@ -47,8 +47,10 @@ the weights.
 In the model the fields keep upstream-style names: `layer_cutoff=N` for early-layer fusion, `pruning_mode='random'`
 plus `random_seed` for the random pattern. They are stored in `transformer/config.json`, so **evaluation needs no
 flags**: the server restores the pattern a checkpoint was trained with and logs it as `[fusion] layer_cutoff=...
-pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. A different seed is a
-different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
+pruning_mode=... random_seed=...`; the trainer logs the same line from the loaded model. Training takes the pattern
+from the `LINGBOT_FUSION*` variables, dense when they are unset, and the launchers always set them: a new run does not
+inherit the pattern of its starting checkpoint, and `LINGBOT_RESUME_FROM` checks the variables against the record of
+the checkpoint it resumes, refusing another pattern. A different seed is a different random mask. The mask is applied in the FlexAttention path (training) and the torch SDPA path (the server
 loads with `attn_mode='torch'`); the flash-attention path cannot apply it and warns.
 
 ## Training

@@ -456,8 +456,8 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/LI
 +
 diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/README.md b/README.md
 --- a/README.md	2026-02-27 00:15:23
-+++ b/README.md	2026-12-01 16:40:15
-@@ -1,153 +1,189 @@
++++ b/README.md	2026-12-01 20:06:37
+@@ -1,153 +1,196 @@
 -<div align="center">
 +# InternVLA-A1 with sparsified expert connectivity
  
@@ -545,17 +545,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
  
 -- **Simulation:** State-of-the-art results on RoboTwin 2.0 Benchmark (averaged over 50 tasks)
 +The flags select the pattern at training time (`lerobot_train_with_fusion_mask.py`). **A checkpoint carries its
-+pattern**: the trainer records `fusion` / `fusion_layers` / `random_seed` in the `config.json` of every checkpoint, and
-+evaluation reads the record by default (`--args.fusion auto` in the harnesses, `--fusion auto` in the pools). An
-+explicit evaluation flag is optional and is checked against the record: a different pattern is refused. A checkpoint
-+written before the record existed (the upstream releases, older runs) is evaluated as before: dense by default, or under
-+the flags given. With no `--fusion`, training inherits the record of the checkpoint it starts from (dense if none);
-+an explicit `--fusion` wins when a new run starts from an init checkpoint and must agree with the record on `--resume`.
++pattern:**
  
 -| Metric | $\pi_0$ | $\pi_{0.5}$ | **InternVLA-A1-3B** |
 -|--------|---------|-------------|---------------------|
 -| Avg. Success (Easy) | 79.98% | 86.76% | **89.40%**   |
 -| Avg. Success (Hard) | 79.50% | 86.96% | **89.64%**   |
++- **Training writes it:** `fusion` / `fusion_layers` / `random_seed` in the `config.json` and `train_config.json` of
++  every checkpoint.
++- **Loading reads it by default:** `--args.fusion auto` in the harnesses, `--fusion auto` in the pools.
++- **The flags are optional.** If they are given anyway, they must describe the recorded pattern, or loading is refused;
++  this holds for evaluation and for `--resume`.
++- **A checkpoint without the record** (the upstream releases, older runs) is evaluated as before: the flags as given,
++  dense by default.
++- **`--resume`:** the resumed checkpoint's record decides; a `--fusion` for another pattern is refused.
++- **A new run from a checkpoint** (`--policy.pretrained_path` or `--policy.path`): an explicit `--fusion` wins; without
++  one, the run inherits the starting checkpoint's pattern, dense if it has none. The launchers always name the arm;
++  their `dense` arm runs the plain `lerobot_train.py`, which records dense.
+ 
+-## 📢 News
 +The mask is applied at forward time. Training masks the removed key blocks before the softmax of the joint attention;
 +evaluation, which runs one forward per expert over the KV cache, zeroes them after the softmax and renormalises. The
 +two are the same operation (`tests/test_fusion_mask.py` checks it). Trainer and harnesses log `[fusion] ...` with the
@@ -563,26 +571,25 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +a different random mask. Checkpoints written by this code carry the three extra keys, which the unmodified upstream
 +loader rejects (draccus refuses unknown fields); load them with this repository.
  
--## 📢 News
-+## Training
- 
 -- **[2026/02/27]** Support weighting different datasets during training. 
 -- **[2026/01/23]** InternVLA-A1-3B achieves State-of-The-Art result on RoboTwin 2.0 benchmark! We have released the finetuned model **InternVLA-A1-3B-RoboTwin** on 🤗 [HuggingFace](https://huggingface.co/InternRobotics/InternVLA-A1-3B-RoboTwin).
 -- **[2026/01/14]** We release the Pre-training code and guidelines of InternVLA-A1-3B.
 -- **[2026/01/07]** We released our [paper](https://arxiv.org/pdf/2601.02456) on arXiv.
 -- **[2026/01/05]** We release the InternVLA-A1 codebase (for LeRobot V3.0 ecosystem).
++## Training
+ 
 +Installation follows `tutorials/installation.md`. Both launchers wrap `accelerate launch`; `dense` runs the upstream
 +`lerobot_train.py`, `early` / `random` run `lerobot_train_with_fusion_mask.py`. Common recipe (paper Tables 12/13):
 +8 GPUs × batch 16 = 128, AdamW (0.9, 0.95) with weight decay 0.01 and gradient clipping 1.0, lr 5e-5 → 5e-6 (cosine
 +over the schedule, 2k warm-up), bf16 weights, seed 42 for data order and noise.
- 
-+### Data
  
 -## 📅 TODO List
 -- [x] Release InternVLA-A1-3B
 -- [x] Release fine-tuning code on downstream tasks
 -- [x] Release pretraining code on large-scale dataset
 -- [ ] Release InternVLA-A1-2B
++### Data
+ 
 +- **RoboTwin 2.0**: `hxma/RoboTwin-LeRobot-v3.0` and the aggregated `aloha/delta` statistics, prepared as in
 +  `tutorials/finetune_internvla_a1_with_robotwin.md`, with the dataset tree at `$HF_HOME/lerobot/robotwin/` (the
 +  launcher discovers the 100 task repos there) and the statistics at `$HF_HOME/lerobot/stats/aloha/delta/stats.json`.
@@ -592,8 +599,6 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +  hf download lerobot/libero --repo-type dataset --local-dir $HF_HOME/lerobot/lerobot/libero
 +  ```
  
-+### RoboTwin 2.0
- 
 -## 📑 Table of Contents
 -- [Installation](#section-Installation)
 -- [Playground](#section-Playground)
@@ -602,27 +607,31 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 -  - [Finetuning on LeRobot V2.1 dataset](#subsection-Finetuning-on-LeRobotV21-dataset) 
 -  - [Finetuning on RoboTwin 2.0](#subsection-Finetuning-on-RoboTwin2_0) 
 -- [Evaluation & Inference](#section-Evaluation)
-+Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
-+its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
-+statistics:
++### RoboTwin 2.0
  
 ----
 -<span id="section-Installation"></span>
 -## 🛠️ Installation
++Dense is the released `InternRobotics/InternVLA-A1-3B-RoboTwin` checkpoint evaluated as is. The sparse arms start from
++its weights and run 200k optimizer steps under their mask with delta actions normalised by the external `aloha/delta`
++statistics:
+ 
+-This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
 +```bash
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh early
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_robotwin.sh random
 +```
  
--This repository has been tested on **Python 3.10**, **CUDA 12.8** and **PyTorch 2.7.1**. We recommend using **conda** to create an isolated environment.
+-Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
 +### LIBERO
  
--Please refer to [Installation Tutorial](tutorials/installation.md) to prepare your environment.
+----
 +The dense reference runs 100k steps from `InternRobotics/InternVLA-A1-3B`; the paper's Dense is its 40k checkpoint.
 +The sparse arms start from that 40k checkpoint's weights with a fresh 100k schedule; the paper evaluates their 50k
 +checkpoint (the runs were stopped after 60k steps, `STEPS=60000` below keeps the same schedule and stops there).
  
-----
+-<span id="section-Playground"></span>
+-## 🕹️ Playground
 +```bash
 +HF_HOME=/path/to/hf bash scripts/less_fusion/train_libero.sh dense
 +HF_HOME=/path/to/hf PRETRAINED_PATH=outputs/qwena1/<dense run>/checkpoints/040000/pretrained_model STEPS=60000 \
@@ -631,19 +640,17 @@ diff -ruN --exclude=__pycache__ --exclude=third_party --exclude=.ruff_cache a/RE
 +    bash scripts/less_fusion/train_libero.sh random
 +```
  
--<span id="section-Playground"></span>
--## 🕹️ Playground
+-### Quick start with `lerobot/pusht`
 +The dense 40k checkpoint is released as
 +[`Songyao-Jin/less-fusion-internvla-a1-libero-dense`](https://huggingface.co/Songyao-Jin/less-fusion-internvla-a1-libero-dense);
 +`PRETRAINED_PATH=Songyao-Jin/less-fusion-internvla-a1-libero-dense` starts the sparse arms from it without the dense run.
  
--### Quick start with `lerobot/pusht`
+-#### One-line command
 +### Checkpoints
  
--#### One-line command
 +Checkpoints land in `outputs/qwena1/<run>/checkpoints/<step>/pretrained_model`; `STEPS`, `SAVE_FREQ`, `FUSION_LAYERS`,
 +`RANDOM_SEED` and `PRETRAINED_PATH` are environment variables of the launchers.
- 
++
 +## Evaluation
 +
 +Both pools run one resident policy per worker, refill GPU slots as tasks finish and need bash ≥ 5.1. A run directory
