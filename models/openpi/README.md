@@ -92,7 +92,7 @@ The PyTorch path of openpi needs, on top of the upstream installation (`uv sync`
 
 The Dense reference is `pi05_base` fine-tuned for 200k steps; the sparse arms start from the Dense reference's weights
 (optimizer and schedule restart) and train for another 200k steps under their mask. Global batch 128, lr 5e-5 after a
-2k-step warm-up with cosine decay to 5e-6 over the 200k steps (the early-layer-fusion arm uses 1e-5 constant after the
+2k-step warm-up with cosine decay to 5e-6 over the 200k steps (the early-layer-fusion arm uses 2e-5 constant after the
 warm-up), AdamW (0.9, 0.95) with weight decay 1e-10 and gradient clipping 1.0, fp32 master weights + bf16 autocast, no
 EMA, 8 GPUs. The `pi05_robotwin_cotrain` config's own defaults are the RoboTwin leaderboard protocol; the launcher
 passes these values as flags.
