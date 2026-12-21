@@ -92,7 +92,8 @@ The PyTorch path of openpi needs, on top of the upstream installation (`uv sync`
 
 The Dense reference is `pi05_base` fine-tuned for 200k steps; the sparse arms start from the Dense reference's weights
 (optimizer and schedule restart) and train for another 200k steps under their mask. Global batch 128, lr 5e-5 constant
-after a 2k-step warm-up, AdamW (0.9, 0.95) with weight decay 1e-10 and gradient clipping 1.0, fp32 master weights +
+after a 2k-step warm-up (1e-5 for the early-layer-fusion arm), AdamW (0.9, 0.95) with weight decay 1e-10 and gradient
+clipping 1.0, fp32 master weights +
 bf16 autocast, no EMA, 8 GPUs. The `pi05_robotwin_cotrain` config's own defaults are the RoboTwin leaderboard
 protocol; the launcher passes the paper's values as flags.
 
@@ -137,7 +138,7 @@ python scripts/serve_policy.py --port 8000 \
     policy:checkpoint --policy.config=pi05_robotwin_cotrain --policy.dir=checkpoints/pi05_robotwin_cotrain/<exp_name>/<step>
 ```
 
-- **RoboTwin 2.0**: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 15 of the
+- **RoboTwin 2.0**: see `robotwin/README.md` (adapter `policy_pi05_ws`; 100 episodes per task and setting; 10 of the
   50 predicted actions executed per inference).
 - **LIBERO**: upstream `examples/libero/main.py` per suite with `--args.num-trials-per-task 50`, against a server
   started with `--policy.config=pi05_libero` (LIBERO is the submodule `third_party/libero`; see

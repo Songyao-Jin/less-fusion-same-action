@@ -10,4 +10,4 @@
   checkpoint's `fusion.json`, the `PI05_FUSION*` variables are optional and must agree with it) instead of loading
   JAX in-process. Copy the directory to `<RoboTwin>/policy/pi05_ws/`
   and run `bash policy/pi05_ws/eval.sh <task> <demo_clean|demo_randomized> <tag> <seed> <gpu> <port>`.
-- `pi0_step: 15` in `deploy_policy.yml`: 15 of the 50 predicted actions are executed per inference (paper protocol).
+- `pi0_step: 10` in `deploy_policy.yml`: 10 of the 50 predicted actions are executed per inference.

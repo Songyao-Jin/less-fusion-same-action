@@ -18,9 +18,9 @@ def encode_obs(observation):
 
 
 def get_model(usr_args):
-    # Executed actions per inference ("pi0_step"): the paper executes 15 of the 50 predicted actions per inference
-    # (deploy_policy.yml: pi0_step: 15); RoboTwin's own policy/pi05 defaults to the full chunk of 50.
-    pi0_step = int(usr_args.get("pi0_step", 15))
+    # Executed actions per inference ("pi0_step"): 10 of the 50 predicted actions (deploy_policy.yml: pi0_step: 10);
+    # RoboTwin's own policy/pi05 defaults to the full chunk of 50.
+    pi0_step = int(usr_args.get("pi0_step", 10))
     print(f"[pi05_ws] executing {pi0_step} of the 50 predicted actions per inference (deploy_policy.yml pi0_step)", flush=True)
     return PI0WS(usr_args.get("host", "127.0.0.1"), usr_args.get("port", 8000), pi0_step)
 
